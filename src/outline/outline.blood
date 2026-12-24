@@ -1,0 +1,1115 @@
+namespace bloodnote.outline
+
+// Dynamic Outline / Table of Contents & Section Folding for BloodNote.
+// Pure module (`needs {}`): streams directly from `bloodnote.rope.Rope` chunks.
+
+priv const BYTE_TAB: u8 = 9u8
+priv const BYTE_LF: u8 = 10u8
+priv const BYTE_CR: u8 = 13u8
+priv const BYTE_SPACE: u8 = 32u8
+priv const BYTE_HASH: u8 = 35u8
+priv const BYTE_BACKTICK: u8 = 96u8
+priv const BYTE_TILDE: u8 = 126u8
+
+priv const LINE_INIT: u8 = 0u8
+priv const LINE_CAPTURE: u8 = 1u8
+priv const LINE_SKIP: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+priv struct FenceSpan {
+    priv start_line: u64,
+    priv end_line: u64,
+    priv closed: bool,
+    priv ch: u8,
+    priv len: u64,
+}
+
+@derive(Copy)
+priv struct FenceState {
+    priv active: bool,
+    priv ch: u8,
+    priv len: u64,
+    priv start_line: u64,
+}
+
+@derive(Eq, Show)
+priv struct ParsedHeading {
+    priv level: bloodnote.types.HeadingLevel,
+    priv title: str,
+}
+
+@derive(Copy)
+priv struct ParsedFenceOpen {
+    priv ch: u8,
+    priv len: u64,
+}
+
+priv struct ScanResult {
+    priv headings: Vec<bloodnote.types.Heading>,
+    priv fences: Vec<FenceSpan>,
+    priv saw_fence_delim: bool,
+}
+
+/// Dynamic outline index extracted from a `Rope`.
+/// Tracks headings in ascending line order and fenced code block spans for
+/// fast incremental updates without rescanning unaffected regions.
+pub struct OutlineIndex {
+    priv items: Vec<bloodnote.types.Heading>,
+    priv fences: Vec<FenceSpan>,
+    priv total_bytes: u64,
+    priv total_lines: u64,
+}
+
+/// Active section fold state.
+/// `collapsed_headings` retains every collapsed heading line (including nested ones
+/// currently shadowed by an ancestor fold) so unfolding a parent cleanly restores
+/// child folds. `active_ranges` holds sorted, non-overlapping top-level `FoldRange`s
+/// with matching cumulative counts in `prefix_hidden` so line mapping is `O(log k)`
+/// and hidden lines are never double-counted.
+pub struct FoldState {
+    priv collapsed_headings: Vec<u64>,
+    priv active_ranges: Vec<bloodnote.types.FoldRange>,
+    priv prefix_hidden: Vec<u64>,
+}
+
+// ============================================================================
+// Pure parsing & utility helpers
+// ============================================================================
+
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == BYTE_SPACE || b == BYTE_TAB
+}
+
+priv fn strip_trailing_cr(line: [u8]) -> [u8] {
+    let n = line.len
+    if n > 0u64 && line[n - 1u64] == BYTE_CR {
+        line[0u64..(n - 1u64)]
+    } else {
+        line
+    }
+}
+
+priv fn shift_u64(val: u64, delta: i64) -> u64 {
+    if delta >= 0i64 {
+        val + delta.to_u64()
+    } else {
+        let d = (0i64 - delta).to_u64()
+        if val >= d { val - d } else { 0u64 }
+    }
+}
+
+priv fn decode_utf8_lossless(bytes: [u8]) -> str {
+    if bytes.len == 0u64 {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Parses an ATX heading from a line already stripped of 0..3 leading ASCII spaces.
+priv fn parse_atx_heading(raw_line: [u8]) -> Option<ParsedHeading> {
+    let line = strip_trailing_cr(raw_line)
+    let n = line.len
+    let hashes: u64 = 0u64
+    while hashes < n && line[hashes] == BYTE_HASH {
+        hashes = hashes + 1u64
+    }
+    if hashes == 0u64 || hashes > 6u64 {
+        return .None
+    }
+    if hashes < n && !is_space_or_tab(line[hashes]) {
+        return .None
+    }
+    let start: u64 = hashes
+    while start < n && is_space_or_tab(line[start]) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && is_space_or_tab(line[end - 1u64]) {
+        end = end - 1u64
+    }
+    // Strip optional closing sequence of `#`s preceded by whitespace or start of content.
+    if end > start && line[end - 1u64] == BYTE_HASH {
+        let h_start: u64 = end
+        while h_start > start && line[h_start - 1u64] == BYTE_HASH {
+            h_start = h_start - 1u64
+        }
+        if h_start == start || is_space_or_tab(line[h_start - 1u64]) {
+            end = h_start
+            while end > start && is_space_or_tab(line[end - 1u64]) {
+                end = end - 1u64
+            }
+        }
+    }
+    let .Some(lvl) = bloodnote.types.HeadingLevel.check(hashes.to_u8()) else {
+        return .None
+    }
+    let title = decode_utf8_lossless(line[start..end])
+    .Some(ParsedHeading { level: lvl, title })
+}
+
+/// Parses an opening fenced code block delimiter (already stripped of 0..3 leading spaces).
+/// Per CommonMark: 3+ backticks (with no backticks in info string) or 3+ tildes.
+priv fn parse_fence_open(raw_line: [u8]) -> Option<ParsedFenceOpen> {
+    let line = strip_trailing_cr(raw_line)
+    let n = line.len
+    if n < 3u64 {
+        return .None
+    }
+    let ch = line[0u64]
+    if ch != BYTE_BACKTICK && ch != BYTE_TILDE {
+        return .None
+    }
+    let count: u64 = 0u64
+    while count < n && line[count] == ch {
+        count = count + 1u64
+    }
+    if count < 3u64 {
+        return .None
+    }
+    if ch == BYTE_BACKTICK {
+        for i: u64 in count..n {
+            if line[i] == BYTE_BACKTICK {
+                return .None
+            }
+        }
+    }
+    .Some(ParsedFenceOpen { ch, len: count })
+}
+
+/// Checks if a line (already stripped of 0..3 leading spaces) closes the active fence.
+priv fn is_fence_close(raw_line: [u8], ch: u8, min_len: u64) -> bool {
+    let line = strip_trailing_cr(raw_line)
+    let n = line.len
+    if n < min_len || line[0u64] != ch {
+        return false
+    }
+    let count: u64 = 0u64
+    while count < n && line[count] == ch {
+        count = count + 1u64
+    }
+    if count < min_len {
+        return false
+    }
+    for i: u64 in count..n {
+        if !is_space_or_tab(line[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Processes a single captured line (stripped of 0..3 leading spaces), updating fence
+/// state and appending a heading when outside fences.
+priv fn finalize_captured_line(
+    line_bytes: [u8],
+    line_num: u64,
+    line_byte_off: u64,
+    mut state: FenceState,
+    mut headings: Vec<bloodnote.types.Heading>,
+    mut fences: Vec<FenceSpan>,
+    record_fences: bool,
+) -> bool {
+    if line_bytes.len == 0u64 {
+        return false
+    }
+    if state.active {
+        if is_fence_close(line_bytes, state.ch, state.len) {
+            if record_fences {
+                fences.push(FenceSpan {
+                    start_line: state.start_line,
+                    end_line: line_num,
+                    closed: true,
+                    ch: state.ch,
+                    len: state.len,
+                })
+            }
+            state.active = false
+            return true
+        }
+        return false
+    }
+    if parse_fence_open(line_bytes) is .Some(open) {
+        state.active = true
+        state.ch = open.ch
+        state.len = open.len
+        state.start_line = line_num
+        return true
+    }
+    if parse_atx_heading(line_bytes) is .Some(parsed) {
+        headings.push(bloodnote.types.Heading {
+            line: line_num,
+            byte_offset: line_byte_off,
+            level: parsed.level,
+            title: parsed.title,
+        })
+    }
+    false
+}
+
+priv struct ScanCursor {
+    priv cur_line: u64,
+    priv cur_line_byte: u64,
+    priv lead_spaces: u64,
+    priv line_mode: u8,
+    priv saw_fence_delim: bool,
+}
+
+priv fn scan_chunk_bytes(
+    chunk_byte: u64,
+    chunk: view str,
+    max_line: u64,
+    bounded: bool,
+    record_fences: bool,
+    mut cursor: ScanCursor,
+    mut state: FenceState,
+    mut line_buf: std.bytes.Bytes,
+    mut headings: Vec<bloodnote.types.Heading>,
+    mut fences: Vec<FenceSpan>,
+) -> bool {
+    let n = std.text.len(chunk)
+    for i: u64 in 0u64..n {
+        if bounded && cursor.cur_line > max_line {
+            return false
+        }
+        let b = std.text.byte(chunk, i)
+        if b == BYTE_LF {
+            if cursor.line_mode == LINE_CAPTURE {
+                if finalize_captured_line(
+                    line_buf.view_of(),
+                    cursor.cur_line,
+                    cursor.cur_line_byte,
+                    mut state,
+                    mut headings,
+                    mut fences,
+                    record_fences,
+                ) {
+                    cursor.saw_fence_delim = true
+                }
+                line_buf.clear()
+            }
+            cursor.cur_line = cursor.cur_line + 1u64
+            cursor.cur_line_byte = chunk_byte + i + 1u64
+            cursor.lead_spaces = 0u64
+            cursor.line_mode = LINE_INIT
+            if bounded && cursor.cur_line > max_line {
+                return false
+            }
+        } else if cursor.line_mode == LINE_SKIP {
+            // Fast skip for non-heading, non-fence body lines.
+        } else if cursor.line_mode == LINE_CAPTURE {
+            line_buf.push_byte(b)
+        } else {
+            // LINE_INIT
+            if b == BYTE_SPACE {
+                if cursor.lead_spaces < 3u64 {
+                    cursor.lead_spaces = cursor.lead_spaces + 1u64
+                } else {
+                    cursor.line_mode = LINE_SKIP
+                }
+            } else if b == BYTE_HASH && !state.active {
+                cursor.line_mode = LINE_CAPTURE
+                line_buf.push_byte(b)
+            } else if b == BYTE_BACKTICK || b == BYTE_TILDE {
+                if !state.active || b == state.ch {
+                    cursor.line_mode = LINE_CAPTURE
+                    line_buf.push_byte(b)
+                } else {
+                    cursor.line_mode = LINE_SKIP
+                }
+            } else {
+                cursor.line_mode = LINE_SKIP
+            }
+        }
+    }
+    true
+}
+
+/// Streams a `Rope` from `start_byte` through `max_line` (inclusive, or full document
+/// when `bounded == false`). Handles lines split across arbitrary Rope leaf boundaries.
+priv fn scan_rope_range(
+    rope: bloodnote.rope.Rope,
+    start_byte: u64,
+    start_line: u64,
+    max_line: u64,
+    bounded: bool,
+    initial_fence: FenceState,
+    record_fences: bool,
+) -> ScanResult {
+    let headings: Vec<bloodnote.types.Heading> = Vec.new()
+    let fences: Vec<FenceSpan> = Vec.new()
+    let state = initial_fence
+    let cursor = ScanCursor {
+        cur_line: start_line,
+        cur_line_byte: start_byte,
+        lead_spaces: 0u64,
+        line_mode: LINE_INIT,
+        saw_fence_delim: false,
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(128u64)
+
+    if start_byte == 0u64 {
+        rope.for_each_chunk(|chunk_byte: u64, _chunk_line: u64, chunk: view str| -> bool {
+            scan_chunk_bytes(
+                chunk_byte,
+                chunk,
+                max_line,
+                bounded,
+                record_fences,
+                mut cursor,
+                mut state,
+                mut line_buf,
+                mut headings,
+                mut fences,
+            )
+        })
+    } else {
+        rope.for_each_chunk_from(start_byte, |chunk_byte: u64, _chunk_line: u64, chunk: view str| -> bool {
+            scan_chunk_bytes(
+                chunk_byte,
+                chunk,
+                max_line,
+                bounded,
+                record_fences,
+                mut cursor,
+                mut state,
+                mut line_buf,
+                mut headings,
+                mut fences,
+            )
+        })
+    }
+
+    // Finalize trailing line without terminating `\n`.
+    if cursor.line_mode == LINE_CAPTURE && (!bounded || cursor.cur_line <= max_line) {
+        if finalize_captured_line(
+            line_buf.view_of(),
+            cursor.cur_line,
+            cursor.cur_line_byte,
+            mut state,
+            mut headings,
+            mut fences,
+            record_fences,
+        ) {
+            cursor.saw_fence_delim = true
+        }
+    }
+
+    if record_fences && state.active {
+        fences.push(FenceSpan {
+            start_line: state.start_line,
+            end_line: 0u64,
+            closed: false,
+            ch: state.ch,
+            len: state.len,
+        })
+    }
+
+    ScanResult { headings, fences, saw_fence_delim: cursor.saw_fence_delim }
+}
+
+// ============================================================================
+// Binary search helpers
+// ============================================================================
+
+/// Returns index of the first heading with `line >= target`, or `len` if none.
+priv fn lower_bound_heading(items: [bloodnote.types.Heading], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if items[mid].line < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns index of the first heading with `line > target`, or `len` if none.
+priv fn upper_bound_heading(items: [bloodnote.types.Heading], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if items[mid].line <= target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn lower_bound_u64(vals: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = vals.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if vals[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn contains_u64_sorted(vals: [u64], target: u64) -> bool {
+    let idx = lower_bound_u64(vals, target)
+    idx < vals.len && vals[idx] == target
+}
+
+priv fn insert_u64_sorted(mut vals: Vec<u64>, target: u64) -> bool {
+    let idx = lower_bound_u64(vals.view_of(), target)
+    if idx < vals.len() && vals[idx] == target {
+        return false
+    }
+    let n = vals.len()
+    vals.push(target)
+    // Shift right from n down to idx + 1.
+    let i: u64 = n
+    while i > idx {
+        vals[i] = vals[i - 1u64]
+        i = i - 1u64
+    }
+    vals[idx] = target
+    true
+}
+
+priv fn remove_u64_sorted(mut vals: Vec<u64>, target: u64) -> bool {
+    let idx = lower_bound_u64(vals.view_of(), target)
+    if idx >= vals.len() || vals[idx] != target {
+        return false
+    }
+    let n = vals.len()
+    for i: u64 in idx..(n - 1u64) {
+        vals[i] = vals[i + 1u64]
+    }
+    vals.truncate(n - 1u64)
+    true
+}
+
+/// Checks if any fence opening or closing delimiter falls within `[start_line, end_line]`.
+priv fn has_fence_delimiter_in_range(fences: [FenceSpan], start_line: u64, end_line: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = fences.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let f = fences[mid]
+        if f.closed && f.end_line < start_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i: u64 = lo
+    while i < fences.len {
+        let f = fences[i]
+        if f.start_line > end_line {
+            return false
+        }
+        if f.start_line >= start_line && f.start_line <= end_line {
+            return true
+        }
+        if f.closed && f.end_line >= start_line && f.end_line <= end_line {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Returns the active fence state immediately before `line`.
+priv fn fence_state_before_line(fences: [FenceSpan], line: u64) -> FenceState {
+    if line == 0u64 || fences.len == 0u64 {
+        return FenceState { active: false, ch: 0u8, len: 0u64, start_line: 0u64 }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = fences.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if fences[mid].start_line < line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return FenceState { active: false, ch: 0u8, len: 0u64, start_line: 0u64 }
+    }
+    let cand = fences[lo - 1u64]
+    if !cand.closed || cand.end_line >= line {
+        FenceState { active: true, ch: cand.ch, len: cand.len, start_line: cand.start_line }
+    } else {
+        FenceState { active: false, ch: 0u8, len: 0u64, start_line: 0u64 }
+    }
+}
+
+// ============================================================================
+// OutlineIndex public API
+// ============================================================================
+
+/// Creates an empty `OutlineIndex`.
+pub fn OutlineIndex.empty() -> OutlineIndex {
+    OutlineIndex {
+        items: Vec.new(),
+        fences: Vec.new(),
+        total_bytes: 0u64,
+        total_lines: 1u64,
+    }
+}
+
+/// Builds a complete `OutlineIndex` by streaming chunks directly from `rope`.
+pub fn OutlineIndex.from_rope(rope: bloodnote.rope.Rope) -> OutlineIndex {
+    let init = FenceState { active: false, ch: 0u8, len: 0u64, start_line: 0u64 }
+    let res = scan_rope_range(rope, 0u64, 0u64, 0u64, false, init, true)
+    OutlineIndex {
+        items: res.headings,
+        fences: res.fences,
+        total_bytes: rope.byte_len(),
+        total_lines: rope.line_count(),
+    }
+}
+
+/// Returns a slice view over all extracted headings in ascending line order.
+pub fn OutlineIndex.headings(o: OutlineIndex) -> [bloodnote.types.Heading] {
+    o.items.view_of()
+}
+
+/// Returns the number of headings in the outline.
+pub fn OutlineIndex.len(o: OutlineIndex) -> u64 {
+    o.items.len()
+}
+
+/// Returns `true` if the outline contains no headings.
+pub fn OutlineIndex.is_empty(o: OutlineIndex) -> bool {
+    o.items.len() == 0u64
+}
+
+/// Returns a copy of the heading at index `idx`, or `.None` if out of bounds.
+pub fn OutlineIndex.get(o: OutlineIndex, idx: u64) -> Option<bloodnote.types.Heading> {
+    if idx >= o.items.len() {
+        return .None
+    }
+    let h = o.items[idx]
+    .Some(bloodnote.types.Heading {
+        line: h.line,
+        byte_offset: h.byte_offset,
+        level: h.level,
+        title: h.title.clone(),
+    })
+}
+
+/// Returns the index of the heading located exactly at `line`, if any (`O(log h)`).
+pub fn OutlineIndex.heading_index_at_line(o: OutlineIndex, line: u64) -> Option<u64> {
+    let idx = lower_bound_heading(o.items.view_of(), line)
+    if idx < o.items.len() && o.items[idx].line == line {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+/// Returns the index of the closest heading at or above `line` (`O(log h)`).
+pub fn OutlineIndex.active_heading_for_line(o: OutlineIndex, line: u64) -> Option<u64> {
+    let ub = upper_bound_heading(o.items.view_of(), line)
+    if ub == 0u64 {
+        .None
+    } else {
+        .Some(ub - 1u64)
+    }
+}
+
+/// Returns `true` if a fenced code block is active when entering `line`
+/// (an opening fence started strictly before `line` and has not closed
+/// strictly before `line`). Runs in `O(log f)`.
+pub fn OutlineIndex.in_code_fence_before_line(o: OutlineIndex, line: u64) -> bool {
+    fence_state_before_line(o.fences.view_of(), line).active
+}
+
+/// Returns `true` if `line` is strictly inside a fenced code block
+/// (after the opening fence line and before the closing fence line, or
+/// up to EOF for unclosed fences). Runs in `O(log f)`.
+pub fn OutlineIndex.is_line_in_code_fence(o: OutlineIndex, line: u64) -> bool {
+    if line == 0u64 || o.fences.len() == 0u64 {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = o.fences.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if o.fences[mid].start_line < line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return false
+    }
+    let cand = o.fences[lo - 1u64]
+    !cand.closed || line < cand.end_line
+}
+
+/// Computes the last logical line belonging to the section of `heading_idx`.
+/// Stops at the line before the next heading with `level <= this.level`, or `total_lines - 1`.
+pub fn OutlineIndex.section_end_line(o: OutlineIndex, heading_idx: u64, total_lines: u64) -> u64
+    requires heading_idx < OutlineIndex.len(o) && total_lines > 0u64
+    ensures { end_line => end_line < total_lines }
+{
+    let this_h = o.items[heading_idx]
+    let this_lvl: u8 = this_h.level
+    let n = o.items.len()
+    let i: u64 = heading_idx + 1u64
+    while i < n {
+        let next_h = o.items[i]
+        let next_lvl: u8 = next_h.level
+        if next_lvl <= this_lvl {
+            let candidate = if next_h.line > 0u64 { next_h.line - 1u64 } else { 0u64 }
+            return if candidate < total_lines { candidate } else { total_lines - 1u64 }
+        }
+        i = i + 1u64
+    }
+    total_lines - 1u64
+}
+
+/// Incrementally updates `o` after an edit replaced lines `[edit_start_line, old_end_line]`
+/// with `[edit_start_line, new_end_line]` in `rope`.
+///
+/// When no fenced code block delimiter was touched, added, or removed, only the affected
+/// line range is rescanned and subsequent headings/fences are shifted in place.
+/// Falls back cleanly to a full rescan if fence parity changes or ranges are invalid.
+pub fn OutlineIndex.update_after_edit(
+    mut o: OutlineIndex,
+    rope: bloodnote.rope.Rope,
+    edit_start_line: u64,
+    old_end_line: u64,
+    new_end_line: u64,
+) {
+    let new_total_lines = rope.line_count()
+    let new_total_bytes = rope.byte_len()
+
+    // Guard against malformed or out-of-range edit bounds.
+    if old_end_line < edit_start_line
+        || new_end_line < edit_start_line
+        || edit_start_line >= new_total_lines
+        || new_total_lines == 0u64
+    {
+        o = OutlineIndex.from_rope(rope)
+        return
+    }
+
+    // If any old fence delimiter lived in the replaced range, fence parity may have changed.
+    if has_fence_delimiter_in_range(o.fences.view_of(), edit_start_line, old_end_line) {
+        o = OutlineIndex.from_rope(rope)
+        return
+    }
+
+    let start_byte_res: Result<u64, bloodnote.types.NoteError> = try {
+        rope.line_to_byte(edit_start_line)?
+    }
+    let start_byte: u64 = match start_byte_res {
+        .Ok(b) => b,
+        .Err(_) => {
+            o = OutlineIndex.from_rope(rope)
+            return
+        },
+    }
+
+    let initial_fence = fence_state_before_line(o.fences.view_of(), edit_start_line)
+    let clamped_new_end = if new_end_line < new_total_lines {
+        new_end_line
+    } else {
+        new_total_lines - 1u64
+    }
+
+    let res = scan_rope_range(
+        rope,
+        start_byte,
+        edit_start_line,
+        clamped_new_end,
+        true,
+        initial_fence,
+        false,
+    )
+
+    // If a fence delimiter was inserted or closed inside the edited range, fall back to full rescan.
+    if res.saw_fence_delim {
+        o = OutlineIndex.from_rope(rope)
+        return
+    }
+
+    let delta_lines: i64 = clamped_new_end.to_i64() - old_end_line.to_i64()
+    let delta_bytes: i64 = new_total_bytes.to_i64() - o.total_bytes.to_i64()
+
+    // Splice headings: keep [0..first_affected), insert res.headings, keep shifted [after_old..len).
+    let first_affected = lower_bound_heading(o.items.view_of(), edit_start_line)
+    let after_old = upper_bound_heading(o.items.view_of(), old_end_line)
+    let old_n = o.items.len()
+    let tail_n = old_n - after_old
+    let new_items: Vec<bloodnote.types.Heading> = Vec.with_capacity(first_affected + res.headings.len() + tail_n)
+
+    for i: u64 in 0u64..first_affected {
+        let h = o.items[i]
+        new_items.push(bloodnote.types.Heading {
+            line: h.line,
+            byte_offset: h.byte_offset,
+            level: h.level,
+            title: h.title.clone(),
+        })
+    }
+    for i: u64 in 0u64..res.headings.len() {
+        let h = res.headings[i]
+        new_items.push(bloodnote.types.Heading {
+            line: h.line,
+            byte_offset: h.byte_offset,
+            level: h.level,
+            title: h.title.clone(),
+        })
+    }
+    for i: u64 in after_old..old_n {
+        let h = o.items[i]
+        new_items.push(bloodnote.types.Heading {
+            line: shift_u64(h.line, delta_lines),
+            byte_offset: shift_u64(h.byte_offset, delta_bytes),
+            level: h.level,
+            title: h.title.clone(),
+        })
+    }
+
+    // Shift fence spans outside the untouched edit range.
+    if delta_lines != 0i64 {
+        for i: u64 in 0u64..o.fences.len() {
+            let f = o.fences[i]
+            if f.start_line > old_end_line {
+                let new_start = shift_u64(f.start_line, delta_lines)
+                let new_end = if f.closed { shift_u64(f.end_line, delta_lines) } else { 0u64 }
+                o.fences[i] = FenceSpan {
+                    start_line: new_start,
+                    end_line: new_end,
+                    closed: f.closed,
+                    ch: f.ch,
+                    len: f.len,
+                }
+            } else if f.start_line < edit_start_line && f.closed && f.end_line > old_end_line {
+                o.fences[i] = FenceSpan {
+                    start_line: f.start_line,
+                    end_line: shift_u64(f.end_line, delta_lines),
+                    closed: true,
+                    ch: f.ch,
+                    len: f.len,
+                }
+            }
+        }
+    }
+
+    o.items = new_items
+    o.total_bytes = new_total_bytes
+    o.total_lines = new_total_lines
+}
+
+// ============================================================================
+// FoldState internal helpers & public API
+// ============================================================================
+
+/// Recomputes sorted, non-overlapping top-level `active_ranges` and cumulative
+/// `prefix_hidden` counts from `collapsed_headings` and `outline`.
+priv fn FoldState.rebuild_active(mut f: FoldState, outline: OutlineIndex, total_lines: u64) {
+    f.active_ranges.clear()
+    f.prefix_hidden.clear()
+    if total_lines == 0u64 || f.collapsed_headings.len() == 0u64 || outline.len() == 0u64 {
+        return
+    }
+    let has_prev = false
+    let prev_heading: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let running_hidden: u64 = 0u64
+
+    for i: u64 in 0u64..f.collapsed_headings.len() {
+        let hl = f.collapsed_headings[i]
+        if outline.heading_index_at_line(hl) is .Some(h_idx) {
+            let end_line = outline.section_end_line(h_idx, total_lines)
+            if end_line > hl {
+                if !has_prev {
+                    has_prev = true
+                    prev_heading = hl
+                    prev_end = end_line
+                } else if hl <= prev_end {
+                    // Nested fold inside the active parent fold: merge without double-counting.
+                    if end_line > prev_end {
+                        prev_end = end_line
+                    }
+                } else {
+                    let r = bloodnote.types.fold_range(prev_heading, prev_end)
+                    running_hidden = running_hidden + (r.end_line - r.start_line + 1u64)
+                    f.active_ranges.push(r)
+                    f.prefix_hidden.push(running_hidden)
+                    prev_heading = hl
+                    prev_end = end_line
+                }
+            }
+        }
+    }
+
+    if has_prev {
+        let r = bloodnote.types.fold_range(prev_heading, prev_end)
+        running_hidden = running_hidden + (r.end_line - r.start_line + 1u64)
+        f.active_ranges.push(r)
+        f.prefix_hidden.push(running_hidden)
+    }
+}
+
+/// Creates an empty `FoldState` with no collapsed sections.
+pub fn FoldState.new() -> FoldState {
+    FoldState {
+        collapsed_headings: Vec.new(),
+        active_ranges: Vec.new(),
+        prefix_hidden: Vec.new(),
+    }
+}
+
+/// Collapses the section starting at `heading_line`.
+pub fn FoldState.fold_heading(mut f: FoldState, outline: OutlineIndex, heading_line: u64, total_lines: u64) {
+    if !(outline.heading_index_at_line(heading_line) is .Some) {
+        return
+    }
+    if insert_u64_sorted(mut f.collapsed_headings, heading_line) {
+        f.rebuild_active(outline, total_lines)
+    }
+}
+
+/// Expands the section starting at `heading_line`, restoring any nested folds inside it.
+pub fn FoldState.unfold_heading(mut f: FoldState, outline: OutlineIndex, heading_line: u64, total_lines: u64) {
+    if remove_u64_sorted(mut f.collapsed_headings, heading_line) {
+        f.rebuild_active(outline, total_lines)
+    }
+}
+
+/// Toggles the folded state of `heading_line` and returns its new folded state.
+pub fn FoldState.toggle_fold(mut f: FoldState, outline: OutlineIndex, heading_line: u64, total_lines: u64) -> bool {
+    if contains_u64_sorted(f.collapsed_headings.view_of(), heading_line) {
+        let _ = remove_u64_sorted(mut f.collapsed_headings, heading_line)
+        f.rebuild_active(outline, total_lines)
+        false
+    } else if outline.heading_index_at_line(heading_line) is .Some {
+        let _ = insert_u64_sorted(mut f.collapsed_headings, heading_line)
+        f.rebuild_active(outline, total_lines)
+        true
+    } else {
+        false
+    }
+}
+
+/// Collapses every heading with `level >= min_level`.
+pub fn FoldState.fold_all_at_level(
+    mut f: FoldState,
+    outline: OutlineIndex,
+    min_level: bloodnote.types.HeadingLevel,
+    total_lines: u64,
+) {
+    let min_lvl: u8 = min_level
+    let changed = false
+    let n = outline.len()
+    for i: u64 in 0u64..n {
+        let h = outline.items[i]
+        let lvl: u8 = h.level
+        if lvl >= min_lvl {
+            if insert_u64_sorted(mut f.collapsed_headings, h.line) {
+                changed = true
+            }
+        }
+    }
+    if changed {
+        f.rebuild_active(outline, total_lines)
+    }
+}
+
+/// Expands all collapsed sections.
+pub fn FoldState.unfold_all(mut f: FoldState) {
+    f.collapsed_headings.clear()
+    f.active_ranges.clear()
+    f.prefix_hidden.clear()
+}
+
+/// Unfolds every collapsed section that hides `logical_line` (including nested folds),
+/// guaranteeing that `logical_line` becomes visible. Returns `true` if any fold changed.
+pub fn FoldState.unfold_containing(
+    mut f: FoldState,
+    outline: OutlineIndex,
+    logical_line: u64,
+    total_lines: u64,
+) -> bool {
+    if total_lines == 0u64 || f.collapsed_headings.len() == 0u64 {
+        return false
+    }
+    let kept: Vec<u64> = Vec.with_capacity(f.collapsed_headings.len())
+    let unfolded_any = false
+    for i: u64 in 0u64..f.collapsed_headings.len() {
+        let hl = f.collapsed_headings[i]
+        let hides_line = false
+        if hl < logical_line {
+            if outline.heading_index_at_line(hl) is .Some(h_idx) {
+                let end_line = outline.section_end_line(h_idx, total_lines)
+                if logical_line <= end_line {
+                    hides_line = true
+                }
+            }
+        }
+        if hides_line {
+            unfolded_any = true
+        } else {
+            kept.push(hl)
+        }
+    }
+    if unfolded_any {
+        f.collapsed_headings = kept
+        f.rebuild_active(outline, total_lines)
+    }
+    unfolded_any
+}
+
+/// Returns `true` if `heading_line` is marked as collapsed (even if shadowed by a parent fold).
+pub fn FoldState.is_heading_folded(f: FoldState, heading_line: u64) -> bool {
+    contains_u64_sorted(f.collapsed_headings.view_of(), heading_line)
+}
+
+/// Returns the number of hidden lines directly under an active collapsed heading
+/// (for rendering the `⋯ N lines` indicator). Returns `0` if not an active top-level fold.
+pub fn FoldState.hidden_lines_under(f: FoldState, heading_line: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = f.active_ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = f.active_ranges[mid]
+        if r.heading_line < heading_line {
+            lo = mid + 1u64
+        } else if r.heading_line > heading_line {
+            hi = mid
+        } else {
+            return r.end_line - r.start_line + 1u64
+        }
+    }
+    0u64
+}
+
+/// Returns the total number of hidden logical lines across all active non-overlapping folds.
+pub fn FoldState.total_hidden_lines(f: FoldState) -> u64 {
+    let k = f.prefix_hidden.len()
+    if k == 0u64 {
+        0u64
+    } else {
+        f.prefix_hidden[k - 1u64]
+    }
+}
+
+/// Returns the number of active non-overlapping top-level `FoldRange`s.
+pub fn FoldState.active_range_count(f: FoldState) -> u64 {
+    f.active_ranges.len()
+}
+
+/// Returns the number of visible logical lines (`total_logical_lines - total_hidden_lines`).
+pub fn FoldState.visible_line_count(f: FoldState, total_logical_lines: u64) -> u64 {
+    let hidden = f.total_hidden_lines()
+    if total_logical_lines >= hidden {
+        total_logical_lines - hidden
+    } else {
+        0u64
+    }
+}
+
+/// Maps a visible line index to its logical line index in `O(log k)` time.
+pub fn FoldState.visible_to_logical(f: FoldState, visible_line: u64, total_logical_lines: u64) -> u64
+    requires visible_line < FoldState.visible_line_count(f, total_logical_lines)
+    ensures { logical => logical >= visible_line && logical < total_logical_lines }
+{
+    let k = f.active_ranges.len()
+    if k == 0u64 {
+        return visible_line
+    }
+    // Find first active range `i` whose visible start offset `r.start_line - prev_hidden > visible_line`.
+    let lo: u64 = 0u64
+    let hi: u64 = k
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let prev_hidden = if mid == 0u64 { 0u64 } else { f.prefix_hidden[mid - 1u64] }
+        let vis_before = f.active_ranges[mid].start_line - prev_hidden
+        if vis_before <= visible_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let hidden_before = if lo == 0u64 { 0u64 } else { f.prefix_hidden[lo - 1u64] }
+    visible_line + hidden_before
+}
+
+/// Maps a logical line index to its visible line index in `O(log k)` time.
+/// Returns `.None` if `logical_line` is hidden inside an active fold range.
+pub fn FoldState.logical_to_visible(f: FoldState, logical_line: u64) -> Option<u64>
+    ensures { res => match res { .Some(v) => v <= logical_line, .None => true } }
+{
+    let k = f.active_ranges.len()
+    if k == 0u64 {
+        return .Some(logical_line)
+    }
+    // Find first active range with `end_line >= logical_line`.
+    let lo: u64 = 0u64
+    let hi: u64 = k
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if f.active_ranges[mid].end_line < logical_line {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == k {
+        return .Some(logical_line - f.prefix_hidden[k - 1u64])
+    }
+    let r = f.active_ranges[lo]
+    if logical_line >= r.start_line {
+        return .None
+    }
+    let prev_hidden = if lo == 0u64 { 0u64 } else { f.prefix_hidden[lo - 1u64] }
+    .Some(logical_line - prev_hidden)
+}
+
+/// Shifts collapsed heading positions after an edit at `edit_line` that changed
+/// the document length by `delta_lines`, then rebuilds active ranges against `outline`.
+pub fn FoldState.adjust_after_edit(
+    mut f: FoldState,
+    outline: OutlineIndex,
+    edit_line: u64,
+    delta_lines: i64,
+    total_lines: u64,
+) {
+    let next: Vec<u64> = Vec.with_capacity(f.collapsed_headings.len())
+    for i: u64 in 0u64..f.collapsed_headings.len() {
+        let hl = f.collapsed_headings[i]
+        let keep = false
+        let mapped: u64 = hl
+        if hl <= edit_line {
+            keep = true
+            mapped = hl
+        } else if delta_lines >= 0i64 {
+            keep = true
+            mapped = hl + delta_lines.to_u64()
+        } else {
+            let del = (0i64 - delta_lines).to_u64()
+            if hl > edit_line + del {
+                keep = true
+                mapped = hl - del
+            }
+        }
+        if keep && mapped < total_lines && (outline.heading_index_at_line(mapped) is .Some) {
+            let _ = insert_u64_sorted(mut next, mapped)
+        }
+    }
+    f.collapsed_headings = next
+    f.rebuild_active(outline, total_lines)
+}

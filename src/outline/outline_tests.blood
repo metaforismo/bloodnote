@@ -1,0 +1,562 @@
+namespace bloodnote.outline
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn outlines_equal(a: OutlineIndex, b: OutlineIndex) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i: u64 in 0u64..a.len() {
+        let ha = a.get(i)
+        let hb = b.get(i)
+        match (ha, hb) {
+            (.Some(x), .Some(y)) => {
+                if x.line != y.line || x.byte_offset != y.byte_offset || x.level != y.level || x.title != y.title {
+                    return false
+                }
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn count_lines_delta(old_text: str, new_text: str) -> i64 {
+    let old_nl: u64 = 0u64
+    for i: u64 in 0u64..old_text.len() {
+        if std.text.byte(old_text, i) == 10u8 {
+            old_nl = old_nl + 1u64
+        }
+    }
+    let new_nl: u64 = 0u64
+    for i: u64 in 0u64..new_text.len() {
+        if std.text.byte(new_text, i) == 10u8 {
+            new_nl = new_nl + 1u64
+        }
+    }
+    new_nl.to_i64() - old_nl.to_i64()
+}
+
+priv fn apply_line_edit_and_update(
+    mut r: bloodnote.rope.Rope,
+    mut o: OutlineIndex,
+    start_line: u64,
+    end_line: u64,
+    replacement: str,
+) -> bool {
+    let res: Result<bool, bloodnote.types.NoteError> = try {
+        let s_br = r.line_byte_range(start_line)?
+        let e_br = r.line_byte_range(end_line)?
+        let _ = bloodnote.rope.Rope.replace(mut r, s_br.start, e_br.end, replacement)?
+        let new_nl: u64 = 0u64
+        for i: u64 in 0u64..replacement.len() {
+            if std.text.byte(replacement, i) == 10u8 {
+                new_nl = new_nl + 1u64
+            }
+        }
+        let new_end_line = start_line + new_nl
+        o.update_after_edit(r, start_line, end_line, new_end_line)
+        let full = OutlineIndex.from_rope(r)
+        outlines_equal(o, full)
+    }
+    match res {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+priv fn heading_level_eq(got: bloodnote.types.HeadingLevel, want: u8) -> bool {
+    let raw: u8 = got
+    raw == want
+}
+
+priv fn check_fold_invariants(f: FoldState, total_lines: u64) -> bool {
+    let vis_count = f.visible_line_count(total_lines)
+    let hidden = f.total_hidden_lines()
+    if vis_count + hidden != total_lines {
+        return false
+    }
+
+    // Track visited visible logical lines to confirm every other line maps to .None.
+    let is_vis: Vec<bool> = Vec.with_capacity(total_lines)
+    for _i: u64 in 0u64..total_lines {
+        is_vis.push(false)
+    }
+
+    let prev_log: u64 = 0u64
+    for v: u64 in 0u64..vis_count {
+        let log = f.visible_to_logical(v, total_lines)
+        if log >= total_lines {
+            return false
+        }
+        if v > 0u64 && log <= prev_log {
+            return false
+        }
+        prev_log = log
+        is_vis[log] = true
+        match f.logical_to_visible(log) {
+            .Some(back) => {
+                if back != v {
+                    return false
+                }
+            },
+            .None => { return false },
+        }
+    }
+
+    for l: u64 in 0u64..total_lines {
+        if !is_vis[l] {
+            if !(f.logical_to_visible(l) is .None) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn build_doc_with_headings(lines: u64, levels: [u8], heading_lines: [u64]) -> str {
+    let out = std.text.with_capacity(lines * 24u64)
+    let hi: u64 = 0u64
+    for l: u64 in 0u64..lines {
+        if hi < heading_lines.len && heading_lines[hi] == l {
+            let lvl = levels[hi]
+            for _k: u8 in 0u8..lvl {
+                out.push("#")
+            }
+            out.push(" Heading ")
+            std.text.push_u64(mut out, l)
+            hi = hi + 1u64
+        } else {
+            out.push("body line ")
+            std.text.push_u64(mut out, l)
+        }
+        if l + 1u64 < lines {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: ATX heading parsing & fenced code blocks
+// ---------------------------------------------------------------------------
+
+test "outline parses atx levels 1..6 spaces closing hashes and unicode" {
+    let doc = "# One\n   ## Two ###   \n### Three###\n####\n##### Five \t ##\n###### Café 🚀 日本語\n####### Seven\n    # FourSpaces\n#NoSpace\n# Escape \\#\n# Empty ###\n"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    assert o.len() == 8u64
+    assert !o.is_empty()
+
+    let hs = o.headings()
+    assert hs.len == 8u64
+
+    assert hs[0u64].line == 0u64
+    assert heading_level_eq(hs[0u64].level, 1u8)
+    assert hs[0u64].title == "One"
+    assert hs[0u64].byte_offset == 0u64
+
+    assert hs[1u64].line == 1u64
+    assert heading_level_eq(hs[1u64].level, 2u8)
+    assert hs[1u64].title == "Two"
+
+    assert hs[2u64].line == 2u64
+    assert heading_level_eq(hs[2u64].level, 3u8)
+    assert hs[2u64].title == "Three###"
+
+    assert hs[3u64].line == 3u64
+    assert heading_level_eq(hs[3u64].level, 4u8)
+    assert hs[3u64].title == ""
+
+    assert hs[4u64].line == 4u64
+    assert heading_level_eq(hs[4u64].level, 5u8)
+    assert hs[4u64].title == "Five"
+
+    assert hs[5u64].line == 5u64
+    assert heading_level_eq(hs[5u64].level, 6u8)
+    assert hs[5u64].title == "Café 🚀 日本語"
+
+    assert hs[6u64].line == 9u64
+    assert heading_level_eq(hs[6u64].level, 1u8)
+    assert hs[6u64].title == "Escape \\#"
+
+    assert hs[7u64].line == 10u64
+    assert heading_level_eq(hs[7u64].level, 1u8)
+    assert hs[7u64].title == "Empty"
+
+    // Verify exact byte_offset matches rope.line_to_byte for every heading.
+    let res: Result<bool, bloodnote.types.NoteError> = try {
+        let all_ok = true
+        for i: u64 in 0u64..o.len() {
+            let h = o.headings()[i]
+            if r.line_to_byte(h.line)? != h.byte_offset {
+                all_ok = false
+                break
+            }
+        }
+        all_ok
+    }
+    match res {
+        .Ok(ok) => assert ok,
+        .Err(_) => assert false,
+    }
+
+    // active_heading_for_line binary search checks.
+    assert o.active_heading_for_line(0u64) == .Some(0u64)
+    assert o.active_heading_for_line(2u64) == .Some(2u64)
+    assert o.active_heading_for_line(7u64) == .Some(5u64)
+    assert o.active_heading_for_line(9u64) == .Some(6u64)
+    assert o.active_heading_for_line(99u64) == .Some(7u64)
+}
+
+test "outline skips fenced code blocks with backticks and tildes" {
+    let doc = "# Before\n```markdown\n# Not a heading\n~~~\n## Still inside backticks\n```\n## Between\n~~~~\n# Not a heading either\n```\n### Still inside tildes\n~~~~\n#### After\n```info`with`ticks\n##### Not fenced\n```unclosed\n###### Inside unclosed fence"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+
+    assert o.len() == 4u64
+    let hs = o.headings()
+    assert hs[0u64].title == "Before"
+    assert hs[1u64].title == "Between"
+    assert hs[2u64].title == "After"
+    assert hs[3u64].title == "Not fenced"
+}
+
+test "outline handles headings split across multi-leaf rope chunks" {
+    let body = std.text.with_capacity(12000u64)
+    body.push("# Start Heading\n")
+    while body.len() < 3830u64 {
+        body.push("0123456789abcdef\n")
+    }
+    // Deliberately straddle the ~3840-byte BULK_LEAF_BYTES chunk boundary with a heading.
+    body.push("## Straddling Boundary 🚀 Heading ###\n")
+    while body.len() < 8200u64 {
+        body.push("plain body content line here\n")
+    }
+    body.push("### End Heading\n")
+
+    let r = bloodnote.rope.Rope.from_str(body)
+    assert r.leaf_count() > 1u64
+    let o = OutlineIndex.from_rope(r)
+    assert o.len() == 3u64
+    assert o.headings()[0u64].title == "Start Heading"
+    assert o.headings()[1u64].title == "Straddling Boundary 🚀 Heading"
+    assert o.headings()[2u64].title == "End Heading"
+
+    // Check section_end_line boundaries.
+    let total = r.line_count()
+    assert o.section_end_line(0u64, total) == total - 1u64
+    assert o.section_end_line(1u64, total) == total - 1u64
+    assert o.section_end_line(2u64, total) == total - 1u64
+}
+
+test "outline incremental update_after_edit matches full rescan" {
+    let doc = "# Alpha\nline 1\nline 2\n## Beta\nline 4\nline 5\n### Gamma\nline 7\n# Delta\nline 9"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    assert o.len() == 4u64
+
+    // 1. Edit before first heading (insert a new line).
+    assert apply_line_edit_and_update(mut r, mut o, 0u64, 0u64, "# Alpha Prime\nintro line")
+    assert o.active_heading_for_line(0u64) == .Some(0u64)
+
+    // 2. Edit body between headings (add multiple lines + a new heading).
+    assert apply_line_edit_and_update(mut r, mut o, 2u64, 3u64, "new body a\n## Inserted\nnew body b")
+
+    // 3. Delete a heading line.
+    assert apply_line_edit_and_update(mut r, mut o, 3u64, 3u64, "plain text now")
+
+    // 4. Insert an opening fence (triggers fence fallback rescan).
+    assert apply_line_edit_and_update(mut r, mut o, 2u64, 2u64, "```")
+
+    // 5. Edit text inside the fence (no fence delimiter added/removed).
+    assert apply_line_edit_and_update(mut r, mut o, 4u64, 4u64, "# still fenced\nanother line")
+
+    // 6. Close the fence later (triggers fence fallback rescan).
+    assert apply_line_edit_and_update(mut r, mut o, 6u64, 6u64, "```")
+
+    // 7. Edit after last heading (append lines and new heading).
+    let last = r.line_count() - 1u64
+    assert apply_line_edit_and_update(mut r, mut o, last, last, "tail\n## Final\nend")
+}
+
+test "outline code fence lookups: closed, multiple, unclosed, and incremental edits" {
+    // Line layout:
+    // 0: # Title
+    // 1: ```rust
+    // 2: let x = 1;
+    // 3: # not heading
+    // 4: ```
+    // 5: plain
+    // 6: ~~~~md
+    // 7: ```inner
+    // 8: ~~~~
+    // 9: between
+    // 10: ```python
+    // 11: print(1)
+    // 12: # still unclosed
+    let doc = "# Title\n```rust\nlet x = 1;\n# not heading\n```\nplain\n~~~~md\n```inner\n~~~~\nbetween\n```python\nprint(1)\n# still unclosed"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+
+    // Empty index
+    let empty = OutlineIndex.empty()
+    assert !empty.is_line_in_code_fence(0u64)
+    assert !empty.in_code_fence_before_line(0u64)
+    assert !empty.is_line_in_code_fence(5u64)
+    assert !empty.in_code_fence_before_line(5u64)
+
+    // Before and on opening fence 1
+    assert !o.in_code_fence_before_line(0u64)
+    assert !o.is_line_in_code_fence(0u64)
+    assert !o.in_code_fence_before_line(1u64)
+    assert !o.is_line_in_code_fence(1u64)
+
+    // Strictly inside fence 1 (lines 2, 3)
+    assert o.in_code_fence_before_line(2u64)
+    assert o.is_line_in_code_fence(2u64)
+    assert o.in_code_fence_before_line(3u64)
+    assert o.is_line_in_code_fence(3u64)
+
+    // Closing fence line 4: entering line 4 is inside fence state, line 4 itself is not strictly inside
+    assert o.in_code_fence_before_line(4u64)
+    assert !o.is_line_in_code_fence(4u64)
+
+    // Between fences (line 5)
+    assert !o.in_code_fence_before_line(5u64)
+    assert !o.is_line_in_code_fence(5u64)
+
+    // Second fence (tilde fence containing backticks)
+    assert !o.in_code_fence_before_line(6u64)
+    assert !o.is_line_in_code_fence(6u64)
+    assert o.in_code_fence_before_line(7u64)
+    assert o.is_line_in_code_fence(7u64)
+    assert o.in_code_fence_before_line(8u64)
+    assert !o.is_line_in_code_fence(8u64)
+    assert !o.in_code_fence_before_line(9u64)
+    assert !o.is_line_in_code_fence(9u64)
+
+    // Unclosed fence starting at line 10 extends to EOF
+    assert !o.in_code_fence_before_line(10u64)
+    assert !o.is_line_in_code_fence(10u64)
+    assert o.in_code_fence_before_line(11u64)
+    assert o.is_line_in_code_fence(11u64)
+    assert o.in_code_fence_before_line(12u64)
+    assert o.is_line_in_code_fence(12u64)
+
+    // Incremental edit: insert 2 lines at line 0 (shifts all fences down by 2)
+    assert apply_line_edit_and_update(mut r, mut o, 0u64, 0u64, "# Title\na\nb")
+    assert !o.is_line_in_code_fence(3u64) // new opening fence at line 3
+    assert o.is_line_in_code_fence(4u64)
+    assert o.in_code_fence_before_line(6u64) // new closing fence at line 6
+    assert !o.is_line_in_code_fence(6u64)
+    assert !o.is_line_in_code_fence(7u64)
+    assert o.is_line_in_code_fence(13u64) // unclosed fence shifted 10 -> 12
+
+    // Incremental edit: insert 1 line inside fence 1 (expands closing fence 6 -> 7)
+    assert apply_line_edit_and_update(mut r, mut o, 4u64, 4u64, "let x = 1;\nlet y = 2;")
+    assert o.is_line_in_code_fence(6u64)
+    assert o.in_code_fence_before_line(7u64)
+    assert !o.is_line_in_code_fence(7u64)
+    assert o.is_line_in_code_fence(14u64) // unclosed fence shifted 12 -> 13
+
+    // Incremental edit: close the previously unclosed fence at the end
+    let last_line = r.line_count() - 1u64
+    assert apply_line_edit_and_update(mut r, mut o, last_line, last_line, "# now closed\n```\nafter")
+    let closed_line = last_line + 1u64
+    assert o.in_code_fence_before_line(closed_line)
+    assert !o.is_line_in_code_fence(closed_line)
+    assert !o.in_code_fence_before_line(closed_line + 1u64)
+    assert !o.is_line_in_code_fence(closed_line + 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: Nested section folding & unfold_containing
+// ---------------------------------------------------------------------------
+
+test "fold state nested folding preserves counts and restores child folds" {
+    // Line layout:
+    // 0: # Parent
+    // 1: intro
+    // 2: ## Child A
+    // 3: a1
+    // 4: a2
+    // 5: ## Child B
+    // 6: b1
+    // 7: # Sibling
+    // 8: s1
+    let doc = "# Parent\nintro\n## Child A\na1\na2\n## Child B\nb1\n# Sibling\ns1"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    let total = r.line_count()
+    assert total == 9u64
+
+    let f = FoldState.new()
+    assert f.total_hidden_lines() == 0u64
+    assert f.visible_line_count(total) == 9u64
+    assert f.active_range_count() == 0u64
+    assert check_fold_invariants(f, total)
+
+    // Fold Child A (line 2, hides 3..4 -> 2 lines).
+    assert f.toggle_fold(o, 2u64, total)
+    assert f.is_heading_folded(2u64)
+    assert f.hidden_lines_under(2u64) == 2u64
+    assert f.total_hidden_lines() == 2u64
+    assert f.visible_line_count(total) == 7u64
+    assert f.active_range_count() == 1u64
+    assert check_fold_invariants(f, total)
+
+    // Fold Parent (line 0, hides 1..6 -> 6 lines, shadowing Child A without double-counting).
+    f.fold_heading(o, 0u64, total)
+    assert f.is_heading_folded(0u64)
+    assert f.is_heading_folded(2u64)
+    assert f.hidden_lines_under(0u64) == 6u64
+    assert f.hidden_lines_under(2u64) == 0u64
+    assert f.total_hidden_lines() == 6u64
+    assert f.visible_line_count(total) == 3u64
+    assert f.active_range_count() == 1u64
+    assert f.visible_to_logical(0u64, total) == 0u64
+    assert f.visible_to_logical(1u64, total) == 7u64
+    assert f.visible_to_logical(2u64, total) == 8u64
+    assert check_fold_invariants(f, total)
+
+    // Fold Sibling (line 7, hides 8..8 -> 1 line).
+    f.fold_heading(o, 7u64, total)
+    assert f.total_hidden_lines() == 7u64
+    assert f.active_range_count() == 2u64
+    assert check_fold_invariants(f, total)
+
+    // Unfold Parent: Child A MUST be restored cleanly!
+    f.unfold_heading(o, 0u64, total)
+    assert !f.is_heading_folded(0u64)
+    assert f.is_heading_folded(2u64)
+    assert f.is_heading_folded(7u64)
+    assert f.hidden_lines_under(2u64) == 2u64
+    assert f.hidden_lines_under(7u64) == 1u64
+    assert f.total_hidden_lines() == 3u64
+    assert f.active_range_count() == 2u64
+    assert check_fold_invariants(f, total)
+
+    // Unfold all resets completely.
+    f.unfold_all()
+    assert f.total_hidden_lines() == 0u64
+    assert f.active_range_count() == 0u64
+    assert !f.is_heading_folded(2u64)
+    assert !f.is_heading_folded(7u64)
+    assert check_fold_invariants(f, total)
+}
+
+test "unfold_containing reveals deeply nested hidden line" {
+    let doc = "# L1\nl1 body\n## L2\nl2 body\n### L3\nsecret match\n# After\ntail"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    let total = r.line_count()
+
+    let f = FoldState.new()
+    if bloodnote.types.HeadingLevel.check(1u8) is .Some(l1) {
+        f.fold_all_at_level(o, l1, total)
+    } else {
+        assert false
+    }
+    assert f.is_heading_folded(0u64)
+    assert f.is_heading_folded(2u64)
+    assert f.is_heading_folded(4u64)
+    assert f.logical_to_visible(5u64) is .None
+
+    // Jump to match on line 5 ("secret match") must reveal it by unfolding L1, L2, and L3.
+    assert f.unfold_containing(o, 5u64, total)
+    assert !f.is_heading_folded(0u64)
+    assert !f.is_heading_folded(2u64)
+    assert !f.is_heading_folded(4u64)
+    assert f.logical_to_visible(5u64) is .Some
+    assert check_fold_invariants(f, total)
+
+    // Calling again on an already-visible line returns false.
+    assert !f.unfold_containing(o, 5u64, total)
+}
+
+test "fold state adjust_after_edit shifts folded headings accurately" {
+    let doc = "# A\na1\na2\n# B\nb1\nb2\nb3\n# C\nc1"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    let total = r.line_count()
+
+    let f = FoldState.new()
+    f.fold_heading(o, 3u64, total) // # B
+    f.fold_heading(o, 7u64, total) // # C
+    assert f.active_range_count() == 2u64
+
+    // Insert 2 lines at line 1 (under # A).
+    assert apply_line_edit_and_update(mut r, mut o, 1u64, 1u64, "a1\nextra1\nextra2")
+    let new_total = r.line_count()
+    f.adjust_after_edit(o, 1u64, 2i64, new_total)
+    assert f.is_heading_folded(5u64) // # B shifted 3 -> 5
+    assert f.is_heading_folded(9u64) // # C shifted 7 -> 9
+    assert !f.is_heading_folded(3u64)
+    assert check_fold_invariants(f, new_total)
+}
+
+// ---------------------------------------------------------------------------
+// Property-based test with shrinking via pkg/verify
+// ---------------------------------------------------------------------------
+
+test "property: fold state bijection monotonicity and non-overlap" {
+    verify.property(name: "outline_fold_bijection", seed: 0xF01D_57A7_E001u64, trials: 120u64, shrink_replays: 128u64) { mut t =>
+        let total_lines = t.uint_span(4u64, 60u64)
+        let heading_lines: Vec<u64> = Vec.new()
+        let levels: Vec<u8> = Vec.new()
+
+        for l: u64 in 0u64..total_lines {
+            if t.pick(4u64) == 0u64 {
+                heading_lines.push(l)
+                levels.push((t.pick(6u64) + 1u64).to_u8())
+            }
+        }
+
+        let doc = build_doc_with_headings(total_lines, levels.view_of(), heading_lines.view_of())
+        let r = bloodnote.rope.Rope.from_str(doc)
+        let o = OutlineIndex.from_rope(r)
+        if o.len() != heading_lines.len() {
+            return false
+        }
+
+        let f = FoldState.new()
+        if !check_fold_invariants(f, total_lines) {
+            return false
+        }
+
+        let steps = t.uint_span(1u64, 30u64)
+        for _s: u64 in 0u64..steps {
+            let op = t.pick(6u64)
+            if heading_lines.len() > 0u64 && op == 0u64 {
+                let hl = heading_lines[t.pick(heading_lines.len())]
+                let _ = f.toggle_fold(o, hl, total_lines)
+            } else if heading_lines.len() > 0u64 && op == 1u64 {
+                let hl = heading_lines[t.pick(heading_lines.len())]
+                f.fold_heading(o, hl, total_lines)
+            } else if heading_lines.len() > 0u64 && op == 2u64 {
+                let hl = heading_lines[t.pick(heading_lines.len())]
+                f.unfold_heading(o, hl, total_lines)
+            } else if op == 3u64 {
+                if bloodnote.types.HeadingLevel.check((t.pick(6u64) + 1u64).to_u8()) is .Some(lvl) {
+                    f.fold_all_at_level(o, lvl, total_lines)
+                }
+            } else if op == 4u64 {
+                let target = t.uint_span(0u64, total_lines - 1u64)
+                let _ = f.unfold_containing(o, target, total_lines)
+                if !(f.logical_to_visible(target) is .Some) {
+                    return false
+                }
+            } else {
+                f.unfold_all()
+            }
+
+            if !check_fold_invariants(f, total_lines) {
+                return false
+            }
+        }
+        true
+    }
+}

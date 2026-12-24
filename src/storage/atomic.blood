@@ -1,0 +1,307 @@
+namespace bloodnote.storage
+
+/// Result of running crash recovery on a single note path.
+@derive(Copy, Eq, Show)
+pub enum RecoveryAction {
+    Clean,
+    CleanedOrphanTmp,
+    RestoredFromBackup,
+}
+
+/// Non-clean recovery action recorded while scanning a vault directory.
+@derive(Eq, Show)
+pub struct RecoveryEvent {
+    pub path: str,
+    pub action: RecoveryAction,
+}
+
+priv fn atom_parent_dir(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => if std.text.len(p) == 0u64 {
+            "."
+        } else {
+            let out: str = std.text.with_capacity(std.text.len(p))
+            out.push(p)
+            out
+        },
+        .None => ".",
+    }
+}
+
+priv fn atom_sync_dir_durable(dir: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let target: str = if dir.len() == 0u64 { "." } else { dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+    } catch {
+        e => {
+            let ignore: bool = match e.kind {
+                .Invalid => true,
+                .Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL,
+                _ => false,
+            }
+            if !ignore {
+                fail bloodnote.effects.io_err(e)
+            }
+        },
+    }
+}
+
+priv fn atom_remove_if_exists(path: str) -> bool needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !exists {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => match e.kind {
+            .NotFound => return false,
+            _ => fail bloodnote.effects.io_err(e),
+        },
+    }
+    true
+}
+
+priv fn atom_write_synced_file(path: str, content: [u8]) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let _ = atom_remove_if_exists(path)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if write_err is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail bloodnote.effects.io_err(e)
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(path)
+            fail bloodnote.effects.io_err(e)
+        },
+    }
+}
+
+/// Durably and atomically writes `content` to `path` using a sibling `$path.tmp` and `$path.bak`
+/// backup protocol so a crash at any step leaves either the old committed version or the new
+/// version intact on disk.
+pub fn write_note_atomic(path: str, content: [u8]) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let tmp_path: str = "${path}.tmp"
+    let bak_path: str = "${path}.bak"
+    let dir: str = atom_parent_dir(path)
+
+    // 1. Write and stably sync the new content to a sibling temp file.
+    atom_write_synced_file(tmp_path, content)?
+
+    // 2. If a live note already exists, durably back it up to `$path.bak` before replacing.
+    let live_exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    let created_bak: bool = false
+    if live_exists {
+        let old_bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail bloodnote.effects.io_err(e),
+        }
+        try {
+            std.sys.Fs.write_durable(bak_path, old_bytes, std.os.SyncMode.Stable)?
+        } catch {
+            e => fail bloodnote.effects.io_err(e),
+        }
+        created_bak = true
+    }
+
+    // 3. Atomically replace `path` with the synced temp file, then sync the parent directory.
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    atom_sync_dir_durable(dir)?
+
+    // 4. Remove the backup only after the renamed note is durably linked in the directory.
+    if created_bak {
+        let _ = atom_remove_if_exists(bak_path)?
+        atom_sync_dir_durable(dir)?
+    }
+}
+
+/// UTF-8 string wrapper around [[write_note_atomic]].
+pub fn write_note_text_atomic(path: str, content: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let bytes: [u8] = content
+    write_note_atomic(path, bytes)?
+}
+
+/// Recovers a single note path after a potential crash:
+/// - removes any uncommitted `$path.tmp`,
+/// - restores `$path.bak` -> `path` when `path` is missing (or 0 bytes with a non-empty backup),
+/// - otherwise deletes stale `$path.bak`.
+pub fn recover_note_path(path: str) -> RecoveryAction needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let tmp_path: str = "${path}.tmp"
+    let bak_path: str = "${path}.bak"
+    let dir: str = atom_parent_dir(path)
+
+    let removed_tmp: bool = atom_remove_if_exists(tmp_path)?
+
+    let live_exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    let bak_exists: bool = try {
+        std.sys.Fs.exists(bak_path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+
+    let need_restore: bool = false
+    if bak_exists {
+        if !live_exists {
+            need_restore = true
+        } else {
+            let live_st: std.sys.Stat = try {
+                std.sys.Fs.stat(path)?
+            } catch {
+                e => fail bloodnote.effects.io_err(e),
+            }
+            let bak_st: std.sys.Stat = try {
+                std.sys.Fs.stat(bak_path)?
+            } catch {
+                e => fail bloodnote.effects.io_err(e),
+            }
+            if live_st.len == 0u64 && bak_st.len > 0u64 {
+                need_restore = true
+            }
+        }
+    }
+
+    if need_restore {
+        try {
+            std.sys.Fs.rename(bak_path, path)?
+        } catch {
+            e => fail bloodnote.effects.io_err(e),
+        }
+        atom_sync_dir_durable(dir)?
+        return RecoveryAction.RestoredFromBackup
+    }
+
+    let removed_bak: bool = false
+    if bak_exists {
+        removed_bak = atom_remove_if_exists(bak_path)?
+    }
+
+    if removed_tmp || removed_bak {
+        atom_sync_dir_durable(dir)?
+    }
+
+    if removed_tmp {
+        RecoveryAction.CleanedOrphanTmp
+    } else {
+        RecoveryAction.Clean
+    }
+}
+
+priv fn atom_ends_with_ascii(s: str, suffix: str) -> bool {
+    let sn: u64 = s.len()
+    let xn: u64 = suffix.len()
+    if sn < xn {
+        return false
+    }
+    let off: u64 = sn - xn
+    for i: u64 in 0u64..xn {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn atom_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i: u64 in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn atom_recover_single_dir(dir: str, mut events: Vec<RecoveryEvent>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    let seen_bases: Vec<str> = []
+    for i: u64 in 0u64..entries.len() {
+        let entry: std.sys.DirEntry = entries[i]
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let name: str = entry.name
+        let base_name: str = if atom_ends_with_ascii(name, ".tmp") {
+            let out: str = std.text.with_capacity(name.len() - 4u64)
+            out.push(name[0u64..(name.len() - 4u64)])
+            out
+        } else if atom_ends_with_ascii(name, ".bak") {
+            let out: str = std.text.with_capacity(name.len() - 4u64)
+            out.push(name[0u64..(name.len() - 4u64)])
+            out
+        } else {
+            continue
+        }
+        if base_name.len() == 0u64 {
+            continue
+        }
+        let base_path: str = std.path.join(dir, base_name)
+        if atom_contains_str(seen_bases, base_path) {
+            continue
+        }
+        seen_bases.push(base_path.clone())
+        let action: RecoveryAction = recover_note_path(base_path)?
+        if !(action is RecoveryAction.Clean) {
+            events.push(RecoveryEvent { path: base_path, action })
+        }
+    }
+}
+
+/// Scans `vault_dir` (and `vault_dir/notes` if present) for orphan `.tmp` / `.bak` files and
+/// recovers each affected note path, returning all non-clean recovery events.
+pub fn recover_vault_dir(vault_dir: str) -> Vec<RecoveryEvent> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let events: Vec<RecoveryEvent> = []
+    atom_recover_single_dir(vault_dir, mut events)?
+    let notes_dir: str = std.path.join(vault_dir, "notes")
+    atom_recover_single_dir(notes_dir, mut events)?
+    events
+}

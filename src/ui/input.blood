@@ -1,0 +1,159 @@
+/// A single line text input: value, caret and selection, with no view of its own.
+/// Overlays, the find bar and the palette prompts all edit through it.
+namespace bloodnote.ui
+
+pub struct LineInput {
+    pub text: str,
+    pub caret: u64,
+    pub anchor: u64,
+    /// Uncommitted text from an input method, shown at the caret.
+    pub preedit: str,
+}
+
+pub fn LineInput.new() -> LineInput { LineInput { text: "", caret: 0u64, anchor: 0u64, preedit: "" } }
+
+/// Replaces the value and selects all of it, so typing starts over.
+pub fn LineInput.set(mut f: LineInput, text: str) {
+    f.text = text.clone()
+    f.anchor = 0u64
+    f.caret = text.len()
+    f.preedit = ""
+}
+
+pub fn LineInput.clear(mut f: LineInput) { f.set("") }
+
+pub fn LineInput.range(f: LineInput) -> (u64, u64) {
+    if f.caret < f.anchor { (f.caret, f.anchor) } else { (f.anchor, f.caret) }
+}
+
+pub fn LineInput.selected(f: LineInput) -> str {
+    let (a, b) = f.range()
+    f.text[a..b].clone()
+}
+
+/// Types `text` over the selection. Line breaks become spaces.
+pub fn LineInput.insert(mut f: LineInput, text: str) {
+    let (a, b) = f.range()
+    let out = f.text[0u64..a].clone()
+    for i in 0u64..text.len() {
+        if text.byte(i) == 10u8 || text.byte(i) == 13u8 || text.byte(i) == 9u8 { out.push(" ") }
+        else if !is_continuation(text.byte(i)) {
+            let e = i + 1u64
+            while e < text.len() && is_continuation(text.byte(e)) { e += 1u64 }
+            out.push(text[i..e])
+        }
+    }
+    let at = out.len()
+    out.push(f.text[b..f.text.len()])
+    f.text = out
+    f.caret = at
+    f.anchor = at
+    f.preedit = ""
+}
+
+/// Moves the caret. Without `extend`, a selection collapses to the side being moved to.
+pub fn LineInput.move_caret(mut f: LineInput, motion: Motion, extend: bool) {
+    let (a, b) = f.range()
+    let n = f.text.len()
+    let to = match motion {
+        .Left => if !extend && a != b { a } else if f.caret > 0u64 { f.text.prev_grapheme(f.caret) } else { 0u64 },
+        .Right => if !extend && a != b { b } else if f.caret < n { f.text.next_grapheme(f.caret) } else { n },
+        .WordLeft => word_left(f.text, f.caret),
+        .WordRight => word_right(f.text, f.caret),
+        .LineStart | .DocStart | .Up | .PageUp => 0u64,
+        .LineEnd | .DocEnd | .Down | .PageDown => n,
+    }
+    f.caret = to
+    if !extend { f.anchor = to }
+}
+
+/// Deletes the selection, or the text `erase` covers.
+pub fn LineInput.erase(mut f: LineInput, erase: Erase) {
+    let (a, b) = f.range()
+    if a == b {
+        let n = f.text.len()
+        f.anchor = match erase {
+            .Back => if f.caret > 0u64 { f.text.prev_grapheme(f.caret) } else { 0u64 },
+            .Forward => if f.caret < n { f.text.next_grapheme(f.caret) } else { n },
+            .WordBack => word_left(f.text, f.caret),
+            .WordForward => word_right(f.text, f.caret),
+            .LineBack => 0u64,
+        }
+    }
+    f.insert("")
+}
+
+pub fn LineInput.select_all(mut f: LineInput) {
+    f.anchor = 0u64
+    f.caret = f.text.len()
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Motion { Left, Right, Up, Down, WordLeft, WordRight, LineStart, LineEnd, PageUp, PageDown, DocStart, DocEnd }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Erase { Back, Forward, WordBack, WordForward, LineBack }
+
+/// Letters, digits, underscore and everything outside ASCII form words.
+pub fn is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+pub fn word_left(s: str, from: u64) -> u64 {
+    let i = from
+    while i > 0u64 && !is_word(s.byte(i - 1u64)) { i -= 1u64 }
+    while i > 0u64 && is_word(s.byte(i - 1u64)) { i -= 1u64 }
+    i
+}
+
+pub fn word_right(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n && !is_word(s.byte(i)) { i += 1u64 }
+    while i < n && is_word(s.byte(i)) { i += 1u64 }
+    i
+}
+
+/// A fuzzy match of `query` in `text`: a score, higher is better, and the matched spans.
+/// Word starts and unbroken runs score most, so `ntn` finds "New note" before "Unfold sections".
+pub fn fuzzy_label(query: str, text: str) -> Option<(i64, Vec<bloodnote.types.HighlightSpan>)> {
+    let spans: Vec<bloodnote.types.HighlightSpan> = Vec.new()
+    let q = std.text.ascii_lower_str(std.text.trim(query))
+    if q.len() == 0u64 { return .Some((0i64, spans)) }
+    let t = std.text.ascii_lower_str(text)
+    // An exact substring is always the best reading.
+    let whole: Option<u64> = try { .Some(std.text.find(t, q)?) } catch { _ => .None }
+    if whole is .Some(at) {
+        spans.push(bloodnote.types.HighlightSpan { start: at, end: at + q.len() })
+        let bonus: i64 = if at == 0u64 { 400i64 } else if t.byte(at - 1u64) == 32u8 { 250i64 } else { 100i64 }
+        return .Some((1000i64 + bonus - t.len().to_i64(), spans))
+    }
+    let score: i64 = 0i64
+    let i: u64 = 0u64
+    let last: Option<u64> = .None
+    for k in 0u64..q.len() {
+        let c = q.byte(k)
+        if c == 32u8 { continue }
+        // Prefer the next word start that matches, then any later position.
+        let j = i
+        let word: Option<u64> = .None
+        let any: Option<u64> = .None
+        while j < t.len() {
+            if t.byte(j) == c {
+                if any is .None { any = .Some(j) }
+                if j == 0u64 || !is_word(t.byte(j - 1u64)) { word = .Some(j); break }
+            }
+            j += 1u64
+        }
+        let adjacent = last is .Some(p) && any == .Some(p + 1u64)
+        let pick = if adjacent { any } else if word is .Some { word } else { any }
+        let .Some(at) = pick else { return .None }
+        score += if adjacent { 12i64 } else if word == pick { 20i64 } else { 2i64 }
+        let n = spans.len()
+        if adjacent && n > 0u64 { spans[n - 1u64].end = at + 1u64 }
+        else { spans.push(bloodnote.types.HighlightSpan { start: at, end: at + 1u64 }) }
+        last = .Some(at)
+        i = at + 1u64
+    }
+    .Some((score - t.len().to_i64() / 4i64, spans))
+}

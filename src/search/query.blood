@@ -1,0 +1,571 @@
+namespace bloodnote.search
+
+// Pure power-user search query parser for BloodNote global search.
+//
+// Supported syntax:
+// - Plain terms (case-insensitive unless containing uppercase, OR-aware)
+// - Quoted phrases: "exact phrase"
+// - Boolean operators: AND, OR, NOT (case-insensitive), and unary `-term` / `-"phrase"`
+// - Filters:
+//   - `tag:<name>`
+//   - `folder:<name>`
+//   - `title:<term>` (supports `title:"multi word"`)
+//   - `updated:>YYYY-MM-DD`, `updated:>=YYYY-MM-DD`, `updated:<YYYY-MM-DD`,
+//     `updated:<=YYYY-MM-DD`, `updated:YYYY-MM-DD`
+//   - Relative dates: `updated:>7d`, `updated:>=24h`, `updated:<30d`,
+//     `updated:today`, `updated:yesterday`
+//     (Note: `parse_date_value` converts `Nd` -> `now_ms - N*DAY_MS`, so
+//     `updated:>7d` means `updated_at > now_ms - 7 days`, i.e., within the last 7 days,
+//     matching `updated:>YYYY-MM-DD` uniformly.)
+// - Regex literals: `/pattern/` or `/pattern/i` (supports escaped `\/`)
+
+pub const MS_PER_HOUR: i64 = 3_600_000i64
+pub const MS_PER_DAY: i64 = 86_400_000i64
+
+@derive(Copy, Eq, Show)
+pub enum DateOp {
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Eq,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdatedFilter {
+    pub op: DateOp,
+    pub timestamp_ms: i64,
+}
+
+pub fn UpdatedFilter.matches(f: UpdatedFilter, updated_at: i64) -> bool {
+    match f.op {
+        .Gt => updated_at > f.timestamp_ms,
+        .Gte => updated_at >= f.timestamp_ms,
+        .Lt => updated_at < f.timestamp_ms,
+        .Lte => updated_at <= f.timestamp_ms,
+        .Eq => updated_at >= f.timestamp_ms && updated_at < f.timestamp_ms + MS_PER_DAY,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TermKind {
+    Word,
+    Phrase,
+    Regex { case_insensitive: bool },
+}
+
+@derive(Eq, Show)
+pub struct QueryTerm {
+    pub kind: TermKind,
+    pub text: str,
+    pub negated: bool,
+    /// True when joined to the previous positive term via `OR`.
+    pub is_or: bool,
+}
+
+@derive(Eq, Show)
+pub struct ParsedQuery {
+    pub raw: str,
+    pub terms: Vec<QueryTerm>,
+    pub folder_filters: Vec<str>,
+    pub tag_filters: Vec<str>,
+    pub title_filters: Vec<str>,
+    pub updated_filters: Vec<UpdatedFilter>,
+    pub has_regex: bool,
+    pub has_or: bool,
+    pub has_negation: bool,
+}
+
+// ============================================================================
+// Pure string / character helpers
+// ============================================================================
+
+priv fn q_is_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn q_is_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn q_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    s[start..hi].clone()
+}
+
+priv fn q_to_lower_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let lb = std.text.ascii_lower(b)
+        out.push_byte(lb)
+        i += 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn q_starts_with_ci(s: str, prefix_lower: str) -> bool {
+    let plen = prefix_lower.len()
+    if s.len() < plen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if std.text.ascii_lower(s.byte(i)) != prefix_lower.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn q_eq_ci(s: str, target_lower: str) -> bool {
+    if s.len() != target_lower.len() {
+        return false
+    }
+    q_starts_with_ci(s, target_lower)
+}
+
+priv fn q_parse_u64_range(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > s.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b = s.byte(i)
+        if !q_is_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Converts a civil UTC date `(year, month 1..=12, day 1..=31)` to days since 1970-01-01.
+/// (Howard Hinnant's `days_from_civil` algorithm.)
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn start_of_utc_day(now_ms: i64) -> i64 {
+    if now_ms >= 0i64 {
+        (now_ms / MS_PER_DAY) * MS_PER_DAY
+    } else {
+        let q = now_ms / MS_PER_DAY
+        let r = now_ms % MS_PER_DAY
+        if r != 0i64 { (q - 1i64) * MS_PER_DAY } else { q * MS_PER_DAY }
+    }
+}
+
+/// Parses `YYYY-MM-DD`, `today`, `yesterday`, `<N>d`, or `<N>h` into a Unix ms timestamp.
+priv fn parse_date_value(val: str, now_ms: i64) -> Option<i64> {
+    let trimmed = std.text.trim(val)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    if q_eq_ci(trimmed, "today") {
+        return .Some(start_of_utc_day(now_ms))
+    }
+    if q_eq_ci(trimmed, "yesterday") {
+        return .Some(start_of_utc_day(now_ms) - MS_PER_DAY)
+    }
+    let n = trimmed.len()
+    // Relative: <N>d or <N>h
+    let last = std.text.ascii_lower(trimmed.byte(n - 1u64))
+    if n >= 2u64 && (last == 0x64u8 || last == 0x68u8) { // 'd' or 'h'
+        if q_parse_u64_range(trimmed, 0u64, n - 1u64) is .Some(num) {
+            let unit = if last == 0x64u8 { MS_PER_DAY } else { MS_PER_HOUR }
+            return .Some(now_ms - (num.to_i64() * unit))
+        }
+    }
+    // ISO date: YYYY-MM-DD
+    if n == 10u64 && trimmed.byte(4u64) == 0x2Du8 && trimmed.byte(7u64) == 0x2Du8 {
+        let y_opt = q_parse_u64_range(trimmed, 0u64, 4u64)
+        let m_opt = q_parse_u64_range(trimmed, 5u64, 7u64)
+        let d_opt = q_parse_u64_range(trimmed, 8u64, 10u64)
+        match (y_opt, m_opt, d_opt) {
+            (.Some(y), .Some(m), .Some(d)) => {
+                if m >= 1u64 && m <= 12u64 && d >= 1u64 && d <= 31u64 {
+                    let days = days_from_civil(y.to_i64(), m.to_i64(), d.to_i64())
+                    return .Some(days * MS_PER_DAY)
+                }
+            }
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn parse_updated_filter(raw_val: str, now_ms: i64) -> Option<UpdatedFilter> {
+    let s = std.text.trim(raw_val)
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let op = DateOp.Eq
+    let rest_start: u64 = 0u64
+    let b0 = s.byte(0u64)
+    if b0 == 0x3Eu8 { // '>'
+        if n >= 2u64 && s.byte(1u64) == 0x3Du8 {
+            op = DateOp.Gte
+            rest_start = 2u64
+        } else {
+            op = DateOp.Gt
+            rest_start = 1u64
+        }
+    } else if b0 == 0x3Cu8 { // '<'
+        if n >= 2u64 && s.byte(1u64) == 0x3Du8 {
+            op = DateOp.Lte
+            rest_start = 2u64
+        } else {
+            op = DateOp.Lt
+            rest_start = 1u64
+        }
+    } else if b0 == 0x3Du8 { // '='
+        op = DateOp.Eq
+        rest_start = 1u64
+    }
+    let rest = q_slice(s, rest_start, n)
+    match parse_date_value(rest, now_ms) {
+        .Some(ts) => .Some(UpdatedFilter { op, timestamp_ms: ts }),
+        .None => .None,
+    }
+}
+
+/// Reads a quoted string starting immediately after the opening `"` at `pos`.
+/// Returns `(unescaped_text, index_after_closing_quote)`.
+priv fn read_quoted(s: str, start_after_quote: u64) -> (str, u64) {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = start_after_quote
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x5Cu8 && i + 1u64 < n { // '\\'
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+        } else if b == 0x22u8 { // '"'
+            return (out.into_str_lossy(), i + 1u64)
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    (out.into_str_lossy(), n)
+}
+
+/// Attempts to read a regex literal `/pattern/` or `/pattern/i` starting at `start` (`s[start] == '/'`).
+/// Returns `.Some((pattern, case_insensitive, next_index))` if properly terminated.
+priv fn read_regex_literal(s: str, start: u64) -> Option<(str, bool, u64)> {
+    let n = s.len()
+    if start >= n || s.byte(start) != 0x2Fu8 {
+        return .None
+    }
+    let pat = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = start + 1u64
+    let closed = false
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x5Cu8 && i + 1u64 < n {
+            let next_b = s.byte(i + 1u64)
+            if next_b == 0x2Fu8 {
+                // Unescape \/ to / for regex engine
+                pat.push_byte(0x2Fu8)
+            } else {
+                pat.push_byte(b)
+                pat.push_byte(next_b)
+            }
+            i += 2u64
+        } else if b == 0x2Fu8 {
+            closed = true
+            i += 1u64
+            break
+        } else {
+            pat.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed || pat.len() == 0u64 {
+        return .None
+    }
+    let case_insensitive = false
+    while i < n && !q_is_ws(s.byte(i)) {
+        let fb = s.byte(i)
+        if fb == 0x69u8 || fb == 0x49u8 { // 'i' / 'I'
+            case_insensitive = true
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some((pat.into_str_lossy(), case_insensitive, i))
+}
+
+/// Parses a standalone regex literal string such as `/foo\d+/i`.
+pub fn parse_regex_literal(tok: str) -> Option<(str, bool)> {
+    match read_regex_literal(tok, 0u64) {
+        .Some((pat, ci, end_idx)) => {
+            if end_idx == tok.len() {
+                .Some((pat, ci))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn read_filter_value(s: str, after_colon: u64) -> (str, u64) {
+    let n = s.len()
+    if after_colon < n && s.byte(after_colon) == 0x22u8 {
+        read_quoted(s, after_colon + 1u64)
+    } else {
+        let j = after_colon
+        while j < n && !q_is_ws(s.byte(j)) {
+            j += 1u64
+        }
+        (q_slice(s, after_colon, j), j)
+    }
+}
+
+/// Parses a raw global search query string into structured terms and filters.
+pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
+    let terms: Vec<QueryTerm> = []
+    let folder_filters: Vec<str> = []
+    let tag_filters: Vec<str> = []
+    let title_filters: Vec<str> = []
+    let updated_filters: Vec<UpdatedFilter> = []
+    let has_regex = false
+    let has_or = false
+    let has_negation = false
+
+    let n = raw.len()
+    let i: u64 = 0u64
+    let pending_neg = false
+    let pending_or = false
+    let saw_positive = false
+
+    while i < n {
+        while i < n && q_is_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+
+        let b = raw.byte(i)
+        let negated = pending_neg
+        pending_neg = false
+
+        // Unary `-` prefix for negation (only when followed by non-whitespace)
+        if b == 0x2Du8 && i + 1u64 < n && !q_is_ws(raw.byte(i + 1u64)) {
+            negated = true
+            i += 1u64
+            b = raw.byte(i)
+        }
+
+        // Quoted phrase
+        if b == 0x22u8 {
+            let (phrase, next_i) = read_quoted(raw, i + 1u64)
+            i = next_i
+            let trimmed = std.text.trim(phrase)
+            if trimmed.len() > 0u64 {
+                let is_or_term = pending_or && !negated && saw_positive
+                if is_or_term {
+                    has_or = true
+                }
+                if negated {
+                    has_negation = true
+                } else {
+                    saw_positive = true
+                }
+                terms.push(QueryTerm {
+                    kind: TermKind.Phrase,
+                    text: trimmed,
+                    negated,
+                    is_or: is_or_term,
+                })
+            }
+            pending_or = false
+            continue
+        }
+
+        // Regex literal /pattern/ or /pattern/i
+        if b == 0x2Fu8 {
+            if read_regex_literal(raw, i) is .Some((pat, ci, next_i)) {
+                i = next_i
+                let is_or_term = pending_or && !negated && saw_positive
+                if is_or_term {
+                    has_or = true
+                }
+                if negated {
+                    has_negation = true
+                } else {
+                    saw_positive = true
+                }
+                has_regex = true
+                terms.push(QueryTerm {
+                    kind: TermKind.Regex { case_insensitive: ci },
+                    text: pat,
+                    negated,
+                    is_or: is_or_term,
+                })
+                pending_or = false
+                continue
+            }
+        }
+
+        // Check structured filter prefixes before reading plain token
+        if !negated {
+            let rest = q_slice(raw, i, n)
+            if q_starts_with_ci(rest, "tag:") {
+                let (val, next_i) = read_filter_value(raw, i + 4u64)
+                let clean = std.text.trim(val)
+                if clean.len() > 0u64 {
+                    tag_filters.push(clean)
+                }
+                i = next_i
+                pending_or = false
+                continue
+            }
+            if q_starts_with_ci(rest, "folder:") {
+                let (val, next_i) = read_filter_value(raw, i + 7u64)
+                let clean = std.text.trim(val)
+                if clean.len() > 0u64 {
+                    folder_filters.push(clean)
+                }
+                i = next_i
+                pending_or = false
+                continue
+            }
+            if q_starts_with_ci(rest, "title:") {
+                let (val, next_i) = read_filter_value(raw, i + 6u64)
+                let clean = std.text.trim(val)
+                if clean.len() > 0u64 {
+                    title_filters.push(clean)
+                }
+                i = next_i
+                pending_or = false
+                continue
+            }
+            if q_starts_with_ci(rest, "updated:") {
+                let (val, next_i) = read_filter_value(raw, i + 8u64)
+                if parse_updated_filter(val, now_ms) is .Some(uf) {
+                    updated_filters.push(uf)
+                }
+                i = next_i
+                pending_or = false
+                continue
+            }
+        }
+
+        // Plain word or boolean operator
+        let start = i
+        while i < n && !q_is_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let tok = q_slice(raw, start, i)
+        if !negated && q_eq_ci(tok, "and") {
+            pending_or = false
+            continue
+        }
+        if !negated && q_eq_ci(tok, "or") {
+            pending_or = true
+            continue
+        }
+        if !negated && q_eq_ci(tok, "not") {
+            pending_neg = true
+            continue
+        }
+        if tok.len() > 0u64 {
+            let is_or_term = pending_or && !negated && saw_positive
+            if is_or_term {
+                has_or = true
+            }
+            if negated {
+                has_negation = true
+            } else {
+                saw_positive = true
+            }
+            terms.push(QueryTerm {
+                kind: TermKind.Word,
+                text: tok,
+                negated,
+                is_or: is_or_term,
+            })
+            pending_or = false
+        }
+    }
+
+    ParsedQuery {
+        raw: raw.clone(),
+        terms,
+        folder_filters,
+        tag_filters,
+        title_filters,
+        updated_filters,
+        has_regex,
+        has_or,
+        has_negation,
+    }
+}
+
+/// Returns `true` when the parsed query contains no terms and no filters.
+pub fn ParsedQuery.is_empty(q: ParsedQuery) -> bool {
+    q.terms.len() == 0u64
+        && q.folder_filters.len() == 0u64
+        && q.tag_filters.len() == 0u64
+        && q.title_filters.len() == 0u64
+        && q.updated_filters.len() == 0u64
+}
+
+/// Returns `true` when the query has at least one term or `title:` content requirement.
+pub fn ParsedQuery.has_content_criteria(q: ParsedQuery) -> bool {
+    q.terms.len() > 0u64 || q.title_filters.len() > 0u64
+}
+
+/// Returns a safe space-separated FTS5 candidate query string for positive non-regex terms.
+/// Returns `""` when the query uses `OR` (callers should union per-term FTS lookups instead)
+/// or has no positive literal/phrase terms.
+pub fn ParsedQuery.to_fts_query(q: ParsedQuery) -> str {
+    if q.has_or {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0u64
+    while i < q.terms.len() {
+        let term = q.terms[i]
+        if !term.negated {
+            match term.kind {
+                .Word | .Phrase => {
+                    if term.text.len() > 0u64 {
+                        if out.len() > 0u64 {
+                            std.text.push(mut out, " ")
+                        }
+                        std.text.push(mut out, term.text)
+                    }
+                }
+                .Regex { .. } => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Helper exposed for global search scoring: lowercases ASCII bytes of `s`.
+pub fn to_lower_ascii(s: str) -> str {
+    q_to_lower_ascii(s)
+}

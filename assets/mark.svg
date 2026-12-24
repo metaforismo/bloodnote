@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="BloodNote">
+  <g transform="translate(13.6 10.4) rotate(45)">
+    <path fill="#A81F3B" d="M0 14.2C-1.2 9.8 -7.4 5.4 -7.4 -1.4A7.4 7.4 0 0 1 7.4 -1.4C7.4 5.4 1.2 9.8 0 14.2Z"/>
+    <path fill="none" stroke="#FFF9EE" stroke-width="1.2" stroke-linecap="round" d="M0 -1.4V9.6"/>
+    <circle cy="-1.4" r="2.2" fill="#FFF9EE"/>
+  </g>
+</svg>

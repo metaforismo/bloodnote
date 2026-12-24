@@ -1,0 +1,483 @@
+namespace bloodnote.storage
+
+// Content-addressed `assets/` store (SHA-256) with header-only image probing,
+// lazy bounded-width decoding, and an exact O(1) byte- and entry-bounded LRU cache.
+
+priv const NO_IDX: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Immutable metadata returned when persisting a binary asset into `<vault_dir>/assets/`.
+@derive(Eq, Show)
+pub struct AssetRef {
+    pub hash: str,           // 64 lowercase hex chars (SHA-256)
+    pub ext: str,            // e.g. "png", "jpg", "webp", "gif", "pdf", "bin"
+    pub rel_path: str,       // e.g. "assets/<hash>.<ext>"
+    pub markdown_link: str,  // e.g. "![image](assets/<hash>.<ext>)" or "[document.pdf](assets/<hash>.<ext>)"
+    pub byte_len: u64,
+    pub width: u32,          // 0 if not an image (e.g. PDF)
+    pub height: u32,         // 0 if not an image
+    pub is_image: bool,
+}
+
+/// Tightly packed straight RGBA8 image pixels decoded lazily from disk.
+pub struct DecodedImage {
+    pub hash: str,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,       // tightly packed straight RGBA8 (width * height * 4)
+}
+
+priv struct CacheEntry {
+    image: DecodedImage,
+    byte_len: u64,
+    prev: u64,               // toward MRU head (NO_IDX if head)
+    next: u64,               // toward LRU tail (NO_IDX if tail)
+}
+
+/// Exact O(1) LRU cache for decoded RGBA8 images, bounded by both total pixel bytes
+/// and entry count.
+pub struct ImageCache {
+    priv entries: Vec<CacheEntry>,
+    priv index: Map<str, u64>,
+    priv head: u64,
+    priv tail: u64,
+    priv max_bytes: u64,
+    priv max_entries: u64,
+    priv used_bytes: u64,
+    priv evictions: u64,
+}
+
+/// Computes the SHA-256 digest of `data` as 64 lowercase hexadecimal characters.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.text.with_capacity(64u64)
+    std.enc.push_hex_in(mut out, digest, 32u64, .Lower)
+    out
+}
+
+priv fn image_format_ext(f: image.Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Bmp => "bmp",
+        .Qoi => "qoi",
+        .Ppm => "ppm",
+    }
+}
+
+priv fn is_pdf(bytes: [u8]) -> bool {
+    bytes.len() >= 5u64
+        && bytes[0] == 0x25u8 // '%'
+        && bytes[1] == 0x50u8 // 'P'
+        && bytes[2] == 0x44u8 // 'D'
+        && bytes[3] == 0x46u8 // 'F'
+        && bytes[4] == 0x2du8 // '-'
+}
+
+priv fn is_ascii_alnum_lower(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8)
+}
+
+priv fn extension_from_hint(hint_name: str) -> str {
+    let raw = match (try std.path.extension(hint_name)) {
+        .Ok(s) => s,
+        .Err(_) => return "bin",
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    let n = lower.len()
+    if n == 0u64 || n > 16u64 {
+        return "bin"
+    }
+    for i in 0u64..n {
+        if !is_ascii_alnum_lower(std.text.byte(lower, i)) {
+            return "bin"
+        }
+    }
+    lower
+}
+
+priv fn sanitize_link_label(hint_name: str, fallback: str) -> str {
+    let name = match (try std.path.file_name(hint_name)) {
+        .Ok(s) => s,
+        .Err(_) => return fallback.clone(),
+    }
+    if name.len() == 0u64 {
+        return fallback.clone()
+    }
+    let out = std.text.with_capacity(name.len())
+    let i: u64 = 0u64
+    let bytes = name.len()
+    while i < bytes {
+        let b = std.text.byte(name, i)
+        if b == 0x5bu8 || b == 0x5du8 || b == 0x0au8 || b == 0x0du8 {
+            // Skip brackets and newlines so markdown link syntax stays valid.
+            i += 1u64
+        } else if b < 0x80u8 {
+            std.text.push_byte(mut out, b)
+            i += 1u64
+        } else {
+            // Preserve valid UTF-8 multibyte sequence byte-range from original string.
+            let start = i
+            i += 1u64
+            while i < bytes && (std.text.byte(name, i) & 0xc0u8) == 0x80u8 {
+                i += 1u64
+            }
+            std.text.push(mut out, name[start..i])
+        }
+    }
+    if out.len() == 0u64 { fallback.clone() } else { out }
+}
+
+priv fn format_markdown_link(hint_name: str, rel_path: str, is_image: bool) -> str {
+    if is_image {
+        let label = sanitize_link_label(hint_name, "image")
+        "![$label]($rel_path)"
+    } else {
+        let label = sanitize_link_label(hint_name, "attachment")
+        "[$label]($rel_path)"
+    }
+}
+
+priv fn image_err(e: image.Error) -> bloodnote.types.NoteError {
+    let detail = match e {
+        .Malformed => "malformed",
+        .Unsupported => "unsupported",
+        .PixelLimit { w, h } => "pixel_limit_${w}x${h}",
+    }
+    bloodnote.types.NoteError.ImageFailed { detail }
+}
+
+/// Detects an asset file extension from magic bytes (via `image.probe` and `%PDF-`),
+/// falling back to a sanitized lowercase extension from `hint_name` or `"bin"`.
+pub fn detect_extension(bytes: [u8], hint_name: str) -> str {
+    match image.probe(bytes, image.Caps.default()) {
+        .Some(hdr) => return image_format_ext(hdr.format),
+        .None => {},
+    }
+    if is_pdf(bytes) {
+        return "pdf"
+    }
+    extension_from_hint(hint_name)
+}
+
+/// Stores `bytes` under `<vault_dir>/assets/<sha256>.<ext>` using durable atomic writes
+/// and deduplicating identical content by hash. Probes image headers without decoding pixels.
+pub fn store_asset(vault_dir: str, bytes: [u8], hint_name: str) -> AssetRef
+    needs { std.sys.Fs }
+    fails { bloodnote.types.NoteError }
+{
+    let hash = sha256_hex(bytes)
+    let probed = image.probe(bytes, image.Caps.default())
+    let is_image: bool = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let ext: str = "bin"
+    match probed {
+        .Some(hdr) => {
+            is_image = true
+            width = hdr.w
+            height = hdr.h
+            ext = image_format_ext(hdr.format)
+        },
+        .None => {
+            is_image = false
+            width = 0u32
+            height = 0u32
+            ext = if is_pdf(bytes) { "pdf" } else { extension_from_hint(hint_name) }
+        },
+    }
+
+    let rel_path = "assets/$hash.$ext"
+    let markdown_link = format_markdown_link(hint_name, rel_path, is_image)
+    let assets_dir = std.path.join(vault_dir, "assets")
+    let full_path = std.path.join(vault_dir, rel_path)
+
+    match (try std.sys.Fs.make_dir_all(assets_dir)) {
+        .Ok(()) => {},
+        .Err(e) => fail bloodnote.effects.io_err(e),
+    }
+
+    let exists = match (try std.sys.Fs.exists(full_path)) {
+        .Ok(b) => b,
+        .Err(e) => fail bloodnote.effects.io_err(e),
+    }
+    if !exists {
+        match (try std.sys.Fs.write_durable(full_path, bytes, std.os.SyncMode.Stable)) {
+            .Ok(()) => {},
+            .Err(e) => fail bloodnote.effects.io_err(e),
+        }
+    }
+
+    AssetRef {
+        hash,
+        ext,
+        rel_path,
+        markdown_link,
+        byte_len: bytes.len(),
+        width,
+        height,
+        is_image,
+    }
+}
+
+/// Reads raw asset bytes from `<vault_dir>/<rel_path>`, rejecting path traversal.
+pub fn read_asset_bytes(vault_dir: str, rel_path: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { bloodnote.types.NoteError }
+{
+    if rel_path.len() == 0u64
+        || std.text.starts_with(rel_path, "/")
+        || std.text.contains(rel_path, "..")
+    {
+        fail bloodnote.types.NoteError.IoFailed {
+            path: rel_path.clone(),
+            detail: "invalid_rel_path",
+        }
+    }
+    let full_path = std.path.join(vault_dir, rel_path)
+    match (try std.sys.Fs.read(full_path)) {
+        .Ok(v) => v,
+        .Err(e) => fail bloodnote.effects.io_err(e),
+    }
+}
+
+/// Decodes encoded image bytes into tightly packed straight RGBA8 pixels.
+/// When `max_width > 0` and the image is wider than `max_width`, downscales proportionally.
+pub fn decode_asset_image(bytes: [u8], hash: str, max_width: u32) -> DecodedImage
+    fails { bloodnote.types.NoteError }
+{
+    let img = match (try image.decode(bytes, image.Caps.default())) {
+        .Ok(i) => i,
+        .Err(e) => fail image_err(e),
+    }
+    if max_width > 0u32 && img.w > max_width {
+        let w_u64 = img.w.to_u64()
+        let h_u64 = img.h.to_u64()
+        let target_w_u64 = max_width.to_u64()
+        let scaled_h_u64 = (h_u64 * target_w_u64 + (w_u64 / 2u64)) / w_u64
+        let target_h: u32 = if scaled_h_u64 == 0u64 { 1u32 } else { scaled_h_u64.to_u32() }
+        let resized = match (try image.resize(img, max_width, target_h)) {
+            .Ok(r) => r,
+            .Err(e) => fail image_err(e),
+        }
+        return DecodedImage {
+            hash: hash.clone(),
+            width: resized.w,
+            height: resized.h,
+            rgba: move resized.pixels,
+        }
+    }
+    DecodedImage {
+        hash: hash.clone(),
+        width: img.w,
+        height: img.h,
+        rgba: move img.pixels,
+    }
+}
+
+/// Creates a new bounded LRU image cache capped at `max_bytes` RGBA8 bytes and `max_entries`.
+pub fn ImageCache.new(max_bytes: u64, max_entries: u64) -> ImageCache {
+    ImageCache {
+        entries: [],
+        index: Map.new<str, u64>(),
+        head: NO_IDX,
+        tail: NO_IDX,
+        max_bytes,
+        max_entries,
+        used_bytes: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Returns the number of cached images.
+pub fn ImageCache.len(c: ImageCache) -> u64 {
+    c.entries.len()
+}
+
+/// Returns the total RGBA8 byte size of all cached images.
+pub fn ImageCache.used_bytes(c: ImageCache) -> u64 {
+    c.used_bytes
+}
+
+/// Returns the cumulative count of LRU evictions performed by this cache.
+pub fn ImageCache.evictions(c: ImageCache) -> u64 {
+    c.evictions
+}
+
+/// Returns `true` if an image with `hash` is currently cached (does not change LRU order).
+pub fn ImageCache.contains(c: ImageCache, hash: str) -> bool {
+    c.index.contains_str(hash)
+}
+
+priv fn unlink_entry(mut c: ImageCache, idx: u64) {
+    let p = c.entries[idx].prev
+    let n = c.entries[idx].next
+    if p != NO_IDX {
+        c.entries[p].next = n
+    } else {
+        c.head = n
+    }
+    if n != NO_IDX {
+        c.entries[n].prev = p
+    } else {
+        c.tail = p
+    }
+    c.entries[idx].prev = NO_IDX
+    c.entries[idx].next = NO_IDX
+}
+
+priv fn push_head(mut c: ImageCache, idx: u64) {
+    let old_head = c.head
+    c.entries[idx].prev = NO_IDX
+    c.entries[idx].next = old_head
+    if old_head != NO_IDX {
+        c.entries[old_head].prev = idx
+    } else {
+        c.tail = idx
+    }
+    c.head = idx
+}
+
+priv fn touch_entry(mut c: ImageCache, idx: u64) {
+    if c.head == idx {
+        return
+    }
+    unlink_entry(mut c, idx)
+    push_head(mut c, idx)
+}
+
+priv fn remove_entry(mut c: ImageCache, idx: u64, count_eviction: bool) {
+    let last_idx = c.entries.len() - 1u64
+    let removed_bytes = c.entries[idx].byte_len
+    let removed_hash = c.entries[idx].image.hash.clone()
+
+    unlink_entry(mut c, idx)
+    let _ = c.index.remove(removed_hash)
+    c.used_bytes -= removed_bytes
+    if count_eviction {
+        c.evictions += 1u64
+    }
+
+    match (try c.entries.swap_remove(idx)) {
+        .Ok(_) => {},
+        .Err(_) => return,
+    }
+    if idx != last_idx {
+        let moved_prev = c.entries[idx].prev
+        let moved_next = c.entries[idx].next
+        if moved_prev != NO_IDX {
+            c.entries[moved_prev].next = idx
+        } else {
+            c.head = idx
+        }
+        if moved_next != NO_IDX {
+            c.entries[moved_next].prev = idx
+        } else {
+            c.tail = idx
+        }
+        let moved_hash = c.entries[idx].image.hash.clone()
+        c.index.insert(move moved_hash, idx)
+    }
+}
+
+priv fn evict_lru(mut c: ImageCache) {
+    let victim = c.tail
+    if victim == NO_IDX {
+        return
+    }
+    remove_entry(mut c, victim, true)
+}
+
+/// Looks up a cached image by `hash`, marking it most-recently-used on hit and returning
+/// a zero-copy borrowed view.
+pub fn ImageCache.get_view(mut c: ImageCache, hash: str) -> Option<view DecodedImage> {
+    match c.index.get_cloned_str(hash) {
+        .None => .None,
+        .Some(idx) => {
+            touch_entry(mut c, idx)
+            .Some(c.entries[idx].image)
+        },
+    }
+}
+
+/// Inserts `img` as most-recently-used, evicting least-recently-used entries until both
+/// `max_bytes` and `max_entries` hold. Images larger than `max_bytes` (or when either limit
+/// is zero) are skipped without crashing or evicting unrelated entries.
+pub fn ImageCache.insert(mut c: ImageCache, move img: DecodedImage) {
+    let new_bytes = img.rgba.len()
+    let hash_key = img.hash.clone()
+
+    if c.max_entries == 0u64 || c.max_bytes == 0u64 || new_bytes > c.max_bytes {
+        match c.index.get_cloned_str(hash_key) {
+            .Some(existing) => remove_entry(mut c, existing, false),
+            .None => {},
+        }
+        return
+    }
+
+    match c.index.get_cloned_str(hash_key) {
+        .Some(existing) => {
+            touch_entry(mut c, existing)
+            let old_bytes = c.entries[existing].byte_len
+            c.used_bytes -= old_bytes
+            c.entries[existing].image = move img
+            c.entries[existing].byte_len = new_bytes
+            c.used_bytes += new_bytes
+            while c.entries.len() > 1u64 && c.used_bytes > c.max_bytes {
+                evict_lru(mut c)
+            }
+            return
+        },
+        .None => {},
+    }
+
+    while c.entries.len() > 0u64
+        && (c.entries.len() >= c.max_entries || new_bytes > c.max_bytes - c.used_bytes)
+    {
+        evict_lru(mut c)
+    }
+
+    let idx = c.entries.len()
+    c.entries.push(CacheEntry {
+        image: move img,
+        byte_len: new_bytes,
+        prev: NO_IDX,
+        next: NO_IDX,
+    })
+    c.index.insert(move hash_key, idx)
+    c.used_bytes += new_bytes
+    push_head(mut c, idx)
+}
+
+/// Removes all cached images and resets `used_bytes` to zero.
+pub fn ImageCache.clear(mut c: ImageCache) {
+    c.entries.clear()
+    c.index.clear()
+    c.head = NO_IDX
+    c.tail = NO_IDX
+    c.used_bytes = 0u64
+}
+
+/// Returns a borrowed view of the decoded image for `hash`, performing disk I/O and decoding
+/// only on a cache miss.
+pub fn load_or_decode_asset(
+    mut c: ImageCache,
+    vault_dir: str,
+    rel_path: str,
+    hash: str,
+    max_width: u32,
+) -> view DecodedImage
+    needs { std.sys.Fs }
+    fails { bloodnote.types.NoteError }
+{
+    if !c.contains(hash) {
+        let bytes = read_asset_bytes(vault_dir, rel_path)?
+        let decoded = decode_asset_image(bytes.view_of(), hash, max_width)?
+        c.insert(move decoded)
+    }
+    match c.get_view(hash) {
+        .Some(v) => v,
+        .None => fail bloodnote.types.NoteError.ImageFailed { detail: "image_exceeds_cache_budget" },
+    }
+}

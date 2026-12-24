@@ -1,0 +1,179 @@
+namespace bloodnote.types
+
+/// Valid Markdown heading level (1 through 6).
+pub type HeadingLevel = u8 where self >= 1 && self <= 6
+
+/// Validated byte range `[start, end)` with `start <= end`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn byte_range(start: u64, end: u64) -> ByteRange
+    requires start <= end
+    ensures { r => r.start == start && r.end == end }
+{
+    ByteRange { start, end }
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    r.end - r.start
+}
+
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.start == r.end
+}
+
+/// Zero-based line and UTF-8 byte column inside a note.
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Editor selection represented by byte offsets in the Rope.
+/// `anchor` is where selection started; `caret` is the active cursor end.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: u64,
+    pub caret: u64,
+}
+
+pub fn Selection.caret_only(pos: u64) -> Selection {
+    Selection { anchor: pos, caret: pos }
+}
+
+pub fn Selection.ordered(sel: Selection) -> ByteRange {
+    if sel.anchor <= sel.caret {
+        ByteRange { start: sel.anchor, end: sel.caret }
+    } else {
+        ByteRange { start: sel.caret, end: sel.anchor }
+    }
+}
+
+pub fn Selection.is_collapsed(sel: Selection) -> bool {
+    sel.anchor == sel.caret
+}
+
+/// Stable note metadata stored in YAML-like frontmatter of `.md` files
+/// and mirrored into the rebuildable SQLite secondary index.
+@derive(Eq, Show)
+pub struct NoteMeta {
+    pub id: str,
+    pub title: str,
+    pub folder: str,
+    pub tags: Vec<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub pinned: bool,
+    pub byte_len: u64,
+    pub line_count: u64,
+    pub excerpt: str,
+    pub path: str,
+}
+
+/// A parsed heading entry for the dynamic Outline / Table of Contents.
+@derive(Eq, Show)
+pub struct Heading {
+    pub line: u64,
+    pub byte_offset: u64,
+    pub level: HeadingLevel,
+    pub title: str,
+}
+
+/// A collapsed section under a heading: hides logical lines `[start_line, end_line]`.
+/// `heading_line` remains visible; hidden body lines start at `heading_line + 1`.
+@derive(Copy, Eq, Show)
+pub struct FoldRange {
+    pub heading_line: u64,
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+pub fn fold_range(heading_line: u64, end_line: u64) -> FoldRange
+    requires end_line > heading_line
+    ensures { r => r.start_line == heading_line + 1 && r.end_line == end_line }
+{
+    FoldRange { heading_line, start_line: heading_line + 1, end_line }
+}
+
+/// Status of debounced atomic autosave for the UI indicator.
+@derive(Copy, Eq, Show)
+pub enum SaveState {
+    Clean,
+    Dirty { pending_since_ms: i64 },
+    Saving,
+    Saved { at_ms: i64 },
+    Error,
+}
+
+/// Status of the rebuildable SQLite/FTS5 index.
+@derive(Copy, Eq, Show)
+pub enum IndexState {
+    Idle,
+    Indexing { done: u64, total: u64 },
+    Rebuilding,
+    Ready { note_count: u64 },
+    Error,
+}
+
+/// A single match inside the active note (Cmd+F).
+@derive(Copy, Eq, Show)
+pub struct InNoteMatch {
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Match location weight for global search ranking (Title > Heading > Body).
+@derive(Copy, Eq, Show)
+pub enum MatchSource {
+    Title,
+    Heading,
+    Body,
+}
+
+/// Highlight span relative to a snippet string.
+@derive(Copy, Eq, Show)
+pub struct HighlightSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Multi-line snippet returned for a global search hit.
+@derive(Eq, Show)
+pub struct SearchSnippet {
+    pub line: u64,
+    pub byte_offset: u64,
+    pub text: str,
+    pub source: MatchSource,
+    pub highlights: Vec<HighlightSpan>,
+}
+
+/// Grouped global search result for a single note.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub note_id: str,
+    pub title: str,
+    pub folder: str,
+    pub updated_at: i64,
+    pub score: i64,
+    pub match_count: u64,
+    pub snippets: Vec<SearchSnippet>,
+}
+
+/// Unified domain error type for BloodNote core modules.
+@derive(Eq, Show)
+pub enum NoteError {
+    NotFound { detail: str },
+    InvalidUtf8 { offset: u64 },
+    InvalidRange { start: u64, end: u64, len: u64 },
+    CorruptFrontmatter { detail: str },
+    IoFailed { path: str, detail: str },
+    IndexFailed { detail: str },
+    RegexFailed { detail: str },
+    ImageFailed { detail: str },
+    Cancelled,
+}

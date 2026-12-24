@@ -1,0 +1,8 @@
+.blood/
+.DS_Store
+target/
+*.out
+*.prof
+*.log
+bloodnote
+bloodnote-bench

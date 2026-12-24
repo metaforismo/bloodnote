@@ -1,0 +1,784 @@
+namespace bloodnote.storage
+
+priv fn fm_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn fm_is_inline_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn fm_owned_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let out: str = std.text.with_capacity(end - start)
+    out.push(s[start..end])
+    out
+}
+
+priv fn fm_trim_ascii_range(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && fm_is_ascii_ws(s.byte(lo)) {
+        lo = lo + 1u64
+    }
+    while hi > lo && fm_is_ascii_ws(s.byte(hi - 1u64)) {
+        hi = hi - 1u64
+    }
+    (lo, hi)
+}
+
+priv fn fm_trim_ascii(s: str) -> str {
+    let (lo, hi) = fm_trim_ascii_range(s, 0u64, s.len())
+    fm_owned_slice(s, lo, hi)
+}
+
+priv fn fm_file_stem(path: str) -> str {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return "untitled"
+    }
+    let start: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    let end: u64 = n
+    if end - start >= 3u64
+        && path.byte(end - 3u64) == 46u8
+        && path.byte(end - 2u64) == 109u8
+        && path.byte(end - 1u64) == 100u8
+    {
+        end = end - 3u64
+    }
+    if end <= start {
+        return "untitled"
+    }
+    fm_owned_slice(path, start, end)
+}
+
+priv fn fm_needs_quoting(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: u8 = s.byte(0u64)
+    let last: u8 = s.byte(n - 1u64)
+    if fm_is_ascii_ws(first) || fm_is_ascii_ws(last) {
+        return true
+    }
+    if first == 91u8 || first == 35u8 || first == 39u8 || first == 34u8 {
+        return true
+    }
+    for i: u64 in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 58u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 34u8 || b == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fm_escape_value(s: str) -> str {
+    if !fm_needs_quoting(s) {
+        return s.clone()
+    }
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n + 8u64)
+    out.push("\"")
+    for i: u64 in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else {
+            out.push(s[i..(i + 1u64)])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fm_next_char_boundary(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    if start >= n {
+        return n
+    }
+    let i: u64 = start + 1u64
+    while i < n && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn fm_unescape_quoted_double(s: str, start: u64, end: u64) -> str {
+    let out: str = std.text.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 92u8 && i + 1u64 < end {
+            let next: u8 = s.byte(i + 1u64)
+            if next == 110u8 {
+                out.push("\n")
+            } else if next == 114u8 {
+                out.push("\r")
+            } else if next == 116u8 {
+                out.push("\t")
+            } else if next == 34u8 {
+                out.push("\"")
+            } else if next == 92u8 {
+                out.push("\\")
+            } else {
+                out.push(s[(i + 1u64)..(i + 2u64)])
+            }
+            i = i + 2u64
+        } else {
+            let next_i: u64 = fm_next_char_boundary(s, i)
+            let stop: u64 = if next_i <= end { next_i } else { end }
+            out.push(s[i..stop])
+            i = stop
+        }
+    }
+    out
+}
+
+priv fn fm_unescape_quoted_single(s: str, start: u64, end: u64) -> str {
+    let out: str = std.text.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 39u8 && i + 1u64 < end && s.byte(i + 1u64) == 39u8 {
+            out.push("'")
+            i = i + 2u64
+        } else {
+            let next_i: u64 = fm_next_char_boundary(s, i)
+            let stop: u64 = if next_i <= end { next_i } else { end }
+            out.push(s[i..stop])
+            i = stop
+        }
+    }
+    out
+}
+
+priv fn fm_unescape_value(s: str) -> str {
+    let (lo, hi) = fm_trim_ascii_range(s, 0u64, s.len())
+    if hi - lo >= 2u64 {
+        let first: u8 = s.byte(lo)
+        let last: u8 = s.byte(hi - 1u64)
+        if first == 34u8 && last == 34u8 {
+            return fm_unescape_quoted_double(s, lo + 1u64, hi - 1u64)
+        }
+        if first == 39u8 && last == 39u8 {
+            return fm_unescape_quoted_single(s, lo + 1u64, hi - 1u64)
+        }
+    }
+    fm_owned_slice(s, lo, hi)
+}
+
+priv fn fm_escape_tag(s: str) -> str {
+    let n: u64 = s.len()
+    let quote: bool = fm_needs_quoting(s)
+    if !quote {
+        for i: u64 in 0u64..n {
+            let b: u8 = s.byte(i)
+            if b == 44u8 || b == 93u8 {
+                quote = true
+                break
+            }
+        }
+    }
+    if !quote {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n + 8u64)
+    out.push("\"")
+    for i: u64 in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else {
+            out.push(s[i..(i + 1u64)])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fm_parse_tags(raw_val: str) -> Vec<str> {
+    let tags: Vec<str> = []
+    let (lo0, hi0) = fm_trim_ascii_range(raw_val, 0u64, raw_val.len())
+    if hi0 <= lo0 {
+        return tags
+    }
+    let lo: u64 = lo0
+    let hi: u64 = hi0
+    if hi - lo >= 2u64 && raw_val.byte(lo) == 91u8 && raw_val.byte(hi - 1u64) == 93u8 {
+        lo = lo + 1u64
+        hi = hi - 1u64
+    }
+    let seg_start: u64 = lo
+    let in_double: bool = false
+    let in_single: bool = false
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = raw_val.byte(i)
+        if in_double {
+            if b == 92u8 && i + 1u64 < hi {
+                i = i + 2u64
+                continue
+            }
+            if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 44u8 {
+            let item: str = fm_unescape_value(fm_owned_slice(raw_val, seg_start, i))
+            if item.len() > 0u64 {
+                tags.push(item)
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let last_item: str = fm_unescape_value(fm_owned_slice(raw_val, seg_start, hi))
+    if last_item.len() > 0u64 {
+        tags.push(last_item)
+    }
+    tags
+}
+
+priv fn fm_parse_i64_field(raw_val: str) -> i64 {
+    let (lo, hi) = fm_trim_ascii_range(raw_val, 0u64, raw_val.len())
+    if hi <= lo {
+        return 0i64
+    }
+    let neg: bool = false
+    let i: u64 = lo
+    let first: u8 = raw_val.byte(i)
+    if first == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if first == 43u8 {
+        i = i + 1u64
+    }
+    if i >= hi {
+        return 0i64
+    }
+    let acc: u64 = 0u64
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let max_neg: u64 = 9_223_372_036_854_775_808u64
+    let limit: u64 = if neg { max_neg } else { max_pos }
+    while i < hi {
+        let b: u8 = raw_val.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0i64
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            return if neg { -9_223_372_036_854_775_807i64 - 1i64 } else { 9_223_372_036_854_775_807i64 }
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    if neg {
+        if acc == max_neg {
+            -9_223_372_036_854_775_807i64 - 1i64
+        } else {
+            0i64 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+}
+
+priv fn fm_eq_ascii_icase(s: str, target_lower: str) -> bool {
+    if s.len() != target_lower.len() {
+        return false
+    }
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let lb: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != target_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fm_parse_bool_field(raw_val: str) -> bool {
+    let trimmed: str = fm_trim_ascii(raw_val)
+    fm_eq_ascii_icase(trimmed, "true") || fm_eq_ascii_icase(trimmed, "yes") || trimmed == "1"
+}
+
+priv fn fm_count_lines(body: str) -> u64 {
+    let lines: u64 = 1u64
+    for i: u64 in 0u64..body.len() {
+        if body.byte(i) == 10u8 {
+            lines = lines + 1u64
+        }
+    }
+    lines
+}
+
+priv fn fm_heading_text_if_atx(s: str, start: u64, end: u64) -> Option<str> {
+    let i: u64 = start
+    while i < end && fm_is_inline_ws(s.byte(i)) {
+        i = i + 1u64
+    }
+    let hashes: u64 = 0u64
+    while i < end && s.byte(i) == 35u8 {
+        hashes = hashes + 1u64
+        i = i + 1u64
+    }
+    if hashes < 1u64 || hashes > 6u64 {
+        return .None
+    }
+    if i < end && !fm_is_inline_ws(s.byte(i)) {
+        return .None
+    }
+    let (tlo, thi) = fm_trim_ascii_range(s, i, end)
+    .Some(fm_owned_slice(s, tlo, thi))
+}
+
+priv fn fm_is_fence_or_hr(s: str, start: u64, end: u64) -> bool {
+    let (lo, hi) = fm_trim_ascii_range(s, start, end)
+    let len: u64 = hi - lo
+    if len < 3u64 {
+        return false
+    }
+    let c0: u8 = s.byte(lo)
+    if (c0 == 96u8 && s.byte(lo + 1u64) == 96u8 && s.byte(lo + 2u64) == 96u8)
+        || (c0 == 126u8 && s.byte(lo + 1u64) == 126u8 && s.byte(lo + 2u64) == 126u8)
+    {
+        return true
+    }
+    if c0 == 45u8 || c0 == 42u8 || c0 == 95u8 {
+        let count: u64 = 0u64
+        for i: u64 in lo..hi {
+            let b: u8 = s.byte(i)
+            if b == c0 {
+                count = count + 1u64
+            } else if !fm_is_inline_ws(b) {
+                return false
+            }
+        }
+        return count >= 3u64
+    }
+    false
+}
+
+priv fn fm_is_heading_line(s: str, start: u64, end: u64) -> bool {
+    fm_heading_text_if_atx(s, start, end) is .Some(_)
+}
+
+priv fn fm_append_excerpt_line(mut excerpt: str, s: str, start: u64, end: u64, max_chars: u64, mut char_len: u64) -> u64 {
+    let (lo, hi) = fm_trim_ascii_range(s, start, end)
+    if hi <= lo || char_len >= max_chars {
+        return char_len
+    }
+    let i: u64 = lo
+    let pending_space: bool = excerpt.len() > 0u64
+    while i < hi && char_len < max_chars {
+        let b: u8 = s.byte(i)
+        if fm_is_ascii_ws(b) {
+            if excerpt.len() > 0u64 {
+                pending_space = true
+            }
+            i = i + 1u64
+            continue
+        }
+        if pending_space {
+            if char_len + 1u64 >= max_chars {
+                return char_len
+            }
+            excerpt.push(" ")
+            char_len = char_len + 1u64
+            pending_space = false
+        }
+        let next_i: u64 = fm_next_char_boundary(s, i)
+        let stop: u64 = if next_i <= hi { next_i } else { hi }
+        excerpt.push(s[i..stop])
+        char_len = char_len + 1u64
+        i = stop
+    }
+    char_len
+}
+
+/// Extracts the display title (first ATX `#` heading or `fallback_title`) and a single-line
+/// excerpt (~160 characters) of non-heading, non-empty body text.
+pub fn extract_title_and_excerpt(body: str, fallback_title: str) -> (str, str) {
+    let title: str = ""
+    let has_title: bool = false
+    let excerpt: str = std.text.with_capacity(160u64)
+    let excerpt_chars: u64 = 0u64
+    let max_excerpt_chars: u64 = 160u64
+    let n: u64 = body.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end: u64 = pos
+        while line_end < n && body.byte(line_end) != 10u8 {
+            line_end = line_end + 1u64
+        }
+        let content_end: u64 = if line_end > pos && body.byte(line_end - 1u64) == 13u8 {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        if !has_title {
+            if fm_heading_text_if_atx(body, pos, content_end) is .Some(h) {
+                if h.len() > 0u64 {
+                    title = h
+                    has_title = true
+                }
+            } else if excerpt_chars < max_excerpt_chars && !fm_is_fence_or_hr(body, pos, content_end) {
+                excerpt_chars = fm_append_excerpt_line(mut excerpt, body, pos, content_end, max_excerpt_chars, mut excerpt_chars)
+            }
+        } else if excerpt_chars < max_excerpt_chars
+            && !fm_is_heading_line(body, pos, content_end)
+            && !fm_is_fence_or_hr(body, pos, content_end)
+        {
+            excerpt_chars = fm_append_excerpt_line(mut excerpt, body, pos, content_end, max_excerpt_chars, mut excerpt_chars)
+        }
+        pos = if line_end < n { line_end + 1u64 } else { n }
+    }
+    if !has_title {
+        title = if fallback_title.len() > 0u64 { fallback_title.clone() } else { "Untitled" }
+    }
+    (title, excerpt)
+}
+
+priv const FM_PREVIEW_MAX_BYTES: u64 = 2048u64
+
+priv struct FmFields {
+    priv id: str,
+    priv title: str,
+    priv folder: str,
+    priv tags: Vec<str>,
+    priv created_at: i64,
+    priv updated_at: i64,
+    priv pinned: bool,
+}
+
+priv fn fm_has_utf8_bom_bytes(bytes: [u8]) -> bool {
+    bytes.len >= 3u64
+        && bytes[0u64] == 0xEFu8
+        && bytes[1u64] == 0xBBu8
+        && bytes[2u64] == 0xBFu8
+}
+
+priv fn fm_floor_char_boundary_bytes(bytes: [u8], min_pos: u64, at: u64) -> u64 {
+    if at <= min_pos || at >= bytes.len {
+        return at
+    }
+    let pos: u64 = at
+    while pos > min_pos && (bytes[pos] & 0xC0u8) == 0x80u8 {
+        pos = pos - 1u64
+    }
+    pos
+}
+
+priv fn fm_line_is_triple_dash_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    end - start == 3u64
+        && bytes[start] == 45u8
+        && bytes[start + 1u64] == 45u8
+        && bytes[start + 2u64] == 45u8
+}
+
+priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
+    let n: u64 = bytes.len
+    let bom_off: u64 = if fm_has_utf8_bom_bytes(bytes) { 3u64 } else { 0u64 }
+    let fm_start: u64 = 0u64
+
+    if n - bom_off >= 4u64
+        && bytes[bom_off] == 45u8
+        && bytes[bom_off + 1u64] == 45u8
+        && bytes[bom_off + 2u64] == 45u8
+    {
+        if bytes[bom_off + 3u64] == 10u8 {
+            fm_start = bom_off + 4u64
+        } else if n - bom_off >= 5u64
+            && bytes[bom_off + 3u64] == 13u8
+            && bytes[bom_off + 4u64] == 10u8
+        {
+            fm_start = bom_off + 5u64
+        }
+    }
+
+    if fm_start > 0u64 {
+        let pos: u64 = fm_start
+        while pos <= n {
+            let line_end: u64 = pos
+            while line_end < n && bytes[line_end] != 10u8 {
+                line_end = line_end + 1u64
+            }
+            let content_end: u64 = if line_end > pos && bytes[line_end - 1u64] == 13u8 {
+                line_end - 1u64
+            } else {
+                line_end
+            }
+            if fm_line_is_triple_dash_bytes(bytes, pos, content_end) {
+                let body_start: u64 = if line_end < n { line_end + 1u64 } else { n }
+                return (true, fm_start, pos, body_start)
+            }
+            if line_end >= n {
+                break
+            }
+            pos = line_end + 1u64
+        }
+    }
+
+    (false, 0u64, 0u64, bom_off)
+}
+
+priv fn fm_parse_fields(raw: str, fm_start: u64, fm_end: u64) -> FmFields {
+    let id: str = ""
+    let title: str = ""
+    let folder: str = ""
+    let tags: Vec<str> = []
+    let created_at: i64 = 0i64
+    let updated_at: i64 = 0i64
+    let pinned: bool = false
+
+    let pos: u64 = fm_start
+    while pos < fm_end {
+        let line_end: u64 = pos
+        while line_end < fm_end && raw.byte(line_end) != 10u8 {
+            line_end = line_end + 1u64
+        }
+        let content_end: u64 = if line_end > pos && raw.byte(line_end - 1u64) == 13u8 {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let colon: u64 = content_end
+        for i: u64 in pos..content_end {
+            if raw.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon < content_end {
+            let (klo, khi) = fm_trim_ascii_range(raw, pos, colon)
+            let key: str = fm_owned_slice(raw, klo, khi)
+            let raw_val: str = fm_owned_slice(raw, colon + 1u64, content_end)
+            if key == "id" {
+                id = fm_unescape_value(raw_val)
+            } else if key == "title" {
+                title = fm_unescape_value(raw_val)
+            } else if key == "folder" {
+                folder = fm_unescape_value(raw_val)
+            } else if key == "tags" {
+                tags = fm_parse_tags(raw_val)
+            } else if key == "created_at" {
+                created_at = fm_parse_i64_field(raw_val)
+            } else if key == "updated_at" {
+                updated_at = fm_parse_i64_field(raw_val)
+            } else if key == "pinned" {
+                pinned = fm_parse_bool_field(raw_val)
+            }
+        }
+        pos = if line_end < fm_end { line_end + 1u64 } else { fm_end }
+    }
+
+    FmFields { id, title, folder, tags, created_at, updated_at, pinned }
+}
+
+/// Parses optional YAML-like frontmatter from raw bytes without copying or scanning the body.
+/// Strips an optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`), derives fallback `title` and `excerpt`
+/// solely from the first `<= 2048` bytes of the body (clamped to a UTF-8 char boundary), and
+/// returns `(meta, body_start_byte_offset)` where `body_start_byte_offset <= bytes.len` is on a
+/// UTF-8 character boundary.
+///
+/// `meta.byte_len` is `bytes.len - body_start`. `meta.line_count` is left `0` for non-empty bodies
+/// (or `1` when empty) so callers like `load_note_rope` populate it in `O(1)` from `Rope.line_count()`
+/// without performing a redundant full-body scan. If the frontmatter block itself contains invalid
+/// UTF-8, frontmatter parsing is aborted and `body_start` points to the start of the document
+/// (after any BOM) so downstream UTF-8 validation reports the error accurately.
+pub fn parse_frontmatter_bytes(bytes: [u8], path: str) -> (bloodnote.types.NoteMeta, u64) {
+    let n: u64 = bytes.len
+    let bom_off: u64 = if fm_has_utf8_bom_bytes(bytes) { 3u64 } else { 0u64 }
+    let (has_fm, fm_start, fm_end, body_start) = fm_find_bounds_bytes(bytes)
+
+    let id: str = ""
+    let title: str = ""
+    let folder: str = ""
+    let tags: Vec<str> = []
+    let created_at: i64 = 0i64
+    let updated_at: i64 = 0i64
+    let pinned: bool = false
+
+    if has_fm {
+        match (try std.text.from_utf8_slice(bytes[fm_start..fm_end])) {
+            .Ok(fm_str) => {
+                let fields = fm_parse_fields(fm_str, 0u64, fm_str.len())
+                id = fields.id
+                title = fields.title
+                folder = fields.folder
+                tags = fields.tags
+                created_at = fields.created_at
+                updated_at = fields.updated_at
+                pinned = fields.pinned
+            }
+            .Err(_) => {
+                // Abort frontmatter skip so downstream Rope.from_bytes reports the exact offset.
+                body_start = bom_off
+            }
+        }
+    }
+
+    let body_len: u64 = n - body_start
+    let preview_cap: u64 = if body_len > FM_PREVIEW_MAX_BYTES {
+        body_start + FM_PREVIEW_MAX_BYTES
+    } else {
+        n
+    }
+    let preview_end: u64 = fm_floor_char_boundary_bytes(bytes, body_start, preview_cap)
+    let preview: str = if preview_end > body_start {
+        match (try std.text.from_utf8_slice(bytes[body_start..preview_end])) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+
+    let stem: str = fm_file_stem(path)
+    if id.len() == 0u64 {
+        id = stem.clone()
+    }
+    if folder.len() == 0u64 {
+        folder = "Notes"
+    }
+    let (derived_title, excerpt) = extract_title_and_excerpt(preview, stem)
+    if title.len() == 0u64 {
+        title = derived_title
+    }
+    let meta = bloodnote.types.NoteMeta {
+        id,
+        title,
+        folder,
+        tags,
+        created_at,
+        updated_at,
+        pinned,
+        byte_len: body_len,
+        line_count: if body_len == 0u64 { 1u64 } else { 0u64 },
+        excerpt,
+        path: path.clone(),
+    }
+    (meta, body_start)
+}
+
+/// Parses optional YAML-like frontmatter from `raw`, stripping any leading UTF-8 BOM and deriving
+/// sensible defaults when absent or partially populated. Returns `(meta, body)`.
+pub fn parse_frontmatter(raw: str, path: str) -> (bloodnote.types.NoteMeta, str) {
+    let n: u64 = raw.len()
+    let (has_fm, fm_start, fm_end, body_start) = fm_find_bounds_bytes(raw)
+
+    let id: str = ""
+    let title: str = ""
+    let folder: str = ""
+    let tags: Vec<str> = []
+    let created_at: i64 = 0i64
+    let updated_at: i64 = 0i64
+    let pinned: bool = false
+
+    if has_fm {
+        let fields = fm_parse_fields(raw, fm_start, fm_end)
+        id = fields.id
+        title = fields.title
+        folder = fields.folder
+        tags = fields.tags
+        created_at = fields.created_at
+        updated_at = fields.updated_at
+        pinned = fields.pinned
+    }
+
+    let body: str = if body_start > 0u64 { fm_owned_slice(raw, body_start, n) } else { raw.clone() }
+    let stem: str = fm_file_stem(path)
+    if id.len() == 0u64 {
+        id = stem.clone()
+    }
+    if folder.len() == 0u64 {
+        folder = "Notes"
+    }
+    let (derived_title, excerpt) = extract_title_and_excerpt(body, stem)
+    if title.len() == 0u64 {
+        title = derived_title
+    }
+    let meta = bloodnote.types.NoteMeta {
+        id,
+        title,
+        folder,
+        tags,
+        created_at,
+        updated_at,
+        pinned,
+        byte_len: body.len(),
+        line_count: fm_count_lines(body),
+        excerpt,
+        path: path.clone(),
+    }
+    (meta, body)
+}
+
+/// Formats `NoteMeta` as a clean YAML-like frontmatter header ending with `---\n`.
+pub fn format_frontmatter_header(meta: bloodnote.types.NoteMeta) -> str {
+    let out: str = std.text.with_capacity(192u64 + meta.title.len() + meta.folder.len())
+    out.push("---\n")
+    out.push("id: ")
+    out.push(fm_escape_value(meta.id))
+    out.push("\ntitle: ")
+    out.push(fm_escape_value(meta.title))
+    out.push("\nfolder: ")
+    out.push(fm_escape_value(meta.folder))
+    out.push("\ntags: [")
+    for i: u64 in 0u64..meta.tags.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(fm_escape_tag(meta.tags[i]))
+    }
+    out.push("]\ncreated_at: ")
+    out.push("${meta.created_at}")
+    out.push("\nupdated_at: ")
+    out.push("${meta.updated_at}")
+    out.push("\npinned: ")
+    out.push(if meta.pinned { "true" } else { "false" })
+    out.push("\n---\n")
+    out
+}
+
+/// Formats a complete Markdown note file with frontmatter header followed by `body`.
+pub fn format_note_file(meta: bloodnote.types.NoteMeta, body: str) -> str {
+    let header: str = format_frontmatter_header(meta)
+    let out: str = std.text.with_capacity(header.len() + body.len())
+    out.push(header)
+    out.push(body)
+    out
+}

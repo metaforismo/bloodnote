@@ -1,0 +1,261 @@
+namespace bloodnote.rope
+
+// Structural Undo/Redo history for BloodNote's Rope.
+// Stores ONLY delta `EditOp`s (never full document snapshots) and coalesces
+// consecutive adjacent typing/backspace runs within `coalesce_ms`.
+
+pub const DEFAULT_COALESCE_MS: i64 = 600i64
+
+/// Direction of a single reversible edit operation.
+@derive(Copy, Eq, Show)
+pub enum EditKind {
+    Insert,
+    Delete,
+}
+
+/// A single delta edit stored on the undo/redo stack.
+@derive(Eq, Show)
+pub struct EditOp {
+    pub kind: EditKind,
+    pub byte_offset: u64,
+    pub text: str,
+    pub before_sel: bloodnote.types.Selection,
+    pub after_sel: bloodnote.types.Selection,
+    pub timestamp_ms: i64,
+}
+
+/// Delta-based undo/redo history with time- and boundary-aware coalescing.
+pub struct EditHistory {
+    priv undo_stack: Vec<EditOp>,
+    priv redo_stack: Vec<EditOp>,
+    priv coalesce_ms: i64,
+    priv coalesce_broken: bool,
+}
+
+// ============================================================================
+// Pure coalescing classification helpers
+// ============================================================================
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn str_contains_newline(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break false
+        }
+        if std.text.byte(s, i) == 10u8 {
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn str_is_uniform_ws_class(s: str) -> Option<bool> {
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first_ws = is_ascii_ws(std.text.byte(s, 0u64))
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break .Some(first_ws)
+        }
+        if is_ascii_ws(std.text.byte(s, i)) != first_ws {
+            break .None
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn concat_two(a: str, b: str) -> str {
+    std.text.concat(a, b)
+}
+
+priv fn within_window(prev_ms: i64, next_ms: i64, window_ms: i64) -> bool {
+    if window_ms <= 0i64 || next_ms < prev_ms {
+        return false
+    }
+    (next_ms - prev_ms) <= window_ms
+}
+
+// ============================================================================
+// Public EditHistory API
+// ============================================================================
+
+/// Creates an `EditHistory` with the default 600 ms coalescing window.
+pub fn EditHistory.new() -> EditHistory {
+    EditHistory.with_coalesce_ms(DEFAULT_COALESCE_MS)
+}
+
+/// Creates an `EditHistory` with a custom coalescing window in milliseconds.
+pub fn EditHistory.with_coalesce_ms(coalesce_ms: i64) -> EditHistory {
+    EditHistory {
+        undo_stack: Vec.new(),
+        redo_stack: Vec.new(),
+        coalesce_ms,
+        coalesce_broken: true,
+    }
+}
+
+pub fn EditHistory.can_undo(h: EditHistory) -> bool {
+    h.undo_stack.len() > 0u64
+}
+
+pub fn EditHistory.can_redo(h: EditHistory) -> bool {
+    h.redo_stack.len() > 0u64
+}
+
+pub fn EditHistory.undo_len(h: EditHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn EditHistory.redo_len(h: EditHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+/// Forces the next recorded edit to begin a new undo group.
+pub fn EditHistory.break_coalescing(mut h: EditHistory) {
+    h.coalesce_broken = true
+}
+
+/// Records an insert delta already applied to the rope, clearing the redo stack.
+pub fn EditHistory.record_insert(
+    mut h: EditHistory,
+    byte_offset: u64,
+    text: str,
+    before_sel: bloodnote.types.Selection,
+    after_sel: bloodnote.types.Selection,
+    timestamp_ms: i64,
+) {
+    h.redo_stack.clear()
+    if text.is_empty() {
+        return
+    }
+    let has_nl = str_contains_newline(text)
+    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > 0u64 {
+        let last_idx = h.undo_stack.len() - 1u64
+        let is_insert = h.undo_stack[last_idx].kind is .Insert
+        let prev_end = h.undo_stack[last_idx].byte_offset + h.undo_stack[last_idx].text.len()
+        let prev_ms = h.undo_stack[last_idx].timestamp_ms
+        let prev_after = h.undo_stack[last_idx].after_sel
+        let adjacent = byte_offset == prev_end
+        let contiguous_sel = prev_after.is_collapsed() && before_sel == prev_after
+        if is_insert && adjacent && contiguous_sel && within_window(prev_ms, timestamp_ms, h.coalesce_ms) {
+            let prev_has_nl = str_contains_newline(h.undo_stack[last_idx].text)
+            let prev_cls = str_is_uniform_ws_class(h.undo_stack[last_idx].text)
+            let next_cls = str_is_uniform_ws_class(text)
+            if !prev_has_nl && prev_cls.is_some() && next_cls.is_some() && prev_cls == next_cls {
+                let merged = concat_two(h.undo_stack[last_idx].text, text)
+                h.undo_stack[last_idx].text = move merged
+                h.undo_stack[last_idx].after_sel = after_sel
+                h.undo_stack[last_idx].timestamp_ms = timestamp_ms
+                return
+            }
+        }
+    }
+    h.undo_stack.push(EditOp {
+        kind: .Insert,
+        byte_offset,
+        text: text.clone(),
+        before_sel,
+        after_sel,
+        timestamp_ms,
+    })
+    h.coalesce_broken = has_nl
+}
+
+/// Records a delete delta already applied to the rope, clearing the redo stack.
+pub fn EditHistory.record_delete(
+    mut h: EditHistory,
+    byte_offset: u64,
+    deleted_text: str,
+    before_sel: bloodnote.types.Selection,
+    after_sel: bloodnote.types.Selection,
+    timestamp_ms: i64,
+) {
+    h.redo_stack.clear()
+    if deleted_text.is_empty() {
+        return
+    }
+    let has_nl = str_contains_newline(deleted_text)
+    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > 0u64 {
+        let last_idx = h.undo_stack.len() - 1u64
+        let is_delete = h.undo_stack[last_idx].kind is .Delete
+        let prev_off = h.undo_stack[last_idx].byte_offset
+        let prev_ms = h.undo_stack[last_idx].timestamp_ms
+        let prev_after = h.undo_stack[last_idx].after_sel
+        let contiguous_sel = prev_after.is_collapsed() && before_sel == prev_after
+        let is_backspace = (byte_offset + deleted_text.len()) == prev_off
+        let is_fwd_delete = byte_offset == prev_off
+        if is_delete && (is_backspace || is_fwd_delete) && contiguous_sel && within_window(prev_ms, timestamp_ms, h.coalesce_ms) {
+            let prev_has_nl = str_contains_newline(h.undo_stack[last_idx].text)
+            let prev_cls = str_is_uniform_ws_class(h.undo_stack[last_idx].text)
+            let next_cls = str_is_uniform_ws_class(deleted_text)
+            if !prev_has_nl && prev_cls.is_some() && next_cls.is_some() && prev_cls == next_cls {
+                if is_backspace {
+                    let merged = concat_two(deleted_text, h.undo_stack[last_idx].text)
+                    h.undo_stack[last_idx].byte_offset = byte_offset
+                    h.undo_stack[last_idx].text = move merged
+                } else {
+                    let merged = concat_two(h.undo_stack[last_idx].text, deleted_text)
+                    h.undo_stack[last_idx].text = move merged
+                }
+                h.undo_stack[last_idx].after_sel = after_sel
+                h.undo_stack[last_idx].timestamp_ms = timestamp_ms
+                return
+            }
+        }
+    }
+    h.undo_stack.push(EditOp {
+        kind: .Delete,
+        byte_offset,
+        text: deleted_text.clone(),
+        before_sel,
+        after_sel,
+        timestamp_ms,
+    })
+    h.coalesce_broken = has_nl
+}
+
+/// Undoes the most recent edit group on `rope` and returns the selection to restore.
+pub fn EditHistory.undo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.types.Selection> fails { bloodnote.types.NoteError } {
+    if h.undo_stack.len() == 0u64 {
+        return .None
+    }
+    let op = h.undo_stack.pop() catch { NotFound => return .None }
+    h.coalesce_broken = true
+    match op.kind {
+        .Insert => {
+            let _ = rope.delete(op.byte_offset, op.byte_offset + op.text.len())?
+        },
+        .Delete => {
+            rope.insert(op.byte_offset, op.text)?
+        },
+    }
+    let sel = op.before_sel
+    h.redo_stack.push(move op)
+    .Some(sel)
+}
+
+/// Redoes the most recently undone edit group on `rope` and returns the selection to restore.
+pub fn EditHistory.redo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.types.Selection> fails { bloodnote.types.NoteError } {
+    if h.redo_stack.len() == 0u64 {
+        return .None
+    }
+    let op = h.redo_stack.pop() catch { NotFound => return .None }
+    h.coalesce_broken = true
+    match op.kind {
+        .Insert => {
+            rope.insert(op.byte_offset, op.text)?
+        },
+        .Delete => {
+            let _ = rope.delete(op.byte_offset, op.byte_offset + op.text.len())?
+        },
+    }
+    let sel = op.after_sel
+    h.undo_stack.push(move op)
+    .Some(sel)
+}

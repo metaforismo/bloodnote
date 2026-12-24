@@ -1,0 +1,365 @@
+/// The window: draws `AppState`, turns input into messages, and passes work to the background.
+namespace bloodnote.ui
+
+/// Lets the worker wake a sleeping window from its own thread.
+pub shareable extern service HostPost {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+pub struct RunOptions {
+    pub vault: str,
+    pub mode: ThemeMode,
+    /// Renders one frame offscreen to this PNG and exits.
+    pub screenshot: Option<str> = .None,
+    /// What the screenshot shows: a name `screenplay` knows, or nothing for the first note.
+    pub scene: str = "",
+}
+
+/// What the event callbacks can reach: the state, plus work waiting to be sent.
+pub struct App {
+    pub st: AppState,
+    pub outbox: Vec<WorkerCmd>,
+    pub dirty: bool,
+    /// When the caret next changes between shown and hidden.
+    pub blink_at: i64,
+    /// Wall clock minus `std.perf.now_ns`, so event callbacks can tell the time.
+    pub epoch_ms: i64,
+}
+
+pub fn App.now_ms(app: App) -> i64 { app.epoch_ms + (std.perf.now_ns() / 1_000_000u64).to_i64() }
+
+/// The whole window. Pure, because the toolkit runs it again to route each event.
+pub fn draw_app(app: App, mut v: ui.View<Msg>) {
+    let st: view AppState = app.st
+    let p = palette(st.mode)
+    let bg = v.style(ui.Style { bg: .Some(p.paper) })
+    v.stack("window", ui.Box { style: bg, w: .Fill, h: .Fill }, |mut v| {
+        v.row("columns", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if st.show_rail { draw_rail(st, mut v) }
+            if st.show_list { draw_list(st, mut v) }
+            draw_editor(st, mut v)
+            if st.show_outline && st.is_open { draw_outline(st, mut v) }
+        })
+        draw_overlay(st, mut v)
+    })
+    // The one place keys arrive. `route_key` reads the focus from the state.
+    v.on_input(|move e| match e.kind {
+        .Key { key, .. } => match move route_key(st, key, e.mods) { .Some(m) => .Send(move m), .None => .Pass },
+        .Text { text } => .Send(Msg.Type { text }),
+        .Composing { text, .. } => .Send(Msg.Compose { text }),
+        _ => .Pass,
+    })
+}
+
+/// Identity of the node that takes the keyboard.
+pub fn key_target() -> ui.Id { ui.Id.root().child("window") }
+
+pub fn on_msg(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, now_ms: i64) -> ui.Cmds<Msg> {
+    let work = reduce_msg(mut app.st, move msg, now_ms)
+    queue(mut app, move work)
+    app.blink_at = now_ms + BLINK_MS
+    cmds.focus(key_target())
+    cmds
+}
+
+priv fn queue(mut app: App, move work: Vec<WorkerCmd>) {
+    app.dirty = true
+    while work.len() > 0u64 {
+        let c = try { work.remove(0u64)? } catch { _ => return }
+        app.outbox.push(move c)
+    }
+}
+
+/// Opens the window and runs until it closes. Returns the process exit code.
+pub fn run_app(opts: RunOptions) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, TextMeasure, HostPost, std.tasks.Tasks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let st = AppState.new(opts.mode, base_name(opts.vault), bloodnote.effects.wall_ms())
+    let offscreen = opts.screenshot is .Some
+    // No unified toolbar: macOS would hang an empty one over the page in full screen.
+    let surface: ui.SurfaceMode = if offscreen { ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x } }
+        else { ui.SurfaceMode.Standard { unified_toolbar: false, tabbed: true, min_w_pt: 760.0, min_h_pt: 480.0 } }
+    let sh = ui.Window.open(st.win_w, st.win_h, APP_NAME, st.mode.base(), surface)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bloodnote: could not open a window")
+        return 1u8
+    }
+    load_faces(mut sh)
+    st.host = sh.host_handle()
+    let app = App { st: move st, outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+    app.outbox.push(WorkerCmd.Start)
+
+    let cmds: std.sync.Channel<WorkerCmd> = std.sync.Channel.unbounded<WorkerCmd>()
+    let events: std.sync.Channel<WorkerEvent> = std.sync.Channel.unbounded<WorkerEvent>()
+    let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+    let parent = std.perf.thread_id()
+    let inline = std.sync.Shared.new_atomic<u32>(0u32)
+    let host = app.st.host
+    let code: u8 = 0u8
+    scope {
+        let task = fork {
+            // With no thread to spare the pool runs this inline; the window then does the work itself.
+            if std.perf.thread_id() == parent { inline.with(|f| f.store(1u32, .SeqCst)) } else { worker_loop(opts.vault, host, cmds, events, slot) }
+        }
+        let threaded = inline.with(|f| f.load(.SeqCst)) == 0u32
+        code = window_loop(mut app, mut sh, opts, cmds, events, slot, threaded)
+        let _ = cmds.send(WorkerCmd.Shutdown)
+        cancel_search(slot)
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Shared.release_atomic(move inline)
+    std.sync.Channel.release(move cmds)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    sh.close()
+    code
+}
+
+/// The slots `theme` names. San Francisco's italics cannot be opened by name, so Helvetica Neue
+/// stands in: it has the same proportions. Missing faces fall back to upright.
+priv fn load_faces(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font(FACE_ITALIC, "HelveticaNeue-Italic", 0u8)
+    let _ = sh.font(FACE_BOLD_ITALIC, "HelveticaNeue-BoldItalic", 0u8)
+    if !sh.font(FACE_MONO_BOLD, "SF Mono", 3u8) { let _ = sh.font(FACE_MONO_BOLD, "Menlo-Bold", 0u8) }
+}
+
+priv const EVENTS_PER_POLL: u64 = 32u64
+priv const BLINK_MS: i64 = 530i64
+
+/// One turn per wake: take results, run timers, measure, paint, then sleep until input arrives.
+priv fn window_loop(
+    mut app: App,
+    mut sh: ui.Window,
+    opts: RunOptions,
+    cmds: std.sync.Channel<WorkerCmd>,
+    events: std.sync.Channel<WorkerEvent>,
+    slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+    threaded: bool,
+) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, TextMeasure, HostPost, std.tasks.Tasks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let scene = ui.Scene.new<Msg>(app.st.win_w, app.st.win_h)
+    let buf = std.buf.filled<ui.engine.HostEvent>(EVENTS_PER_POLL, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let own = Worker.new(opts.vault)
+    let title = ""
+    let ime: Option<ui.Rect> = .None
+    let focused = false
+    let script: Vec<Msg> = if opts.screenshot is .Some { screenplay(opts.scene) } else { [] }
+    let quiet: u64 = 0u64
+    let code: u8 = 0u8
+
+    loop {
+        // Results and timers.
+        let got = take_events(mut app, mut sh, events)
+        let now = bloodnote.effects.wall_ms()
+        app.epoch_ms = now - (std.perf.now_ns() / 1_000_000u64).to_i64()
+        let before = (app.st.toast.len(), app.st.save_state.clone())
+        let due = reduce_msg(mut app.st, Msg.Tick, now)
+        if due.len() > 0u64 || before.0 != app.st.toast.len() || before.1 != app.st.save_state { queue(mut app, move due) }
+        if !app.st.typing_place() { app.st.caret_on = true } else if now >= app.blink_at {
+            app.st.caret_on = !app.st.caret_on
+            app.dirty = true
+            app.blink_at = now + BLINK_MS
+        }
+
+        // The window's own chores.
+        serve_requests(mut app, mut sh)
+        let (win_w, win_h) = (scene.slab.v.vw, scene.slab.v.vh)
+        if win_w > 0.0 && (win_w != app.st.win_w || win_h != app.st.win_h) {
+            let work = reduce_msg(mut app.st, Msg.Resize { w: win_w, h: win_h }, now)
+            queue(mut app, move work)
+        }
+        if app.dirty {
+            let work = prepare_frame(mut app.st)
+            queue(mut app, move work)
+        }
+        send_work(mut app, cmds, slot)
+        if !threaded {
+            own.take_waiting(cmds)
+            while own.queue.len() > 0u64 {
+                let results = own.serve(slot)
+                while results.len() > 0u64 {
+                    let ev = try { results.remove(0u64)? } catch { _ => break }
+                    let _ = events.send(move ev)
+                }
+            }
+        }
+        if app.st.quitting { break }
+
+        // Paint.
+        let kind = ui.engine.FrameKind.Idle
+        if app.dirty || scene.wants_frame() {
+            if !focused {
+                // Nodes exist only after a first draw, so focus follows it.
+                kind = scene.step_host_with(app, mut sh, draw_app)
+                scene.input_with(mut app, .Focus { id: key_target() }, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, a.now_ms()))
+                focused = true
+            }
+            app.dirty = false
+            scene.invalidate()
+            kind = scene.step_host_with(app, mut sh, draw_app)
+        }
+        if !(kind is .Idle) || sh.has_pending_submit() {
+            if opts.screenshot is .Some { let _ = sh.present_offscreen(mut scene, kind, false) }
+            else { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+        }
+
+        // A screenshot waits until the page has stopped changing.
+        if opts.screenshot is .Some(path) {
+            quiet = if got || app.outbox.len() > 0u64 || !app.st.library_ready { 0u64 } else { quiet + 1u64 }
+            if quiet > 40u64 && script.len() > 0u64 {
+                let next = try { script.remove(0u64)? } catch { _ => Msg.Tick }
+                let work = reduce_msg(mut app.st, move next, app.now_ms())
+                queue(mut app, move work)
+                quiet = 0u64
+            } else if quiet > 40u64 {
+                if !sh.screenshot(path) { std.sys.Stdio.eprintln("bloodnote: could not write $path"); code = 1u8 }
+                break
+            }
+        } else { sync_window(app.st, mut sh, mut title, mut ime) }
+
+        // Sleep until input, a result or the next timer.
+        // A frame the window could not take yet, as while it moves to full screen, is tried again.
+        let wait: u64 = if app.dirty { 0u64 } else if scene.wants_frame() || sh.has_pending_submit() { 8u64 } else if opts.screenshot is .Some { 8u64 } else { next_wait(app.st, app.blink_at) }
+        let open = sh.poll_inputs_with(
+            wait, mut std.buf.slice_mut<ui.engine.HostEvent>(mut buf, 0u64, EVENTS_PER_POLL), mut scene, mut app, ui.OutlineText {}, draw_app,
+            |mut a, move m, move c| on_msg(mut a, move m, move c, a.now_ms()),
+        )
+        if !open {
+            let work = reduce_msg(mut app.st, Msg.Quit, bloodnote.effects.wall_ms())
+            queue(mut app, move work)
+            send_work(mut app, cmds, slot)
+            break
+        }
+    }
+    scene.close()
+    code
+}
+
+/// Milliseconds until something is due.
+priv fn next_wait(st: AppState, blink_at: i64) -> u64 needs { std.sys.Clock } {
+    let now = bloodnote.effects.wall_ms()
+    let next: i64 = now + 1000i64
+    if st.typing_place() { next = std.num.min<i64>(next, blink_at) }
+    if st.autosave.dirty { next = std.num.min<i64>(next, now + 120i64) }
+    if st.search_due_ms is .Some(due) { next = std.num.min<i64>(next, due) }
+    if st.toast.len() > 0u64 { next = std.num.min<i64>(next, st.toast_until_ms) }
+    if next <= now { 1u64 } else { (next - now).to_u64() }
+}
+
+/// Applies everything the worker has finished. Returns whether there was anything.
+priv fn take_events(mut app: App, mut sh: ui.Window, events: std.sync.Channel<WorkerEvent>) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let any = false
+    loop {
+        match move events.try_recv() {
+            .Ok(ev) => {
+                any = true
+                // The reducer never sees pixels, only the handle they were uploaded to.
+                if ev is .ImageDecoded { hash, width, height, rgba } {
+                    let id = sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
+                    app.st.image_ready(hash, id, width, height)
+                }
+                let work = reduce_event(mut app.st, move ev, bloodnote.effects.wall_ms())
+                queue(mut app, move work)
+            },
+            .Err(_) => return any,
+        }
+    }
+    any
+}
+
+priv fn send_work(mut app: App, cmds: std.sync.Channel<WorkerCmd>, slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    while app.outbox.len() > 0u64 {
+        let c = try { app.outbox.remove(0u64)? } catch { _ => return }
+        if c is .Search { .. } { cancel_search(slot) }
+        let _ = cmds.send(move c)
+    }
+}
+
+/// Clipboard, file picker and theme changes the reducer asked for.
+priv fn serve_requests(mut app: App, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
+    if app.st.requests.len() == 0u64 { return }
+    let asks = move app.st.requests
+    app.st.requests = Vec.new()
+    for i in 0u64..asks.len() {
+        match asks[i] {
+            .WriteClipboard { text } => { if !sh.clipboard_write(text) { app.st.say("Could not copy") } },
+            .ReadClipboard => paste(mut app, sh),
+            .PickFiles => {
+                let picked: Option<Vec<str>> = try {
+                    ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Insert into note"), prompt: .Some("Insert"), allows_multiple: true })?
+                } catch { _ => { app.st.say("Could not open the file picker"); .None } }
+                if move picked is .Some(paths) && paths.len() > 0u64 { app.outbox.push(WorkerCmd.ImportFiles { paths }) }
+            },
+            .ToggleFullscreen => { if ui.WindowHost.toggle_fullscreen(sh.host_handle()) == 0u64 { app.st.say("Full screen is not available") } },
+            .ApplyTheme => { let _ = sh.set_theme(app.st.mode.base()) },
+        }
+    }
+    app.dirty = true
+}
+
+/// Files and pictures go into the vault when the note has the keyboard; anything else is text.
+priv fn paste(mut app: App, sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
+    if app.st.is_open && app.st.focus is .Editor {
+        let files: Vec<str> = try { ui.desktop.Host.clipboard_read_files()? } catch { _ => Vec.new() }
+        if files.len() > 0u64 { app.outbox.push(WorkerCmd.ImportFiles { paths: move files }); return }
+    }
+    if sh.clipboard_read() is .Some(text) && text.len() > 0u64 {
+        let work = reduce_msg(mut app.st, Msg.PasteText { text }, bloodnote.effects.wall_ms())
+        queue(mut app, move work)
+        return
+    }
+    if app.st.is_open && app.st.focus is .Editor {
+        let png: Option<Vec<u8>> = try { ui.desktop.Host.clipboard_read_png()? } catch { _ => .None }
+        if move png is .Some(bytes) { app.outbox.push(WorkerCmd.ImportPng { bytes }) }
+    }
+}
+
+/// Keeps the window title and the input method's candidate window with the caret.
+priv fn sync_window(st: AppState, mut sh: ui.Window, mut title: str, mut ime: Option<ui.Rect>) needs { ui.WindowHost } {
+    let want = if st.is_open && st.meta.title.len() > 0u64 { st.meta.title.clone() } else { APP_NAME }
+    if want != title { let _ = sh.set_title(want); title = want }
+    if !sh.has_cap(ui.CAP_IME) { return }
+    let at = ime_rect(st)
+    if at == ime { return }
+    let cursor = match at { .Some(r) => ui.ImeCursor.at(r, 0u32, 0u32), .None => ui.ImeCursor.inactive() }
+    if sh.set_ime_cursor(cursor) { ime = at }
+}
+
+/// Where typed text lands, in window points.
+pub fn ime_rect(st: AppState) -> Option<ui.Rect> {
+    match st.focus {
+        .Editor => {
+            if !st.is_open { return .None }
+            let .Some(c) = caret_on_page(st) else { return .None }
+            .Some(ui.Rect.new(st.left_w() + c.x, TOOLBAR_H + c.y, 2.0, c.h))
+        },
+        .OverlayInput => {
+            let wide: f32 = if st.overlay is .GlobalSearch { 720.0 } else { 580.0 }
+            let w = std.num.min<f32>(wide, st.win_w - 48.0)
+            let top = std.num.max<f32>(std.num.min<f32>(st.win_h * 0.13, 120.0), 24.0)
+            .Some(ui.Rect.new((st.win_w - w) / 2.0 + 49.0, top + 15.0, 2.0, 24.0))
+        },
+        .FindInput => {
+            let right: f32 = (if st.show_outline && st.is_open { OUTLINE_W } else { 0.0 }) + 8.0
+            .Some(ui.Rect.new(st.win_w - right - FIND_W + 34.0, 15.0, 2.0, 22.0))
+        },
+        _ => .None,
+    }
+}
+
+/// The steps that bring the window to the state a screenshot asked for.
+priv fn screenplay(scene: str) -> Vec<Msg> {
+    if scene == "palette" { return [Msg.Open { overlay: .CommandPalette }] }
+    if scene == "switcher" { return [Msg.Open { overlay: .QuickSwitcher }, Msg.Type { text: "we" }] }
+    if scene == "search" { return [Msg.Open { overlay: .GlobalSearch }, Msg.Type { text: "note" }] }
+    if scene == "syntax" { return [Msg.Open { overlay: .GlobalSearch }] }
+    if scene == "outline" { return [Msg.Run { command: .ToggleOutline }] }
+    if scene == "find" { return [Msg.Open { overlay: .InNoteFind }, Msg.Type { text: "note" }] }
+    if scene == "fold" { return [Msg.Run { command: .FoldAll }] }
+    if scene == "new" { return [Msg.Run { command: .NewNote }, Msg.Type { text: "A fresh page" }, Msg.Newline] }
+    if scene == "stress" {
+        return [Msg.Run { command: .StressNote }, Msg.Run { command: .ToggleOutline }, Msg.Open { overlay: .InNoteFind }, Msg.Type { text: "needle" }, Msg.JumpToMatch { index: 3_999u64 }]
+    }
+    []
+}

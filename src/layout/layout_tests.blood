@@ -1,0 +1,559 @@
+namespace bloodnote.layout
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn make_150k_doc(lines: u64) -> str {
+    let out: str = std.text.with_capacity(lines * 64u64)
+    for i in 0u64..lines {
+        if (i % 100u64) == 0u64 {
+            out.push("# Capitolo ")
+            std.text.push_u64(mut out, i / 100u64)
+            out.push(" — note e caffè\n")
+        } else if (i % 50u64) == 0u64 {
+            out.push("![foto](assets/img.png)\n")
+        } else {
+            out.push("Riga numero ")
+            std.text.push_u64(mut out, i)
+            out.push(" con **grassetto** e `codice` locale.\n")
+        }
+    }
+    out
+}
+
+priv fn identity_line(vis_row: u64) -> u64 { vis_row }
+priv fn no_folded(_vis_row: u64) -> u64 { 0u64 }
+
+priv fn has_style(runs: [StyledRun], target: RunStyle) -> bool {
+    for i in 0u64..runs.len {
+        if runs[i].style == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_runs_cover_line(runs: [StyledRun], line_len: u64) -> bool {
+    if line_len == 0u64 {
+        return runs.len == 0u64
+    }
+    if runs.len == 0u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    for i in 0u64..runs.len {
+        let r = runs[i]
+        if r.byte_start != pos || r.byte_end <= r.byte_start {
+            return false
+        }
+        pos = r.byte_end
+    }
+    pos == line_len
+}
+
+test "fenwick LineHeightCache exactness across 150k rows" {
+    let n: u64 = 150_000u64
+    let def_h: f64 = 24.0
+    let c = LineHeightCache.new(n, def_h)
+
+    assert c.row_count() == n
+    assert c.measured_count() == 0u64
+    assert approx_eq(c.total_height(), n.to_f64() * def_h, 0.001)
+    assert approx_eq(c.y_offset_for_row(0u64), 0.0, 0.001)
+    assert approx_eq(c.y_offset_for_row(120_000u64), 120_000.0 * def_h, 0.001)
+
+    // Initial round-trip
+    let (r0, o0) = c.row_at_y(0.0)
+    assert r0 == 0u64 && approx_eq(o0, 0.0, 0.001)
+
+    let y_mid = c.y_offset_for_row(75_432u64)
+    let (rm, om) = c.row_at_y(y_mid + 11.5)
+    assert rm == 75_432u64 && approx_eq(om, 11.5, 0.001)
+
+    // Sparse updates across the entire 150k span
+    let d1 = c.set_measured_height(5u64, 60.0)
+    assert approx_eq(d1, 36.0, 0.001)
+    let d2 = c.set_measured_height(10_000u64, 180.0)
+    assert approx_eq(d2, 156.0, 0.001)
+    let d3 = c.set_measured_height(120_000u64, 48.0)
+    assert approx_eq(d3, 24.0, 0.001)
+    let d4 = c.set_measured_height(149_999u64, 12.0)
+    assert approx_eq(d4, -12.0, 0.001)
+
+    assert c.measured_count() == 4u64
+    // Updating an already measured row must not double-count measured_count
+    let d1_upd = c.set_measured_height(5u64, 84.0)
+    assert approx_eq(d1_upd, 24.0, 0.001)
+    assert c.measured_count() == 4u64
+
+    let expected_delta = (84.0 - 24.0) + (180.0 - 24.0) + (48.0 - 24.0) + (12.0 - 24.0)
+    assert approx_eq(c.total_height(), n.to_f64() * def_h + expected_delta, 0.001)
+
+    // Exact prefix sums after sparse updates
+    assert approx_eq(c.y_offset_for_row(5u64), 5.0 * def_h, 0.001)
+    assert approx_eq(c.y_offset_for_row(6u64), 5.0 * def_h + 84.0, 0.001)
+    assert approx_eq(c.y_offset_for_row(10_001u64), 10_001.0 * def_h + 60.0 + 156.0, 0.001)
+    assert approx_eq(c.y_offset_for_row(120_001u64), 120_001.0 * def_h + 60.0 + 156.0 + 24.0, 0.001)
+
+    // Round-trip at updated and neighbor rows
+    let targets: Vec<u64> = Vec.new()
+    targets.push(0u64)
+    targets.push(5u64)
+    targets.push(6u64)
+    targets.push(9_999u64)
+    targets.push(10_000u64)
+    targets.push(10_001u64)
+    targets.push(119_999u64)
+    targets.push(120_000u64)
+    targets.push(120_001u64)
+    targets.push(149_999u64)
+
+    for i in 0u64..targets.len() {
+        let row = targets[i]
+        let y_top = c.y_offset_for_row(row)
+        let (hit_row, hit_off) = c.row_at_y(y_top)
+        assert hit_row == row
+        assert approx_eq(hit_off, 0.0, 0.001)
+
+        let h = c.row_height(row)
+        let (hit_mid, off_mid) = c.row_at_y(y_top + h * 0.5)
+        assert hit_mid == row
+        assert approx_eq(off_mid, h * 0.5, 0.001)
+    }
+
+    // Invalidate one row and verify total/count adjust cleanly
+    c.invalidate_row(10_000u64)
+    assert c.measured_count() == 3u64
+    assert !c.is_measured(10_000u64)
+    assert approx_eq(c.row_height(10_000u64), def_h, 0.001)
+    assert approx_eq(c.total_height(), n.to_f64() * def_h + (expected_delta - 156.0), 0.001)
+
+    // Invalidate all
+    c.invalidate_all(500u64, 20.0)
+    assert c.row_count() == 500u64
+    assert c.measured_count() == 0u64
+    assert approx_eq(c.total_height(), 10_000.0, 0.001)
+}
+
+test "zero offscreen layout on 150k line Rope" {
+    let line_count: u64 = 150_000u64
+    let doc = make_150k_doc(line_count)
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    let actual_lines = rope.line_count()
+    let cache = LineHeightCache.new(actual_lines, 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+
+    // First viewport at scroll_y = 0
+    let (range0, rows0) = layout_viewport_rows(
+        rope,
+        mut cache,
+        0.0,
+        cfg,
+        identity_line,
+        no_folded,
+        empty_matches.view_of(),
+        .None,
+    )
+    assert range0.render_start == 0u64
+    assert range0.first_visible == 0u64
+    assert rows0.len() <= 90u64
+    assert cache.measured_count() <= 90u64
+    assert cache.measured_count() == rows0.len()
+
+    // Jump directly to line 120,000 without touching lines 100..119,900
+    let jump_y = cache.y_offset_for_row(120_000u64)
+    let (range1, rows1) = layout_viewport_rows(
+        rope,
+        mut cache,
+        jump_y,
+        cfg,
+        identity_line,
+        no_folded,
+        empty_matches.view_of(),
+        .None,
+    )
+    assert range1.first_visible == 120_000u64
+    assert rows1.len() <= 90u64
+    assert cache.measured_count() <= 180u64
+    assert !cache.is_measured(50_000u64)
+    assert !cache.is_measured(100_000u64)
+    assert cache.is_measured(120_000u64)
+
+    // Verify heading & image placeholder extracted only inside rendered window
+    let found_heading = false
+    let found_image = false
+    for i in 0u64..rows1.len() {
+        if rows1[i].heading_level == 1u8 {
+            found_heading = true
+        }
+        if rows1[i].image_ref.is_some() {
+            found_image = true
+        }
+    }
+    assert found_heading
+    assert found_image
+}
+
+test "UTF-8 safe word wrapping" {
+    // Italian accents
+    let it = "Perché così tanta qualità e capacità di editing nella città?"
+    let w_it = wrap_line_utf8(it, 18u64)
+    assert w_it.len() >= 3u64
+    let covered: u64 = 0u64
+    for i in 0u64..w_it.len() {
+        let r = w_it[i]
+        assert r.start == covered
+        assert it.is_char_boundary(r.start)
+        assert it.is_char_boundary(r.end)
+        covered = r.end
+    }
+    assert covered == it.len()
+
+    // CJK characters (3-byte UTF-8)
+    let cjk = "你好世界测试中文换行功能"
+    let w_cjk = wrap_line_utf8(cjk, 4u64)
+    assert w_cjk.len() == 3u64
+    let cjk_pos: u64 = 0u64
+    for i in 0u64..w_cjk.len() {
+        let r = w_cjk[i]
+        assert r.start == cjk_pos
+        assert cjk.is_char_boundary(r.start)
+        assert cjk.is_char_boundary(r.end)
+        cjk_pos = r.end
+    }
+    assert cjk_pos == cjk.len()
+
+    // 4-byte emoji (even with max_cols == 1)
+    let emoji = "😀🚀✨🎉🔥"
+    let w_em = wrap_line_utf8(emoji, 1u64)
+    assert w_em.len() == 5u64
+    for i in 0u64..w_em.len() {
+        let r = w_em[i]
+        assert r.end - r.start == 4u64 || r.end - r.start == 3u64
+        assert emoji.is_char_boundary(r.start)
+        assert emoji.is_char_boundary(r.end)
+    }
+
+    // Long unbreakable URL
+    let url = "https://example.com/very/long/path/without/spaces/index.html"
+    let w_url = wrap_line_utf8(url, 15u64)
+    assert w_url.len() == 4u64
+    assert w_url[w_url.len() - 1u64].end == url.len()
+
+    // Empty line still produces one empty segment
+    let w_empty = wrap_line_utf8("", 80u64)
+    assert w_empty.len() == 1u64
+    assert w_empty[0u64].start == 0u64 && w_empty[0u64].end == 0u64
+}
+
+test "inline Markdown styler and search match overlay" {
+    // Heading
+    let h_line = "## Title with **bold** and `code`"
+    let (h_runs, h_lvl, h_img) = style_markdown_line(h_line, false)
+    assert h_lvl == 2u8
+    assert h_img.is_none()
+    assert verify_runs_cover_line(h_runs.view_of(), h_line.len())
+    assert has_style(h_runs.view_of(), RunStyle.Heading { level: 2u8 })
+    assert has_style(h_runs.view_of(), RunStyle.Bold)
+    assert has_style(h_runs.view_of(), RunStyle.InlineCode)
+
+    // Checkbox & italic & link
+    let cb_line = "- [x] Done *fast* see [docs](https://example.com)"
+    let (cb_runs, cb_lvl, _cb_img) = style_markdown_line(cb_line, false)
+    assert cb_lvl == 0u8
+    assert verify_runs_cover_line(cb_runs.view_of(), cb_line.len())
+    assert has_style(cb_runs.view_of(), RunStyle.ListMarker)
+    assert has_style(cb_runs.view_of(), RunStyle.Checkbox { checked: true })
+    assert has_style(cb_runs.view_of(), RunStyle.Italic)
+    assert has_style(cb_runs.view_of(), RunStyle.Link)
+
+    // Image extraction
+    let img_line = "See ![photo](assets/abc.png) here"
+    let (img_runs, _img_lvl, img_ref) = style_markdown_line(img_line, false)
+    assert verify_runs_cover_line(img_runs.view_of(), img_line.len())
+    assert has_style(img_runs.view_of(), RunStyle.ImageTag)
+    match img_ref {
+        .Some(info) => {
+            assert info.alt == "photo"
+            assert info.rel_path == "assets/abc.png"
+        },
+        .None => assert false,
+    }
+
+    // Code block line & horizontal rule & blockquote
+    let (code_runs, _, _) = style_markdown_line("let x = 1", true)
+    assert has_style(code_runs.view_of(), RunStyle.CodeBlock)
+    let (hr_runs, _, _) = style_markdown_line("---", false)
+    assert has_style(hr_runs.view_of(), RunStyle.HorizontalRule)
+    let (bq_runs, _, _) = style_markdown_line("> quote text", false)
+    assert has_style(bq_runs.view_of(), RunStyle.Blockquote)
+
+    // Search match overlay only splits runs overlapping this line
+    let base_line = "hello world hello"
+    let (base_runs, _, _) = style_markdown_line(base_line, false)
+    let matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    // Match on another line (ignored)
+    matches.push(bloodnote.types.InNoteMatch { byte_start: 10u64, byte_end: 15u64, line: 0u64, col: 0u64 })
+    // First "hello" on this line at byte_start = 100
+    matches.push(bloodnote.types.InNoteMatch { byte_start: 100u64, byte_end: 105u64, line: 5u64, col: 0u64 })
+    // Second "hello" (active!) on this line at byte_start = 112
+    matches.push(bloodnote.types.InNoteMatch { byte_start: 112u64, byte_end: 117u64, line: 5u64, col: 12u64 })
+
+    let overlaid = overlay_search_matches(
+        base_runs.view_of(),
+        100u64,
+        matches.view_of(),
+        .Some(112u64),
+    )
+    assert verify_runs_cover_line(overlaid.view_of(), base_line.len())
+    let match_hits: u64 = 0u64
+    let active_hits: u64 = 0u64
+    for i in 0u64..overlaid.len() {
+        if overlaid[i].is_search_match {
+            match_hits = match_hits + 1u64
+        }
+        if overlaid[i].is_active_match {
+            active_hits = active_hits + 1u64
+        }
+    }
+    assert match_hits == 2u64
+    assert active_hits == 1u64
+}
+
+test "virtualized sidebar list over 5000 notes" {
+    let w0 = compute_virtual_list(5_000u64, 56.0, 0.0, 700.0, SIDEBAR_OVERSCAN)
+    assert w0.start_idx == 0u64
+    assert w0.end_idx == 21u64
+    assert approx_eq(w0.total_height, 280_000.0, 0.001)
+    assert approx_eq(w0.offset_y, 0.0, 0.001)
+
+    let wm = compute_virtual_list(5_000u64, 56.0, 140_000.0, 700.0, SIDEBAR_OVERSCAN)
+    assert wm.start_idx == 2_492u64
+    assert wm.end_idx == 2_521u64
+    assert approx_eq(wm.offset_y, 2_492.0 * 56.0, 0.001)
+
+    let we = compute_virtual_list(5_000u64, 56.0, 280_000.0, 700.0, SIDEBAR_OVERSCAN)
+    assert we.end_idx == 5_000u64
+    assert we.start_idx <= we.end_idx
+
+    let w_empty = compute_virtual_list(0u64, 56.0, 0.0, 700.0, SIDEBAR_OVERSCAN)
+    assert w_empty.start_idx == 0u64
+    assert w_empty.end_idx == 0u64
+    assert approx_eq(w_empty.total_height, 0.0, 0.001)
+}
+
+test "hybrid LineHeightCache apply_line_delta and sparse-to-dense promotion" {
+    let n: u64 = 150_000u64
+    let def_h: f64 = 22.0
+    let c = LineHeightCache.new(n, def_h)
+
+    // Measure sparse rows in sorted and unsorted order
+    let _ = c.set_measured_height(500u64, 66.0)
+    let _ = c.set_measured_height(100u64, 44.0)
+    let _ = c.set_measured_height(120_000u64, 88.0)
+    assert c.measured_count() == 3u64
+    assert approx_eq(c.y_offset_for_row(101u64), 100.0 * def_h + 44.0, 0.001)
+    assert approx_eq(c.y_offset_for_row(501u64), 501.0 * def_h + 22.0 + 44.0, 0.001)
+
+    // Insert 3 lines at row 100: rows >= 100 shift up by 3, row 100 is invalidated
+    c.apply_line_delta(100u64, 3i64)
+    assert c.row_count() == n + 3u64
+    assert !c.is_measured(100u64)
+    assert approx_eq(c.row_height(100u64), def_h, 0.001)
+    assert c.is_measured(103u64)
+    assert approx_eq(c.row_height(103u64), 44.0, 0.001)
+    assert c.is_measured(503u64)
+    assert approx_eq(c.row_height(503u64), 66.0, 0.001)
+    assert c.is_measured(120_003u64)
+    assert approx_eq(c.row_height(120_003u64), 88.0, 0.001)
+    assert approx_eq(c.total_height(), (n + 3u64).to_f64() * def_h + 22.0 + 44.0 + 66.0, 0.001)
+
+    // Delete 3 lines starting at row 100: rows [100, 103) removed, rows >= 103 shift down by 3, row 100 invalidated
+    c.apply_line_delta(100u64, -3i64)
+    assert c.row_count() == n
+    assert !c.is_measured(100u64)
+    assert c.is_measured(500u64)
+    assert approx_eq(c.row_height(500u64), 66.0, 0.001)
+    assert c.is_measured(120_000u64)
+    assert approx_eq(c.row_height(120_000u64), 88.0, 0.001)
+    assert c.measured_count() == 2u64
+    assert approx_eq(c.total_height(), n.to_f64() * def_h + 44.0 + 66.0, 0.001)
+
+    // Seamless promotion from Sparse -> Dense past SPARSE_PROMOTE_LIMIT (1024)
+    let p = LineHeightCache.new(150_000u64, def_h)
+    let expected_extra: f64 = 0.0
+    for i in 0u64..SPARSE_PROMOTE_LIMIT {
+        let row = i * 10u64
+        let h = def_h + ((i % 5u64) + 1u64).to_f64() * 11.0
+        let _ = p.set_measured_height(row, h)
+        expected_extra = expected_extra + (h - def_h)
+    }
+    assert p.measured_count() == SPARSE_PROMOTE_LIMIT
+    let total_before = p.total_height()
+    let y_mid_before = p.y_offset_for_row(5_005u64)
+    let y_end_before = p.y_offset_for_row(140_000u64)
+    assert approx_eq(total_before, 150_000.0 * def_h + expected_extra, 0.01)
+
+    // Trigger promotion on measurement #1025
+    let extra_1025: f64 = 33.0
+    let _ = p.set_measured_height(120_000u64, def_h + extra_1025)
+    assert p.measured_count() == SPARSE_PROMOTE_LIMIT + 1u64
+    assert approx_eq(p.total_height(), total_before + extra_1025, 0.01)
+    assert approx_eq(p.y_offset_for_row(5_005u64), y_mid_before, 0.01)
+    assert approx_eq(p.y_offset_for_row(140_000u64), y_end_before + extra_1025, 0.01)
+
+    // Verify row_at_y round-trip in Dense mode right after promotion
+    let y_check = p.y_offset_for_row(120_000u64)
+    let (hit, off) = p.row_at_y(y_check + 10.0)
+    assert hit == 120_000u64 && approx_eq(off, 10.0, 0.01)
+
+    // Verify dense apply_line_delta when > SPARSE_PROMOTE_LIMIT measured rows
+    p.apply_line_delta(100u64, 2i64)
+    assert p.row_count() == 150_002u64
+    assert !p.is_measured(100u64)
+    assert p.is_measured(120_002u64)
+    assert approx_eq(p.row_height(120_002u64), def_h + extra_1025, 0.01)
+
+    p.apply_line_delta(100u64, -2i64)
+    assert p.row_count() == 150_000u64
+    assert !p.is_measured(100u64)
+    assert p.is_measured(120_000u64)
+    assert approx_eq(p.row_height(120_000u64), def_h + extra_1025, 0.01)
+}
+
+test "giant 200KB single-line protection and UTF-8 safety" {
+    // Build a 200 KB single line containing ASCII + multi-byte UTF-8 + emphasis markers
+    let giant: str = std.text.with_capacity(210_000u64)
+    let chunk = "{\"k\":\"valore caffè **non-chiudere** [x\",\"n\":123456},"
+    while giant.len() < 200_000u64 {
+        giant.push(chunk)
+    }
+
+    // style_markdown_line must fast-path > MAX_STYLED_LINE_BYTES in O(1)
+    let (g_runs, g_lvl, g_img) = style_markdown_line(giant, false)
+    assert g_runs.len() == 1u64
+    assert g_runs[0u64].byte_start == 0u64
+    assert g_runs[0u64].byte_end == giant.len()
+    assert g_runs[0u64].style == RunStyle.Plain
+    assert g_lvl == 0u8
+    assert g_img.is_none()
+
+    let (gc_runs, _, _) = style_markdown_line(giant, true)
+    assert gc_runs.len() == 1u64
+    assert gc_runs[0u64].style == RunStyle.CodeBlock
+
+    // Viewport layout on a Rope containing the 200 KB line must stay bounded and UTF-8 safe
+    let rope = bloodnote.rope.Rope.from_str(giant)
+    let cache = LineHeightCache.new(rope.line_count(), 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let (_range, rows) = layout_viewport_rows(
+        rope,
+        mut cache,
+        0.0,
+        cfg,
+        identity_line,
+        no_folded,
+        empty_matches.view_of(),
+        .None,
+    )
+    assert rows.len() == 1u64
+    let r0 = rows[0u64]
+    assert r0.line_byte_end == giant.len()
+    assert r0.text.len() <= MAX_STYLED_LINE_BYTES
+    assert rope.is_char_boundary(r0.line_byte_start + r0.text.len())
+    assert r0.segments.len() >= 1u64
+    assert r0.segments.len() <= MAX_WRAP_SEGMENTS_PER_LINE
+    let cov: u64 = 0u64
+    for i in 0u64..r0.segments.len() {
+        let seg = r0.segments[i]
+        assert seg.byte_start == cov
+        assert r0.text.is_char_boundary(seg.byte_start)
+        assert r0.text.is_char_boundary(seg.byte_end)
+        cov = seg.byte_end
+    }
+    assert cov == r0.text.len()
+}
+
+test "mid-document code fence context and scroll anchor stability" {
+    // Scroll anchor stability helper
+    assert approx_eq(scroll_y_after_height_delta(500.0, 420.0, 44.0), 544.0, 0.001)
+    assert approx_eq(scroll_y_after_height_delta(500.0, 500.0, 44.0), 500.0, 0.001)
+    assert approx_eq(scroll_y_after_height_delta(500.0, 620.0, 44.0), 500.0, 0.001)
+    assert approx_eq(scroll_y_after_height_delta(20.0, 0.0, -50.0), 0.0, 0.001)
+
+    // Jump straight into a fenced code block at line 120,000
+    let lines: u64 = 120_100u64
+    let out: str = std.text.with_capacity(lines * 24u64)
+    for i in 0u64..lines {
+        if i == 119_950u64 {
+            out.push("```blood\n")
+        } else if i == 120_010u64 {
+            out.push("```\n")
+        } else {
+            out.push("let x = # not a heading\n")
+        }
+    }
+    let rope = bloodnote.rope.Rope.from_str(out)
+    let cache = LineHeightCache.new(rope.line_count(), 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let jump_y = cache.y_offset_for_row(120_000u64)
+
+    let (range, rows, _scroll_delta) = layout_viewport_rows_anchored(
+        rope,
+        mut cache,
+        jump_y,
+        cfg,
+        identity_line,
+        no_folded,
+        true,
+        empty_matches.view_of(),
+        .None,
+    )
+    assert range.first_visible == 120_000u64
+    let checked_inside = false
+    let checked_after = false
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        if row.logical_line == 120_000u64 {
+            assert row.is_code_block
+            assert has_style(row.segments[0u64].runs.view_of(), RunStyle.CodeBlock)
+            checked_inside = true
+        }
+        if row.logical_line == 120_015u64 {
+            assert !row.is_code_block
+            checked_after = true
+        }
+    }
+    assert checked_inside
+    assert checked_after
+
+    // Verify anchored scroll_y delta when an overscan row above scroll_y expands
+    let wrap_lines: u64 = 100u64
+    let wdoc: str = std.text.with_capacity(wrap_lines * 160u64)
+    for i in 0u64..wrap_lines {
+        if i == 25u64 {
+            wdoc.push("Questa e una riga molto lunga che sicuramente andra a capo almeno due volte nel viewport di ottanta colonne standard per verificare ancora scroll.\n")
+        } else {
+            wdoc.push("riga corta\n")
+        }
+    }
+    let wrope = bloodnote.rope.Rope.from_str(wdoc)
+    let wcache = LineHeightCache.new(wrope.line_count(), 22.0)
+    let (_wrange, _wrows, sdelta) = layout_viewport_rows_anchored(
+        wrope,
+        mut wcache,
+        30.0 * 22.0,
+        cfg,
+        identity_line,
+        no_folded,
+        false,
+        empty_matches.view_of(),
+        .None,
+    )
+    assert sdelta > 0.0
+}

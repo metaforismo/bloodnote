@@ -1,0 +1,114 @@
+namespace bloodnote.layout
+
+priv fn bench_doc_150k() -> str {
+    let lines: u64 = 150_000u64
+    let out: str = std.text.with_capacity(lines * 64u64)
+    for i in 0u64..lines {
+        if (i % 100u64) == 0u64 {
+            out.push("# Capitolo ")
+            std.text.push_u64(mut out, i / 100u64)
+            out.push(" — note e caffè locale\n")
+        } else {
+            out.push("Riga numero ")
+            std.text.push_u64(mut out, i)
+            out.push(" con **grassetto** e `codice` veloce.\n")
+        }
+    }
+    out
+}
+
+priv fn bench_identity(vis_row: u64) -> u64 { vis_row }
+priv fn bench_zero(_vis_row: u64) -> u64 { 0u64 }
+
+/// Benchmarks first-frame viewport layout at `scroll_y = 0` on a 150,000-line Rope.
+pub fn bench_layout_first_frame_150k(mut b: std.perf.Bencher) -> u64 {
+    let doc = bench_doc_150k()
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    let cache = LineHeightCache.new(rope.line_count(), 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        let (_range, rows) = layout_viewport_rows(
+            rope,
+            mut cache,
+            0.0,
+            cfg,
+            bench_identity,
+            bench_zero,
+            empty_matches.view_of(),
+            .None,
+        )
+        acc = acc.wrapping_add(std.u64.black_box(rows.len()))
+    }
+    acc
+}
+
+/// Benchmarks jumping directly to line 120,000 on a 150,000-line Rope.
+pub fn bench_layout_jump_120k_150k(mut b: std.perf.Bencher) -> u64 {
+    let doc = bench_doc_150k()
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    let cache = LineHeightCache.new(rope.line_count(), 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let jump_y = cache.y_offset_for_row(120_000u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let (_range, rows) = layout_viewport_rows(
+            rope,
+            mut cache,
+            jump_y,
+            cfg,
+            bench_identity,
+            bench_zero,
+            empty_matches.view_of(),
+            .None,
+        )
+        acc = acc.wrapping_add(std.u64.black_box(rows.len()))
+    }
+    acc
+}
+
+/// Benchmarks viewport layout on a 200 KB single-line Rope (minified JSON protection).
+pub fn bench_layout_giant_single_line_200kb(mut b: std.perf.Bencher) -> u64 {
+    let giant: str = std.text.with_capacity(210_000u64)
+    let chunk = "{\"k\":\"valore caffè **non-chiudere**\",\"n\":123456},"
+    while giant.len() < 200_000u64 {
+        giant.push(chunk)
+    }
+    let rope = bloodnote.rope.Rope.from_str(giant)
+    let cache = LineHeightCache.new(rope.line_count(), 22.0)
+    let cfg = LayoutConfig.default_config()
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        let (_range, rows) = layout_viewport_rows(
+            rope,
+            mut cache,
+            0.0,
+            cfg,
+            bench_identity,
+            bench_zero,
+            empty_matches.view_of(),
+            .None,
+        )
+        acc = acc.wrapping_add(std.u64.black_box(rows[0u64].segments.len()))
+    }
+    acc
+}
+
+/// Benchmarks O(1) LineHeightCache init + incremental Enter/Backspace line delta on 150,000 rows.
+pub fn bench_height_cache_init_and_enter_150k(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let pre = LineHeightCache.new(150_000u64, 22.0)
+    for i in 0u64..80u64 {
+        let _ = pre.set_measured_height(120_000u64 + i, 22.0 + (i % 3u64).to_f64() * 22.0)
+    }
+    while b.step() {
+        let fresh = LineHeightCache.new(150_000u64, 22.0)
+        pre.apply_line_delta(120_020u64, 1i64)
+        pre.apply_line_delta(120_020u64, -1i64)
+        acc = acc.wrapping_add(std.u64.black_box(fresh.row_count() + pre.measured_count()))
+    }
+    acc
+}

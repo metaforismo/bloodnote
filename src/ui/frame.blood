@@ -1,0 +1,773 @@
+/// The editor frame: the rows on screen, measured in real glyph widths.
+///
+/// `prepare_frame` runs once before each draw. It keeps a band of rows around the viewport, each
+/// measured, wrapped to the prose column and placed, with true heights in the `LineHeightCache`.
+/// While the viewport stays inside that band a scroll does no layout at all. When it leaves, the
+/// band slides: rows still wanted are moved over as they are, and only new ones are styled and
+/// measured. Painting, hit testing and vertical caret movement all read the same frame, so they
+/// can never disagree.
+namespace bloodnote.ui
+
+/// Glyph measurement. The live layer asks the window's text system; tests use a fixed width one.
+pub service TextMeasure {
+    /// Writes to `out` the x offset of each byte position listed in `at` (ascending, on character
+    /// boundaries). Returns false when the text cannot be measured.
+    fn offsets(host: u64, text: str, size_pt: f32, face: u8, at: [u64], mut out: [f32]) -> bool
+}
+
+/// Measures with the same CoreText faces the window draws with.
+pub layer HostMeasure: TextMeasure needs { ui.WindowHost } {
+    fn offsets(host: u64, text: str, size_pt: f32, face: u8, at: [u64], mut out: [f32]) -> bool {
+        host != 0u64 && ui.WindowHost.field_offsets(host, text, size_pt, face.to_u64(), at, mut out) == at.len
+    }
+}
+
+/// Every character is `size * 0.5` wide. Deterministic, for tests and as a fallback.
+pub layer GridMeasure: TextMeasure {
+    fn offsets(host: u64, text: str, size_pt: f32, face: u8, at: [u64], mut out: [f32]) -> bool {
+        grid_offsets(text, size_pt, at, mut out)
+        true
+    }
+}
+
+priv fn grid_offsets(text: str, size_pt: f32, at: [u64], mut out: [f32]) {
+    let chars: u64 = 0u64
+    let pos: u64 = 0u64
+    for i in 0u64..at.len {
+        while pos < at[i] && pos < text.len() {
+            if !is_continuation(text.byte(pos)) { chars += 1u64 }
+            pos += 1u64
+        }
+        out[i] = chars.to_f32() * size_pt * 0.5
+    }
+}
+
+pub fn is_continuation(b: u8) -> bool { (b & 0xC0u8) == 0x80u8 }
+
+@derive(Copy, Eq, Show)
+pub enum Hit { Plain, Found, Current }
+
+/// One styled stretch of text on one visual line. Bytes are relative to the logical line.
+@derive(Copy)
+pub struct PlacedRun {
+    pub start: u64,
+    pub end: u64,
+    pub style: bloodnote.layout.RunStyle,
+    pub hit: Hit,
+    /// A Markdown mark that is folded away because the caret is on another line.
+    pub hidden: bool,
+}
+
+/// One visual line.
+pub struct PlacedSeg {
+    pub start: u64,
+    pub end: u64,
+    /// Top, relative to the row.
+    pub y: f32,
+    pub h: f32,
+    pub indent: f32,
+    pub runs: Vec<PlacedRun>,
+}
+
+/// One logical line, placed.
+pub struct PlacedRow {
+    pub row: u64,
+    pub line: u64,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    /// Top, in document points.
+    pub y: f64,
+    pub height: f64,
+    pub text: str,
+    /// Unwrapped x of every byte position, `text.len() + 1` entries.
+    pub xs: Vec<f32>,
+    pub segs: Vec<PlacedSeg>,
+    pub heading: u8,
+    pub in_code: bool,
+    pub is_fence: bool,
+    pub is_quote: bool,
+    pub is_rule: bool,
+    pub image: Option<bloodnote.layout.InlineImageRef>,
+    pub image_w: f32,
+    pub image_h: f32,
+    pub image_y: f32,
+    pub hidden_lines: u64,
+    /// True when Markdown marks are shown because the caret is here.
+    pub marks: bool,
+}
+
+/// Everything outside a line's own text that decides how rows look. While it holds, placed rows
+/// stay good. Which line shows its Markdown marks is checked row by row instead, so moving the
+/// caret restyles two rows and not the page.
+@derive(Copy, Eq, Show)
+pub struct FrameSig {
+    /// Bumped with every new note, fold and height reset.
+    pub layout: u64,
+    pub revision: u64,
+    pub column_w: f32,
+    pub matches: u64,
+    pub match_index: Option<u64>,
+    pub images: u64,
+}
+
+/// A row that has scrolled out of the band, kept in case the reader comes back.
+pub struct ParkedRow {
+    /// `EditorFrame.epoch` when it was placed.
+    pub epoch: u64,
+    pub row: PlacedRow,
+}
+
+pub struct EditorFrame {
+    pub rows: Vec<PlacedRow>,
+    pub total_height: f64,
+    pub column_x: f32,
+    pub column_w: f32,
+    pub view_w: f32,
+    pub view_h: f32,
+    /// What `rows` were laid out for.
+    pub sig: Option<FrameSig>,
+    pub marks_line: Option<u64>,
+    /// Line count of the text `rows` came from.
+    pub lines: u64,
+    /// Counts changes of `sig`. A parked row from this epoch is good as it is; an older one still
+    /// lends its glyph widths to the same text.
+    pub epoch: u64,
+    /// One slot per `line % PARK_SLOTS`, so neighbouring lines never push each other out.
+    pub parked: Vec<Option<ParkedRow>>,
+    /// Glyph widths held by `parked`.
+    pub held: u64,
+    /// Emptied row buffer, reused by the next slide.
+    pub spare: Vec<PlacedRow>,
+    /// Rows styled and wrapped since launch.
+    pub styled_count: u64,
+    /// Lines sent to the text system since launch.
+    pub measured_count: u64,
+}
+
+pub fn EditorFrame.empty() -> EditorFrame {
+    EditorFrame {
+        rows: Vec.new(), total_height: 0.0, column_x: 0.0, column_w: 0.0, view_w: 0.0, view_h: 0.0,
+        sig: .None, marks_line: .None, lines: 0u64, epoch: 0u64, parked: Vec.new(), held: 0u64, spare: Vec.new(),
+        styled_count: 0u64, measured_count: 0u64,
+    }
+}
+
+/// Lines kept after they leave the band.
+pub const PARK_SLOTS: u64 = 512u64
+/// Most glyph widths kept with them: 16 MB, enough for a screen of the longest lines there are.
+priv const PARK_WIDTHS: u64 = 4_000_000u64
+
+/// Forgets every row, for when another note takes the page.
+pub fn EditorFrame.reset(mut f: EditorFrame) {
+    f.rows.clear()
+    f.parked.clear()
+    f.held = 0u64
+    f.sig = .None
+}
+
+priv fn EditorFrame.park(mut f: EditorFrame, move row: PlacedRow) {
+    if f.held > PARK_WIDTHS { f.parked.clear(); f.held = 0u64 }
+    while f.parked.len() < PARK_SLOTS { f.parked.push(.None) }
+    let i = row.line % PARK_SLOTS
+    f.held += row.xs.len()
+    let epoch = f.epoch
+    let _ = f.swap_slot(i, .Some(ParkedRow { epoch, row: move row }))
+}
+
+/// Puts `next` in slot `i` and returns what was there.
+priv fn EditorFrame.swap_slot(mut f: EditorFrame, i: u64, move next: Option<ParkedRow>) -> Option<ParkedRow> {
+    let was: Option<ParkedRow> = try { std.Vec.replace(mut f.parked, i, move next)? } catch { _ => .None }
+    if was is .Some(p) { f.held -= p.row.xs.len() }
+    was
+}
+
+/// Takes back the row for `line` if it can be shown again untouched.
+priv fn EditorFrame.unpark(mut f: EditorFrame, row: u64, line: u64, marks: bool) -> Option<PlacedRow> {
+    let i = line % PARK_SLOTS
+    if i >= f.parked.len() { return .None }
+    let good = f.parked[i] is .Some(p) && p.epoch == f.epoch && p.row.line == line && p.row.row == row && p.row.marks == marks
+    if !good { return .None }
+    match move f.swap_slot(i, .None) {
+        .Some(p) => {
+            let ParkedRow { row: r, .. } = move p
+            .Some(move r)
+        },
+        .None => .None,
+    }
+}
+
+/// Takes the glyph widths of parked `line` if it had this same text in the same faces.
+priv fn EditorFrame.take_widths(mut f: EditorFrame, line: u64, text: str, marks: bool, in_code: bool, is_fence: bool) -> Option<Vec<f32>> {
+    let i = line % PARK_SLOTS
+    if i >= f.parked.len() { return .None }
+    let same = f.parked[i] is .Some(p) && p.row.line == line && p.row.marks == marks && p.row.in_code == in_code
+        && p.row.is_fence == is_fence && p.row.text == text
+    if !same { return .None }
+    match move f.swap_slot(i, .None) {
+        .Some(p) => {
+            let ParkedRow { row: r, .. } = move p
+            let PlacedRow { xs, .. } = move r
+            .Some(move xs)
+        },
+        .None => .None,
+    }
+}
+
+/// The rows `[lo, hi)` that show when the page is scrolled to `scroll_y`.
+pub fn EditorFrame.on_screen(f: EditorFrame, scroll_y: f64) -> (u64, u64) {
+    let top = scroll_y - PROSE_TOP
+    let bottom = top + f.view_h.to_f64()
+    let (lo, hi) = (0u64, f.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if f.rows[mid].y + f.rows[mid].height < top { lo = mid + 1u64 } else { hi = mid }
+    }
+    let end = lo
+    while end < f.rows.len() && f.rows[end].y <= bottom { end += 1u64 }
+    (lo, end)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RectF { pub x: f32, pub y: f64, pub w: f32, pub h: f32 }
+
+/// Index of the placed row for logical `line`.
+pub fn EditorFrame.row_of_line(f: EditorFrame, line: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, f.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if f.rows[mid].line < line { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < f.rows.len() && f.rows[lo].line == line { .Some(lo) } else { .None }
+}
+
+/// The visual line of `row` that shows line-relative byte `at`.
+pub fn PlacedRow.seg_at(r: PlacedRow, at: u64) -> u64 {
+    let i: u64 = 0u64
+    while i + 1u64 < r.segs.len() && at >= r.segs[i + 1u64].start { i += 1u64 }
+    i
+}
+
+/// X of line-relative byte `at` inside visual line `seg`, from the prose column's left edge.
+pub fn PlacedRow.x_at(r: PlacedRow, seg: u64, at: u64) -> f32 {
+    let top = r.xs.len() - 1u64
+    let b = if at < top { at } else { top }
+    let s = r.segs[seg].start
+    r.segs[seg].indent + r.xs[b] - r.xs[if s < top { s } else { top }]
+}
+
+/// The line-relative byte nearest `x` in visual line `seg`.
+pub fn PlacedRow.byte_at_x(r: PlacedRow, seg: u64, x: f32) -> u64 {
+    let (start, end) = (r.segs[seg].start, r.segs[seg].end)
+    // The end of a wrapped line belongs to the next one, so stop one character short.
+    let last = if seg + 1u64 < r.segs.len() && end > start { r.text.prev_grapheme(end) } else { end }
+    let best = start
+    let best_d = (r.x_at(seg, start) - x).abs()
+    let b = start
+    while b < last {
+        b = r.text.next_grapheme(b)
+        if b > last { break }
+        let d = (r.x_at(seg, b) - x).abs()
+        // `<=` steps past hidden marks, so a click lands after them, next to the visible text.
+        if d <= best_d { best = b; best_d = d }
+    }
+    best
+}
+
+/// Caret box in document points, x from the prose column's left edge.
+pub fn EditorFrame.caret_rect(f: EditorFrame, line: u64, byte: u64) -> Option<RectF> {
+    let .Some(i) = f.row_of_line(line) else { return .None }
+    let r: view PlacedRow = f.rows[i]
+    if byte < r.byte_start { return .None }
+    let at = byte - r.byte_start
+    let s = r.seg_at(at)
+    let h = caret_height(r)
+    .Some(RectF {
+        x: r.x_at(s, at),
+        y: r.y + (r.segs[s].y + (r.segs[s].h - h) / 2.0).to_f64(),
+        w: 2.0,
+        h,
+    })
+}
+
+priv fn caret_height(r: PlacedRow) -> f32 {
+    if r.heading > 0u8 { heading_pt(r.heading) * 1.22 } else if r.in_code { 17.0 } else { 20.0 }
+}
+
+/// Document byte nearest a point given in document y and column x.
+pub fn EditorFrame.byte_at(f: EditorFrame, x: f32, y: f64) -> Option<u64> {
+    let n = f.rows.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i + 1u64 < n && y >= f.rows[i + 1u64].y { i += 1u64 }
+    let r: view PlacedRow = f.rows[i]
+    let local = (y - r.y).to_f32()
+    let s: u64 = 0u64
+    while s + 1u64 < r.segs.len() && local >= r.segs[s + 1u64].y { s += 1u64 }
+    .Some(r.byte_start + r.byte_at_x(s, x))
+}
+
+/// The byte one visual line above or below `byte`, keeping column `goal_x`. `.None` when that
+/// line is outside the frame.
+pub fn EditorFrame.vertical(f: EditorFrame, line: u64, byte: u64, down: bool, goal_x: f32) -> Option<u64> {
+    let .Some(i) = f.row_of_line(line) else { return .None }
+    let at = if byte > f.rows[i].byte_start { byte - f.rows[i].byte_start } else { 0u64 }
+    let s = f.rows[i].seg_at(at)
+    if down {
+        if s + 1u64 < f.rows[i].segs.len() {
+            return .Some(f.rows[i].byte_start + f.rows[i].byte_at_x(s + 1u64, goal_x))
+        }
+        if i + 1u64 >= f.rows.len() { return .None }
+        return .Some(f.rows[i + 1u64].byte_start + f.rows[i + 1u64].byte_at_x(0u64, goal_x))
+    }
+    if s > 0u64 { return .Some(f.rows[i].byte_start + f.rows[i].byte_at_x(s - 1u64, goal_x)) }
+    if i == 0u64 { return .None }
+    let last = f.rows[i - 1u64].segs.len() - 1u64
+    .Some(f.rows[i - 1u64].byte_start + f.rows[i - 1u64].byte_at_x(last, goal_x))
+}
+
+// ---------------------------------------------------------------------------
+// Faces
+// ---------------------------------------------------------------------------
+
+/// Size and face for a run on a row whose heading level is `heading`.
+pub fn run_font(style: bloodnote.layout.RunStyle, heading: u8, in_code: bool) -> (f32, u8) {
+    let base = if heading > 0u8 { heading_pt(heading) } else { BODY_PT }
+    match style {
+        .Heading { level } => (heading_pt(level), heading_face(level)),
+        .Bold => (base, ui.FACE_BOLD),
+        .Italic => (base, if heading > 0u8 { FACE_BOLD_ITALIC } else { FACE_ITALIC }),
+        .BoldItalic => (base, FACE_BOLD_ITALIC),
+        .InlineCode => (if heading > 0u8 { base * 0.9 } else { INLINE_CODE_PT }, ui.FACE_MONO),
+        .CodeBlock => (CODE_PT, ui.FACE_MONO),
+        .HorizontalRule => (CODE_PT, ui.FACE_MONO),
+        .ImageTag => (CODE_PT, ui.FACE_MONO),
+        .Link => (base, if heading > 0u8 { heading_face(heading) } else { ui.FACE_MEDIUM }),
+        .SyntaxDim => if in_code { (CODE_PT, ui.FACE_MONO) } else if heading > 0u8 { (base, ui.FACE_LIGHT) } else { (base, ui.FACE_REGULAR) },
+        .Plain | .Blockquote | .ListMarker | .Checkbox { .. } => (base, ui.FACE_REGULAR),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measuring and wrapping
+// ---------------------------------------------------------------------------
+
+priv const MEASURE_CHUNK: u64 = 2048u64
+
+/// Appends to `xs` the x of each byte in `(start, end]`, continuing from the last entry.
+priv fn measure_run(host: u64, text: str, start: u64, end: u64, size: f32, face: u8, mut xs: Vec<f32>) needs { TextMeasure } {
+    let from = start
+    while from < end {
+        let to = if end - from > MEASURE_CHUNK { std.text.floor_char_boundary(text, from + MEASURE_CHUNK) } else { end }
+        if to <= from { to = end }
+        let part = text[from..to].clone()
+        let at: Vec<u64> = Vec.with_capacity(to - from)
+        for b in 1u64..to - from + 1u64 {
+            if b == part.len() || !is_continuation(part.byte(b)) { at.push(b) }
+        }
+        let out: Vec<f32> = std.Vec.filled(at.len(), 0.0)
+        if !TextMeasure.offsets(host, part, size, face, at.view_of(), mut out) {
+            grid_offsets(part, size, at.view_of(), mut out)
+        }
+        let base = xs[xs.len() - 1u64]
+        let prev = base
+        let k: u64 = 0u64
+        for b in 1u64..to - from + 1u64 {
+            // Bytes inside a character sit at the character's start.
+            if k < at.len() && at[k] == b {
+                prev = base + out[k]
+                k += 1u64
+            }
+            xs.push(prev)
+        }
+        from = to
+    }
+}
+
+/// Breaks `text` into visual lines no wider than `width`, at spaces where it can.
+/// Continuation lines hang under the first line's text.
+priv fn wrap_measured(text: str, xs: [f32], width: f32, first_indent: f32, hang: f32) -> Vec<bloodnote.types.ByteRange> {
+    let out: Vec<bloodnote.types.ByteRange> = Vec.with_capacity(2u64)
+    let n = text.len()
+    let start: u64 = 0u64
+    let soft: u64 = 0u64
+    let b: u64 = 0u64
+    let room = width - first_indent
+    while b < n {
+        let next = b + 1u64
+        while next < n && is_continuation(text.byte(next)) { next += 1u64 }
+        let c = text.byte(b)
+        // Spaces hang past the edge instead of starting a line.
+        if c != 32u8 && c != 9u8 && xs[next] - xs[start] > room && b > start {
+            let cut = if soft > start { soft } else { b }
+            out.push(bloodnote.types.ByteRange { start, end: cut })
+            start = cut
+            room = std.num.max<f32>(width - hang, 40.0)
+        }
+        if c == 32u8 || c == 9u8 || c == 45u8 { soft = next }
+        b = next
+    }
+    out.push(bloodnote.types.ByteRange { start, end: n })
+    out
+}
+
+/// X of every byte position of a line, before wrapping.
+priv fn measure_line(host: u64, text: str, runs: [PlacedRun], heading: u8, mono: bool) -> Vec<f32> needs { TextMeasure } {
+    let xs: Vec<f32> = Vec.with_capacity(text.len() + 1u64)
+    xs.push(0.0)
+    for i in 0u64..runs.len {
+        let r = runs[i]
+        pad_to(mut xs, r.start + 1u64)
+        if r.hidden { pad_to(mut xs, r.end + 1u64) }
+        else {
+            let (size, face) = run_font(r.style, heading, mono)
+            // An empty box is as wide as a ticked one, so checklist text lines up.
+            if r.style is .Checkbox { .. } && r.end - r.start == 3u64 { measure_run(host, "[x]", 0u64, 3u64, size, face, mut xs) }
+            else { measure_run(host, text, r.start, r.end, size, face, mut xs) }
+        }
+    }
+    pad_to(mut xs, text.len() + 1u64)
+    xs
+}
+
+priv fn pad_to(mut xs: Vec<f32>, n: u64) {
+    let last = xs[xs.len() - 1u64]
+    while xs.len() < n { xs.push(last) }
+}
+
+/// A styled line, wrapped to `width` but not yet placed on the page. Its glyph widths come from
+/// the parked rows when they have them. An edit moves the lines below it by `shift`, so those are
+/// looked for under their old number too.
+priv fn build_row(
+    mut f: EditorFrame,
+    host: u64,
+    move src: bloodnote.layout.ViewportRow,
+    width: f32,
+    marks: bool,
+    image_box: (f32, f32),
+    shift: i64,
+) -> PlacedRow needs { TextMeasure } {
+    let runs: Vec<PlacedRun> = Vec.new()
+    let is_rule = false
+    let text = std.mem.take(mut src.text)
+    let whole_dim = src.segments.len() == 1u64 && src.segments[0u64].runs.len() == 1u64
+        && src.segments[0u64].runs[0u64].style == bloodnote.layout.RunStyle.SyntaxDim
+    let is_fence = whole_dim && src.heading_level == 0u8 && is_fence_text(text)
+    let is_quote = false
+    for s in 0u64..src.segments.len() {
+        for i in 0u64..src.segments[s].runs.len() {
+            let r = src.segments[s].runs[i]
+            if r.style is .HorizontalRule { is_rule = true }
+            let hit = if r.is_active_match { Hit.Current } else if r.is_search_match { Hit.Found } else { Hit.Plain }
+            let hidden = !marks && !is_fence && match r.style {
+                .SyntaxDim => true,
+                .ImageTag => src.image_ref.is_some(),
+                .HorizontalRule => true,
+                _ => false,
+            }
+            runs.push(PlacedRun { start: r.byte_start, end: r.byte_end, style: r.style, hit, hidden })
+        }
+    }
+    is_quote = !src.is_code_block && src.heading_level == 0u8 && is_quote_text(text)
+
+    f.styled_count += 1u64
+    let known = f.take_widths(src.logical_line, text, marks, src.is_code_block, is_fence)
+    let was = src.logical_line.to_i64() - shift
+    if known is .None && shift != 0i64 && was >= 0i64 { known = f.take_widths(was.to_u64(), text, marks, src.is_code_block, is_fence) }
+    let xs: Vec<f32> = match move known {
+        .Some(w) => w,
+        .None => {
+            if text.len() > 0u64 { f.measured_count += 1u64 }
+            measure_line(host, text, runs.view_of(), src.heading_level, src.is_code_block || is_fence)
+        },
+    }
+    let end_x = xs[text.len()]
+    let hang: f32 = 0.0
+    for i in 0u64..runs.len() {
+        if runs[i].style is .ListMarker || runs[i].style is .Checkbox { .. } { hang = xs[runs[i].end] }
+    }
+
+    let code = src.is_code_block || is_fence
+    let inset: f32 = if code { 16.0 } else if is_quote { 20.0 } else { 0.0 }
+    let usable = if code { width - 32.0 } else { width }
+    let ranges = wrap_measured(text, xs.view_of(), usable, inset, inset + hang)
+    let line_h: f64 = if src.heading_level > 0u8 { heading_line(src.heading_level) } else if src.is_code_block { CODE_LINE } else { BODY_LINE }
+    let top: f64 = if src.heading_level > 0u8 && src.logical_line > 0u64 { heading_space(src.heading_level) } else { 0.0 }
+    let segs: Vec<PlacedSeg> = Vec.with_capacity(ranges.len())
+    for i in 0u64..ranges.len() {
+        let g = ranges[i]
+        let mine: Vec<PlacedRun> = Vec.with_capacity(2u64)
+        for k in 0u64..runs.len() {
+            let r = runs[k]
+            let a = if r.start > g.start { r.start } else { g.start }
+            let b = if r.end < g.end { r.end } else { g.end }
+            if a < b { mine.push(PlacedRun { start: a, end: b, ..r }) }
+        }
+        segs.push(PlacedSeg {
+            start: g.start,
+            end: g.end,
+            y: (top + i.to_f64() * line_h).to_f32(),
+            h: line_h.to_f32(),
+            indent: if i == 0u64 { inset } else { inset + hang },
+            runs: mine,
+        })
+    }
+    let text_h = top + ranges.len().to_f64() * line_h + (if src.heading_level > 0u8 { 4.0 } else { 0.0 })
+    let has_image = src.image_ref.is_some()
+    // An image line with its Markdown folded away is just the image.
+    let bare = has_image && !marks && text.len() > 0u64 && end_x == 0.0
+    let image_y: f64 = if bare { 6.0 } else { text_h + 4.0 }
+    let height = if has_image { image_y + image_box.1.to_f64() + 10.0 } else { text_h }
+    PlacedRow {
+        row: src.visible_row,
+        line: src.logical_line,
+        byte_start: src.line_byte_start,
+        byte_end: src.line_byte_end,
+        y: src.y,
+        height,
+        text,
+        xs,
+        segs,
+        heading: src.heading_level,
+        in_code: src.is_code_block,
+        is_fence,
+        is_quote,
+        is_rule,
+        image: src.image_ref.clone(),
+        image_w: if has_image { image_box.0 } else { 0.0 },
+        image_h: if has_image { image_box.1 } else { 0.0 },
+        image_y: image_y.to_f32(),
+        hidden_lines: src.folded_hidden_count,
+        marks,
+    }
+}
+
+priv fn is_fence_text(s: str) -> bool {
+    let t = std.text.trim_start_view(s)
+    std.text.starts_with(t, "```") || std.text.starts_with(t, "~~~")
+}
+
+priv fn is_quote_text(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() && i < 3u64 && s.byte(i) == 32u8 { i += 1u64 }
+    i < s.len() && s.byte(i) == 62u8
+}
+
+/// The hash in `assets/<hash>.<ext>`.
+pub fn asset_hash(rel_path: str) -> str {
+    let start: u64 = 0u64
+    let dot = rel_path.len()
+    for i in 0u64..rel_path.len() {
+        if rel_path.byte(i) == 47u8 { start = i + 1u64; dot = rel_path.len() }
+        if rel_path.byte(i) == 46u8 { dot = i }
+    }
+    if dot < start { dot = rel_path.len() }
+    rel_path[start..dot].clone()
+}
+
+/// Display size of an image: never wider than the column, never enlarged, never taller than
+/// a comfortable screenful. Unknown sizes hold a fixed card.
+pub fn image_box(w: u32, h: u32, column: f32) -> (f32, f32) {
+    if w == 0u32 || h == 0u32 { return (column, 180.0) }
+    let (iw, ih) = (w.to_f32(), h.to_f32())
+    let k = std.num.min<f32>(1.0, std.num.min<f32>(column / iw, 560.0 / ih))
+    (iw * k, ih * k)
+}
+
+// ---------------------------------------------------------------------------
+// Preparing a frame
+// ---------------------------------------------------------------------------
+
+/// Where a jump should leave its target.
+@derive(Copy, Eq, Show)
+pub enum Reveal {
+    Stay,
+    /// Scroll only if the caret is out of sight.
+    Caret,
+    /// Put the caret's line a third of the way down.
+    Center,
+    /// Put the caret's line at the top, for outline jumps.
+    Top,
+    /// The very start of the page.
+    Start,
+    /// The very end of the page, wherever measuring the last lines puts it.
+    End,
+}
+
+/// Rows laid out past each edge of the window, so short scrolls need no layout.
+pub const UI_OVERSCAN: u64 = 14u64
+
+/// Brings the frame up to date with the state: sizes, scroll position and the rows on screen.
+/// Returns the images that need decoding.
+pub fn prepare_frame(mut st: AppState) -> Vec<WorkerCmd> needs { TextMeasure } {
+    let cmds: Vec<WorkerCmd> = Vec.new()
+    let (view_w, view_h) = st.editor_size()
+    st.frame.view_w = view_w
+    st.frame.view_h = view_h
+    if !st.is_open {
+        st.frame.reset()
+        return cmds
+    }
+    let column_w = prose_width(view_w)
+    let rewrap = st.frame.column_w != column_w && st.frame.column_w > 0.0
+    st.frame.column_x = std.num.max<f32>((view_w - column_w) / 2.0, GUTTER_W)
+
+    let total = st.rope.line_count()
+    let visible = st.folds.visible_line_count(total)
+    if rewrap || st.heights_stale || st.heights.row_count() != visible {
+        // While the old heights still describe the page, they know best where the reader is.
+        if !st.heights_stale && st.heights.row_count() == visible { st.anchor = reading_place(st) }
+        let (line, part) = st.anchor
+        st.frame.column_w = column_w
+        st.forget_heights(visible)
+        if st.reveal is .Stay || st.reveal is .Caret { return_to(mut st, if line < total { line } else { total - 1u64 }, part, mut cmds) }
+    }
+    st.frame.column_w = column_w
+    let caret_line = st.line_of(st.selection.caret)
+    let passes: u64 = 0u64
+    while passes < 4u64 {
+        passes += 1u64
+        let before = st.scroll_y
+        if !(st.reveal is .Stay) && passes == 1u64 { aim(mut st, caret_line) }
+        st.clamp_scroll()
+        layout_pass(mut st, mut cmds)
+        if st.reveal is .Stay { break }
+        aim(mut st, caret_line)
+        st.clamp_scroll()
+        if passes > 1u64 && (st.scroll_y - before).abs() < 0.5 { break }
+    }
+    st.reveal = Reveal.Stay
+    st.clamp_scroll()
+    // Costs nothing unless the last nudge above left the band.
+    layout_pass(mut st, mut cmds)
+    st.anchor = reading_place(st)
+    if st.show_outline { st.follow_outline() }
+    st.frame.total_height = st.heights.total_height()
+    cmds
+}
+
+/// The logical line at the top of the page, and how much of it has scrolled past, from 0 to 1.
+priv fn reading_place(st: AppState) -> (u64, f64) {
+    let n = st.heights.row_count()
+    let (row, off) = st.heights.row_at_y(std.num.max<f64>(st.scroll_y - PROSE_TOP, 0.0))
+    if row >= n { return st.anchor }
+    let total = st.rope.line_count()
+    if row >= st.folds.visible_line_count(total) { return st.anchor }
+    (st.folds.visible_to_logical(row, total), off / st.heights.row_height(row))
+}
+
+/// Scrolls back to a `reading_place` after the heights were reset. The line is measured first,
+/// because its new height decides how far into it to go.
+priv fn return_to(mut st: AppState, line: u64, part: f64, mut cmds: Vec<WorkerCmd>) needs { TextMeasure } {
+    // At the top of the page the space above the first line counts too.
+    if line == 0u64 && part == 0.0 { st.scroll_y = std.num.min<f64>(st.scroll_y, PROSE_TOP); return }
+    let .Some(row) = st.folds.logical_to_visible(line) else { return }
+    st.scroll_y = st.heights.y_offset_for_row(row) + PROSE_TOP
+    layout_pass(mut st, mut cmds)
+    st.scroll_y = st.heights.y_offset_for_row(row) + PROSE_TOP + part * st.heights.row_height(row)
+}
+
+/// Moves the scroll position to satisfy `st.reveal`, using the best known geometry.
+priv fn aim(mut st: AppState, caret_line: u64) {
+    if st.reveal is .Start { st.scroll_y = 0.0; return }
+    if st.reveal is .End { st.scroll_y = st.max_scroll(); return }
+    let view_h = st.frame.view_h.to_f64()
+    let (top, h) = match st.frame.caret_rect(caret_line, st.selection.caret) {
+        .Some(r) => (r.y + PROSE_TOP, r.h.to_f64()),
+        .None => match st.folds.logical_to_visible(caret_line) {
+            .Some(row) => if row <= st.heights.row_count() { (st.heights.y_offset_for_row(row) + PROSE_TOP, BODY_LINE) } else { return () },
+            .None => return (),
+        },
+    }
+    match st.reveal {
+        .Stay | .Start | .End => {},
+        .Caret => {
+            let pad: f64 = 36.0
+            if top - pad < st.scroll_y { st.scroll_y = top - pad }
+            else if top + h + pad > st.scroll_y + view_h { st.scroll_y = top + h + pad - view_h }
+        },
+        .Center => { st.scroll_y = top - view_h * 0.34 },
+        .Top => { st.scroll_y = top - 28.0 },
+    }
+}
+
+priv fn frame_sig(st: AppState) -> FrameSig {
+    FrameSig {
+        layout: st.layout_gen, revision: st.revision, column_w: st.frame.column_w,
+        matches: st.match_gen, match_index: st.match_index, images: st.image_gen,
+    }
+}
+
+/// Whether the rows already placed are right for every line in `[first, last)`.
+priv fn covers(st: AppState, sig: FrameSig, first: u64, last: u64) -> bool {
+    let n = st.frame.rows.len()
+    n > 0u64 && st.frame.sig == .Some(sig) && st.frame.marks_line == st.marks_line
+        && st.frame.rows[0u64].row <= first && st.frame.rows[n - 1u64].row + 1u64 >= last
+}
+
+/// Makes sure every row on screen is placed, sliding the band only when it has to.
+priv fn layout_pass(mut st: AppState, mut cmds: Vec<WorkerCmd>) needs { TextMeasure } {
+    if st.heights.row_count() == 0u64 { st.frame.reset(); return }
+    let sig = frame_sig(st)
+    // Real heights can bring a few more rows into view than the estimates promised.
+    for _pass in 0u64..3u64 {
+        let scroll = std.num.max<f64>(st.scroll_y - PROSE_TOP, 0.0)
+        let window = bloodnote.layout.compute_viewport_range(st.heights, scroll, st.frame.view_h.to_f64(), UI_OVERSCAN)
+        if covers(st, sig, window.first_visible, window.last_visible) { return }
+        // The reader is looking at a row that was already measured, if there is one: hold that one
+        // still while rows above it, some of them just coming into view, find their height.
+        let hold = window.first_visible
+        while hold < window.last_visible && !st.heights.is_measured(hold) { hold += 1u64 }
+        if hold == window.last_visible { hold = window.first_visible }
+        let hold_y = st.heights.y_offset_for_row(hold)
+        slide(mut st, sig, window.render_start, window.render_end, mut cmds)
+        let shift = st.heights.y_offset_for_row(hold) - hold_y
+        if shift != 0.0 && st.scroll_y > PROSE_TOP { st.scroll_y = st.scroll_y + shift }
+    }
+}
+
+/// Makes the band `[start, end)`. Rows it already had are moved across untouched.
+priv fn slide(mut st: AppState, sig: FrameSig, start: u64, end: u64, mut cmds: Vec<WorkerCmd>) needs { TextMeasure } {
+    let total = st.rope.line_count()
+    let shift = total.to_i64() - st.frame.lines.to_i64()
+    let old = std.mem.replace(mut st.frame.rows, std.mem.take(mut st.frame.spare))
+    while old.len() > 0u64 {
+        let r = try { old.pop()? } catch { _ => break }
+        st.frame.park(move r)
+    }
+    st.frame.spare = move old
+    if st.frame.sig != .Some(sig) { st.frame.epoch += 1u64; st.frame.sig = .Some(sig) }
+    st.frame.lines = total
+    st.frame.marks_line = st.marks_line
+    for row in start..end {
+        let line = st.folds.visible_to_logical(row, total)
+        let marks = st.marks_line == .Some(line)
+        match move st.frame.unpark(row, line, marks) {
+            .Some(r) => st.frame.rows.push(move r),
+            .None => {
+                let r = place_line(mut st, row, line, marks, shift, mut cmds)
+                st.frame.rows.push(move r)
+            },
+        }
+    }
+    for i in 0u64..st.frame.rows.len() {
+        let (row, h) = (st.frame.rows[i].row, st.frame.rows[i].height)
+        if !st.heights.is_measured(row) || (st.heights.row_height(row) - h).abs() > 0.25 { let _ = st.heights.set_measured_height(row, h) }
+    }
+    for i in 0u64..st.frame.rows.len() { st.frame.rows[i].y = st.heights.y_offset_for_row(st.frame.rows[i].row) }
+}
+
+/// Styles, measures and wraps one line that the band did not have.
+priv fn place_line(mut st: AppState, row: u64, line: u64, marks: bool, shift: i64, mut cmds: Vec<WorkerCmd>) -> PlacedRow needs { TextMeasure } {
+    let (lo, hi) = bloodnote.search.viewport_match_slice(st.matches.view_of(), line, line)
+    // A pattern can match across a line break, so the match before may reach into this line.
+    let begin: u64 = try { st.rope.line_byte_range(line)?.start } catch { _ => 0u64 }
+    while lo > 0u64 && st.matches[lo - 1u64].byte_end > begin { lo -= 1u64 }
+    let current: Option<u64> = if st.match_index is .Some(m) && m < st.matches.len() { .Some(st.matches[m].byte_start) } else { .None }
+    let (src, _fence) = bloodnote.layout.style_single_viewport_row(
+        st.rope, row, line, st.folds.hidden_lines_under(line), 0.0, st.outline.in_code_fence_before_line(line), st.matches.view_of()[lo..hi], current,
+    )
+    let column = st.frame.column_w
+    let size: (f32, f32) = (0.0, 0.0)
+    if src.image_ref is .Some(img) { size = st.image_size(img.rel_path, column, mut cmds) }
+    build_row(mut st.frame, st.host, move src, column, marks, size, shift)
+}

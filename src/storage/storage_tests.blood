@@ -1,0 +1,636 @@
+namespace bloodnote.storage
+
+priv fn st_make_meta(
+    id: str,
+    title: str,
+    folder: str,
+    tags: Vec<str>,
+    pinned: bool,
+    created_at: i64,
+    updated_at: i64,
+    path: str,
+) -> bloodnote.types.NoteMeta {
+    bloodnote.types.NoteMeta {
+        id: id.clone(),
+        title: title.clone(),
+        folder: folder.clone(),
+        tags: tags.clone(),
+        created_at,
+        updated_at,
+        pinned,
+        byte_len: 0u64,
+        line_count: 0u64,
+        excerpt: "",
+        path: path.clone(),
+    }
+}
+
+priv fn st_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let len = s.len()
+    while i < len {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_make_png_bytes(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let total: u64 = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < total {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+        i += 4u64
+    }
+    image.png_encode(image.Image { w, h, pixels: move px })?
+}
+
+priv fn st_vec_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "storage: frontmatter round-trip and plain markdown without frontmatter" {
+    let tags: Vec<str> = ["blood", "notes", "design"]
+    let orig = bloodnote.types.NoteMeta {
+        id: "note-001",
+        title: "Architecture: Notes & Index",
+        folder: "Work/Specs",
+        tags,
+        created_at: 1_700_000_000_000i64,
+        updated_at: 1_700_000_123_000i64,
+        pinned: true,
+        byte_len: 0u64,
+        line_count: 0u64,
+        excerpt: "",
+        path: "/vault/notes/note-001.md",
+    }
+    let body = "# Architecture\n\nPlain-text Markdown stays authoritative.\n\n## Details\n\nSQLite is rebuildable.\n"
+    let formatted = format_note_file(orig, body)
+    let parsed_pair = parse_frontmatter(formatted, "/vault/notes/note-001.md")
+    let parsed = parsed_pair.0
+    let parsed_body = parsed_pair.1
+
+    assert parsed.id == "note-001"
+    assert parsed.title == "Architecture: Notes & Index"
+    assert parsed.folder == "Work/Specs"
+    assert parsed.tags.len() == 3u64
+    assert parsed.tags[0] == "blood"
+    assert parsed.tags[1] == "notes"
+    assert parsed.tags[2] == "design"
+    assert parsed.created_at == 1_700_000_000_000i64
+    assert parsed.updated_at == 1_700_000_123_000i64
+    assert parsed.pinned == true
+    assert parsed_body == body
+
+    let plain = "# Just a Plain Note\n\nNo frontmatter header here.\n"
+    let plain_pair = parse_frontmatter(plain, "/vault/notes/plain-idea.md")
+    let plain_meta = plain_pair.0
+    assert plain_meta.title == "Just a Plain Note"
+    assert plain_meta.pinned == false
+    assert plain_pair.1 == plain
+}
+
+test "storage: atomic save, orphan tmp cleanup, and backup restore via recover_vault_dir" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. Atomic save writes live file cleanly with no leftover .tmp
+        let meta_a = st_make_meta("a", "Note A", "Inbox", ["alpha"], false, 0i64, 0i64, "")
+        let saved_a = save_note(vault, meta_a, "# Note A\n\nVersion 1\n")?
+        assert std.sys.Fs.exists(saved_a.path)?
+        assert !std.sys.Fs.exists("${saved_a.path}.tmp")?
+
+        // 2. Simulate an orphan .tmp alongside a valid live file
+        let orphan_tmp = "${saved_a.path}.tmp"
+        std.sys.Fs.write(orphan_tmp, st_str_to_bytes("partial crash write"))?
+        assert std.sys.Fs.exists(orphan_tmp)?
+
+        // 3. Simulate a missing live file with an intact .bak
+        let path_b = note_path_for(vault, "b")
+        let bak_b = "$path_b.bak"
+        let backup_content = format_note_file(
+            st_make_meta("b", "Recovered B", "Inbox", ["backup"], false, 10i64, 20i64, path_b),
+            "# Recovered B\n\nSaved from backup.\n",
+        )
+        std.sys.Fs.write(bak_b, st_str_to_bytes(backup_content))?
+        assert !std.sys.Fs.exists(path_b)?
+
+        let events = recover_vault_dir(vault)?
+        assert events.len() == 2u64
+        assert !std.sys.Fs.exists(orphan_tmp)?
+        assert std.sys.Fs.exists(saved_a.path)?
+        assert std.sys.Fs.exists(path_b)?
+        assert !std.sys.Fs.exists(bak_b)?
+
+        let loaded_a = load_note_raw(saved_a.path)?
+        assert loaded_a.0.title == "Note A"
+        let loaded_b = load_note_raw(path_b)?
+        assert loaded_b.0.title == "Recovered B"
+    }
+}
+
+test "storage: rebuildable sqlite/fts5 index matches disk after clear_index" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+        init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let m1 = save_note(
+            vault,
+            st_make_meta("n1", "Rust Rope Design", "Engineering", ["systems", "rope"], false, 0i64, 0i64, ""),
+            "# Rust Rope Design\n\n## Chunking\n\nBalanced B-tree leaf chunks enable fast edits.\n",
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let m2 = save_note(
+            vault,
+            st_make_meta("n2", "Pinned Roadmap", "Planning", ["roadmap", "systems"], true, 0i64, 0i64, ""),
+            "# Pinned Roadmap\n\n## Milestones\n\nLocal-first Markdown storage with FTS5 search.\n",
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(20))
+        let m3 = save_note(
+            vault,
+            st_make_meta("n3", "Coffee Notes", "Personal", ["lifestyle"], false, 0i64, 0i64, ""),
+            "# Coffee Notes\n\nPour-over ratio is 1:16 with Ethiopian beans.\n",
+        )?
+
+        upsert_note_index(m1, extract_headings_text("# Rust Rope Design\n\n## Chunking\n\nBalanced B-tree leaf chunks enable fast edits.\n"), "# Rust Rope Design\n\n## Chunking\n\nBalanced B-tree leaf chunks enable fast edits.\n")?
+        upsert_note_index(m2, extract_headings_text("# Pinned Roadmap\n\n## Milestones\n\nLocal-first Markdown storage with FTS5 search.\n"), "# Pinned Roadmap\n\n## Milestones\n\nLocal-first Markdown storage with FTS5 search.\n")?
+        upsert_note_index(m3, extract_headings_text("# Coffee Notes\n\nPour-over ratio is 1:16 with Ethiopian beans.\n"), "# Coffee Notes\n\nPour-over ratio is 1:16 with Ethiopian beans.\n")?
+
+        assert indexed_note_count()? == 3u64
+        let before_all = list_notes_meta(.None, .None)?
+        assert before_all.len() == 3u64
+        // Pinned note sorts first, then updated_at DESC
+        assert before_all[0].id == "n2"
+        assert before_all[1].id == "n3"
+        assert before_all[2].id == "n1"
+
+        let before_eng = list_notes_meta(.Some("Engineering"), .None)?
+        assert before_eng.len() == 1u64
+        assert before_eng[0].id == "n1"
+
+        let before_sys = list_notes_meta(.None, .Some("systems"))?
+        assert before_sys.len() == 2u64
+        assert before_sys[0].id == "n2"
+        assert before_sys[1].id == "n1"
+
+        let before_both = list_notes_meta(.Some("Engineering"), .Some("rope"))?
+        assert before_both.len() == 1u64
+        assert before_both[0].id == "n1"
+
+        let before_folders = list_folders()?
+        assert before_folders.len() == 3u64
+        assert before_folders[0] == FolderCount { name: "Engineering", count: 1u64 }
+        assert before_folders[1] == FolderCount { name: "Personal", count: 1u64 }
+        assert before_folders[2] == FolderCount { name: "Planning", count: 1u64 }
+
+        let before_tags = list_tags()?
+        assert before_tags.len() == 4u64
+        assert before_tags[0] == TagCount { name: "lifestyle", count: 1u64 }
+        assert before_tags[1] == TagCount { name: "roadmap", count: 1u64 }
+        assert before_tags[2] == TagCount { name: "rope", count: 1u64 }
+        assert before_tags[3] == TagCount { name: "systems", count: 2u64 }
+
+        let before_fts_rope = fts_candidate_ids("Chunking", 10u64)?
+        assert before_fts_rope.len() == 1u64
+        assert before_fts_rope[0] == "n1"
+
+        let before_fts_coffee = fts_candidate_ids("Ethiopian", 10u64)?
+        assert before_fts_coffee.len() == 1u64
+        assert before_fts_coffee[0] == "n3"
+
+        // Blank and weird punctuation queries must never crash
+        assert fts_candidate_ids("   ", 10u64)?.len() == 0u64
+        assert fts_candidate_ids("\"\"((:))", 10u64)?.len() == 0u64
+
+        // Simulate complete index wipe / corruption
+        clear_index()?
+        assert indexed_note_count()? == 0u64
+        assert list_notes_meta(.None, .None)?.len() == 0u64
+        assert fts_candidate_ids("Ethiopian", 10u64)?.len() == 0u64
+
+        // Rebuild 100% from Markdown files on disk
+        let rebuilt = rebuild_index_from_disk(vault)?
+        assert rebuilt == 3u64
+        assert indexed_note_count()? == 3u64
+
+        let after_all = list_notes_meta(.None, .None)?
+        assert after_all == before_all
+        assert list_folders()? == before_folders
+        assert list_tags()? == before_tags
+        assert fts_candidate_ids("Chunking", 10u64)? == before_fts_rope
+        assert fts_candidate_ids("Ethiopian", 10u64)? == before_fts_coffee
+
+        // Verify upsert update & delete sync FTS5 too
+        let updated_m1 = bloodnote.types.NoteMeta {
+            id: m1.id,
+            title: "Updated Rope Spec",
+            folder: m1.folder,
+            tags: m1.tags,
+            created_at: m1.created_at,
+            updated_at: m1.updated_at + 100i64,
+            pinned: m1.pinned,
+            byte_len: m1.byte_len,
+            line_count: m1.line_count,
+            excerpt: m1.excerpt,
+            path: m1.path,
+        }
+        upsert_note_index(updated_m1, "New Heading", "Fresh quantum keyword content")?
+        assert fts_candidate_ids("Chunking", 10u64)?.len() == 0u64
+        let quantum_hits = fts_candidate_ids("quantum", 10u64)?
+        assert quantum_hits.len() == 1u64
+        assert quantum_hits[0] == "n1"
+
+        delete_note_index("n1")?
+        assert indexed_note_count()? == 2u64
+        assert get_note_meta("n1")? is .None
+        assert fts_candidate_ids("quantum", 10u64)?.len() == 0u64
+        let _ = st_vec_contains(quantum_hits.view_of(), "n1")
+    }
+}
+
+test "storage: sha256 asset deduplication and ImageCache LRU eviction" {
+    provide { std.sys.MemFs } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        let png1 = st_make_png_bytes(4u32, 4u32, 255u8, 0u8, 0u8)?
+        let png2 = st_make_png_bytes(4u32, 4u32, 0u8, 255u8, 0u8)?
+        let png3 = st_make_png_bytes(4u32, 4u32, 0u8, 0u8, 255u8)?
+
+        let expected_hash = sha256_hex(png1.view_of())
+        let ref1 = store_asset(vault, png1.view_of(), "red.png")?
+        let ref1_dup = store_asset(vault, png1.view_of(), "red-copy.png")?
+        let ref2 = store_asset(vault, png2.view_of(), "green.png")?
+        let ref3 = store_asset(vault, png3.view_of(), "blue.png")?
+
+        assert ref1.hash == expected_hash
+        assert ref1.hash == ref1_dup.hash
+        assert ref1.rel_path == ref1_dup.rel_path
+        assert ref1.ext == "png"
+        assert ref1.width == 4u32
+        assert ref1.height == 4u32
+        assert ref1.is_image == true
+        assert ref2.hash != ref1.hash
+        assert ref3.hash != ref2.hash
+
+        // Each 4x4 RGBA8 image is 64 bytes. Cap at 128 bytes (holds 2 images).
+        let cache = ImageCache.new(128u64, 10u64)
+        let _ = load_or_decode_asset(mut cache, vault, ref1.rel_path, ref1.hash, 16u32)?
+        let _ = load_or_decode_asset(mut cache, vault, ref2.rel_path, ref2.hash, 16u32)?
+        assert cache.len() == 2u64
+        assert cache.used_bytes() == 128u64
+        assert cache.evictions() == 0u64
+
+        // Touch ref1 so ref2 becomes the least-recently-used entry.
+        let hit1 = cache.get_view(ref1.hash)
+        assert hit1 is .Some(_)
+
+        // Inserting ref3 exceeds max_bytes -> must evict ref2 (LRU), retain ref1 & ref3!
+        let _ = load_or_decode_asset(mut cache, vault, ref3.rel_path, ref3.hash, 16u32)?
+        assert cache.len() == 2u64
+        assert cache.used_bytes() == 128u64
+        assert cache.evictions() == 1u64
+        assert cache.contains(ref1.hash) == true
+        assert cache.contains(ref2.hash) == false
+        assert cache.contains(ref3.hash) == true
+    }
+}
+
+test "storage: AutosaveController debounce state machine with Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let ctrl = AutosaveController.new(500i64)
+        assert ctrl.save_state() == bloodnote.types.SaveState.Clean
+        assert !ctrl.should_flush(bloodnote.effects.wall_ms())
+
+        let t0 = bloodnote.effects.wall_ms()
+        ctrl.mark_dirty(t0)
+        assert ctrl.save_state() == bloodnote.types.SaveState.Dirty { pending_since_ms: t0 }
+        assert !ctrl.should_flush(t0)
+
+        std.sys.Clock.Test.advance(std.time.millis(499))
+        let t1 = bloodnote.effects.wall_ms()
+        // Subsequent edits must not starve the pending debounce timer
+        ctrl.mark_dirty(t1)
+        assert ctrl.dirty_since_ms == t0
+        assert !ctrl.should_flush(t1)
+
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let t2 = bloodnote.effects.wall_ms()
+        assert ctrl.should_flush(t2)
+
+        ctrl.mark_saved(t2)
+        assert !ctrl.dirty
+        assert !ctrl.should_flush(t2 + 1000i64)
+        assert ctrl.save_state() == bloodnote.types.SaveState.Saved { at_ms: t2 }
+    }
+}
+
+test "storage: load_note_rope loads markdown directly into Rope with invariants" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        let body = "# Rope Note\n\nUnicode check: café 🚀\nLine three\n"
+        let meta = st_make_meta("rope-1", "Rope Note", "Docs", ["rope", "utf8"], true, 0i64, 0i64, "")
+        let saved = save_note(vault, meta, body)?
+
+        let loaded = load_note_rope(saved.path)?
+        let lmeta = loaded.0
+        let rope = loaded.1
+
+        assert rope.check_invariants()
+        assert rope.to_string() == body
+        assert lmeta.id == "rope-1"
+        assert lmeta.title == "Rope Note"
+        assert lmeta.folder == "Docs"
+        assert lmeta.pinned == true
+        assert lmeta.byte_len == rope.byte_len()
+        assert lmeta.line_count == rope.line_count()
+        assert lmeta.line_count == 5u64
+        assert lmeta.tags.len() == 2u64
+    }
+}
+
+priv fn st_push_bom(mut buf: std.bytes.Bytes) {
+    buf.push_byte(0xEFu8)
+    buf.push_byte(0xBBu8)
+    buf.push_byte(0xBFu8)
+}
+
+priv fn st_build_bytes_with_bom(text: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(3u64 + text.len())
+    st_push_bom(mut buf)
+    buf.push_str(text)
+    let out: Vec<u8> = []
+    let v = buf.view_of()
+    let i: u64 = 0u64
+    while i < v.len {
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_repeat_ascii(ch: str, count: u64) -> str {
+    let out: str = std.text.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+test "storage: UTF-8 BOM handling in parse_frontmatter, parse_frontmatter_bytes, and load_note_rope" {
+    provide { std.sys.MemFs } {
+        let fm_and_body = "---\nid: bom-1\ntitle: Exported Note\nfolder: Imports\ntags: [bom, editor]\npinned: true\n---\n# Heading\n\nBody text.\n"
+        let bom_bytes = st_build_bytes_with_bom(fm_and_body)
+        let bom_str = match (try std.text.from_utf8_slice(bom_bytes.view_of())) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+
+        // parse_frontmatter strips BOM and preserves frontmatter
+        let (m_str, body_str) = parse_frontmatter(bom_str, "/vault/notes/bom-1.md")
+        assert m_str.id == "bom-1"
+        assert m_str.title == "Exported Note"
+        assert m_str.folder == "Imports"
+        assert m_str.pinned == true
+        assert m_str.tags.len() == 2u64
+        assert body_str == "# Heading\n\nBody text.\n"
+
+        // parse_frontmatter_bytes strips BOM and points directly at body start
+        let (m_bytes, body_start) = parse_frontmatter_bytes(bom_bytes.view_of(), "/vault/notes/bom-1.md")
+        assert m_bytes.id == "bom-1"
+        assert m_bytes.title == "Exported Note"
+        assert m_bytes.folder == "Imports"
+        assert m_bytes.pinned == true
+        assert m_bytes.byte_len == body_str.len()
+        let v = bom_bytes.view_of()
+        let slice_body = match (try std.text.from_utf8_slice(v[body_start..v.len])) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        assert slice_body == body_str
+
+        // BOM + plain markdown without frontmatter
+        let plain_bom_bytes = st_build_bytes_with_bom("# BOM Title\n\nPlain body after BOM.\n")
+        let plain_bom_str = match (try std.text.from_utf8_slice(plain_bom_bytes.view_of())) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let (mp1, bp1) = parse_frontmatter(plain_bom_str, "/vault/notes/plain-bom.md")
+        assert mp1.title == "BOM Title"
+        assert bp1 == "# BOM Title\n\nPlain body after BOM.\n"
+        let (mp2, pstart) = parse_frontmatter_bytes(plain_bom_bytes.view_of(), "/vault/notes/plain-bom.md")
+        assert mp2.title == "BOM Title"
+        assert pstart == 3u64
+
+        // BOM + CRLF frontmatter through load_note_rope
+        let crlf_bom = st_build_bytes_with_bom("---\r\nid: bom-crlf\r\ntitle: CRLF BOM\r\n---\r\nLine 1\r\nLine 2\r\n")
+        let path_crlf = "/vault/notes/bom-crlf.md"
+        std.sys.Fs.make_dir_all("/vault/notes")?
+        std.sys.Fs.write(path_crlf, crlf_bom)?
+        let (lmeta, lrope) = load_note_rope(path_crlf)?
+        assert lrope.check_invariants()
+        assert lmeta.id == "bom-crlf"
+        assert lmeta.title == "CRLF BOM"
+        assert lrope.to_string() == "Line 1\r\nLine 2\r\n"
+        assert lmeta.byte_len == lrope.byte_len()
+        assert lmeta.line_count == 3u64
+
+        // BOM only (3 bytes) yields empty body
+        let bom_only: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        let (m_empty, start_empty) = parse_frontmatter_bytes(bom_only.view_of(), "/vault/notes/empty.md")
+        assert start_empty == 3u64
+        assert m_empty.byte_len == 0u64
+        assert m_empty.line_count == 1u64
+    }
+}
+
+test "storage: load_note_rope edge cases (CRLF, no frontmatter, 50KB single line, 2048B emoji boundary)" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vault/notes")?
+
+        // 1. CRLF frontmatter
+        let crlf_path = "/vault/notes/crlf.md"
+        std.sys.Fs.write(crlf_path, st_str_to_bytes("---\r\ntitle: Windows Note\r\ntags: [win, crlf]\r\n---\r\nHello\r\nWorld\r\n"))?
+        let (mc, rc) = load_note_rope(crlf_path)?
+        assert rc.check_invariants()
+        assert mc.title == "Windows Note"
+        assert mc.tags.len() == 2u64
+        assert rc.to_string() == "Hello\r\nWorld\r\n"
+        assert mc.line_count == 3u64
+
+        // 2. Missing frontmatter
+        let plain_path = "/vault/notes/no-fm.md"
+        let plain_text = "# Plain Heading\n\nNo YAML frontmatter here.\n"
+        std.sys.Fs.write(plain_path, st_str_to_bytes(plain_text))?
+        let (mp, rp) = load_note_rope(plain_path)?
+        assert rp.check_invariants()
+        assert mp.title == "Plain Heading"
+        assert mp.folder == "Notes"
+        assert mp.excerpt == "No YAML frontmatter here."
+        assert rp.to_string() == plain_text
+
+        // 3. Giant 50 KB single-line body (no newlines)
+        let big_line = st_repeat_ascii("a", 50_000u64)
+        let big_path = "/vault/notes/big-line.md"
+        std.sys.Fs.write(big_path, st_str_to_bytes(big_line))?
+        let (mb, rb) = load_note_rope(big_path)?
+        assert rb.check_invariants()
+        assert mb.byte_len == 50_000u64
+        assert mb.line_count == 1u64
+        assert mb.excerpt.len() == 160u64
+        assert rb.byte_len() == 50_000u64
+        assert rb.line_count() == 1u64
+
+        // 4. Multi-byte UTF-8 / 4-byte emoji straddling byte 2048
+        let offsets: [u64; 3] = [2044u64, 2046u64, 2047u64]
+        let idx: u64 = 0u64
+        while idx < 3u64 {
+            let pad = st_repeat_ascii("x", offsets[idx])
+            let body = std.text.with_capacity(2100u64)
+            body.push(pad)
+            body.push("🚀🔥 café trailing text after boundary")
+            let p = "/vault/notes/emoji-$idx.md"
+            std.sys.Fs.write(p, st_str_to_bytes(body))?
+            let (me, re) = load_note_rope(p)?
+            assert re.check_invariants()
+            assert me.byte_len == body.len()
+            assert me.line_count == 1u64
+            assert me.excerpt.len() == 160u64
+            assert re.to_string() == body
+            idx += 1u64
+        }
+
+        // 5. Invalid UTF-8 in frontmatter is reported by load_note_rope
+        let bad_fm: Vec<u8> = [
+            45u8, 45u8, 45u8, 10u8,
+            116u8, 105u8, 116u8, 108u8, 101u8, 58u8, 32u8, 0xFFu8, 0xFEu8, 10u8,
+            45u8, 45u8, 45u8, 10u8,
+            111u8, 107u8, 10u8,
+        ]
+        let bad_path = "/vault/notes/bad-fm.md"
+        std.sys.Fs.write(bad_path, bad_fm)?
+        let bad_res: Result<(bloodnote.types.NoteMeta, bloodnote.rope.Rope), bloodnote.types.NoteError> = try {
+            load_note_rope(bad_path)?
+        }
+        assert bad_res is .Err(_)
+    }
+}
+
+test "storage: save_note_rope -> load_note_rope round-trip and overwrite safety" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+
+        // Build multi-leaf body (> 16 KB) with heading and emoji near byte 2048
+        let body = std.text.with_capacity(20_000u64)
+        body.push("# Multi-Leaf Rope Spec\n\nIntro with café and 🚀 emoji.\n")
+        body.push(st_repeat_ascii("z", 2000u64))
+        body.push("🚀🔥\n")
+        let chunk = "## Section\n\nBalanced B-tree leaves store UTF-8 Markdown cleanly across edits.\n"
+        while body.len() < 18_000u64 {
+            body.push(chunk)
+        }
+        let rope = bloodnote.rope.Rope.from_str(body)
+        assert rope.leaf_count() > 1u64
+
+        // Save with empty title/excerpt -> derived from <= 2048-byte Rope prefix
+        let meta = st_make_meta("sr-1", "", "Engineering", ["rope", "perf"], true, 0i64, 0i64, "")
+        let saved = save_note_rope(vault, meta, rope)?
+        assert saved.title == "Multi-Leaf Rope Spec"
+        assert saved.excerpt.len() > 0u64
+        assert saved.byte_len == rope.byte_len()
+        assert saved.line_count == rope.line_count()
+        assert !std.sys.Fs.exists("${saved.path}.tmp")?
+        assert !std.sys.Fs.exists("${saved.path}.bak")?
+
+        let (loaded_meta, loaded_rope) = load_note_rope(saved.path)?
+        assert loaded_rope.check_invariants()
+        assert loaded_rope.to_string() == body
+        assert loaded_meta.id == "sr-1"
+        assert loaded_meta.title == "Multi-Leaf Rope Spec"
+        assert loaded_meta.folder == "Engineering"
+        assert loaded_meta.pinned == true
+        assert loaded_meta.byte_len == saved.byte_len
+        assert loaded_meta.line_count == saved.line_count
+        assert loaded_meta.excerpt == saved.excerpt
+
+        // Overwrite existing note with explicit metadata and emoji right at byte 2048
+        let body2 = std.text.with_capacity(2100u64)
+        body2.push(st_repeat_ascii("y", 2047u64))
+        body2.push("🚀 end")
+        let rope2 = bloodnote.rope.Rope.from_str(body2)
+        let meta2 = st_make_meta("sr-1", "", "Engineering", ["updated"], false, saved.created_at, 0i64, saved.path)
+        let saved2 = save_note_rope(vault, meta2, rope2)?
+        assert saved2.byte_len == rope2.byte_len()
+        assert saved2.line_count == 1u64
+        assert saved2.excerpt.len() == 160u64
+        let (loaded2_meta, loaded2_rope) = load_note_rope(saved2.path)?
+        assert loaded2_rope.check_invariants()
+        assert loaded2_rope.to_string() == body2
+        assert loaded2_meta.pinned == false
+        assert loaded2_meta.byte_len == rope2.byte_len()
+        assert !std.sys.Fs.exists("${saved2.path}.tmp")?
+        assert !std.sys.Fs.exists("${saved2.path}.bak")?
+    }
+}
+
+test "storage: extract_headings_text_from_rope matches extract_headings_text across chunk boundaries and fences" {
+    let doc = std.text.with_capacity(24_000u64)
+    doc.push("# Top Heading\n\n")
+    doc.push("```markdown\n# Ignored Inside Backticks\n~~~\n# Still Ignored\n```\n")
+    doc.push("~~~txt\n## Ignored Inside Tildes\n```\n### Still Ignored\n~~~\n")
+    doc.push("  ## Indented Two Spaces ##\n")
+    doc.push("    # Indented Four Spaces Ignored\n")
+    doc.push("#NoSpaceIgnored\n")
+    doc.push("####### SevenHashesIgnored\n")
+    doc.push("## CRLF Heading\r\n")
+    // Force headings and fences to fall right around ~3840B bulk leaf boundaries
+    let filler = "Regular prose paragraph line without heading markers for crossing leaf chunk boundaries.\n"
+    let section: u64 = 0u64
+    while doc.len() < 20_000u64 {
+        while doc.len() < (section + 1u64) * 3840u64 - 8u64 {
+            doc.push(filler)
+        }
+        if (section % 2u64) == 0u64 {
+            doc.push("### Boundary Heading $section ###\n")
+            doc.push("```blood\n# Fenced Boundary $section\n```\n")
+        } else {
+            doc.push("~~~sh\n## Tilde Boundary $section\n~~~\n")
+            doc.push("#### After Fence $section\n")
+        }
+        section += 1u64
+    }
+    // Giant single-line prose across multiple leaves followed by a heading without trailing newline
+    doc.push(st_repeat_ascii("p", 12_000u64))
+    doc.push("\n# Final Heading No Newline")
+
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.check_invariants()
+    assert rope.leaf_count() >= 5u64
+
+    let expected = extract_headings_text(doc)
+    let actual = extract_headings_text_from_rope(rope)
+    assert actual == expected
+}

@@ -1,0 +1,594 @@
+namespace bloodnote.storage
+
+/// On-disk state of a single file slot in the atomic autosave crash model.
+@derive(Eq, Hash, Show, Copy)
+pub enum FileContent {
+    Missing,
+    Partial,
+    Ver { v: u8 },
+}
+
+/// Protocol phase of the atomic + durable + backup note save state machine.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub enum SavePhase {
+    @verify.Statechart(initial: true, label: "Idle")
+    Idle,
+    @verify.Statechart(label: "Writing .tmp")
+    WritingTmp,
+    @verify.Statechart(label: "Synced .tmp")
+    SyncedTmp,
+    @verify.Statechart(label: "Writing .bak")
+    WritingBak,
+    @verify.Statechart(label: "Synced .bak")
+    SyncedBak,
+    @verify.Statechart(label: "Renamed live")
+    Renamed,
+    @verify.Statechart(label: "Cleaning .bak")
+    CleaningBak,
+    @verify.Statechart(label: "Crashed")
+    Crashed,
+}
+
+/// Model state for one note file and its sibling `.tmp` and `.bak` slots.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub struct SaveState {
+    pub phase: SavePhase,
+    pub live_file: FileContent,
+    pub tmp_file: FileContent,
+    pub bak_file: FileContent,
+    pub tmp_synced: bool,
+    pub bak_synced: bool,
+    pub live_synced: bool,
+    pub last_committed: u8,
+    pub target_ver: u8,
+    pub max_ver: u8,
+    pub crashes_left: u8,
+}
+
+/// Transitions of the atomic autosave + crash + recovery model.
+@derive(Eq, Hash, Show, Copy)
+pub enum SaveAct {
+    BeginSave,
+    StepWriteTmpPartial,
+    StepFinishTmp,
+    StepSyncTmp,
+    StepWriteBak,
+    StepSyncBak,
+    StepRename,
+    StepCleanBak,
+    Crash,
+    Recover,
+}
+
+/// Sound protocol versus deliberate crash-safety mutants for fail-first verification.
+@derive(Eq, Copy)
+pub enum SaveFault {
+    None,
+    /// Writes partial bytes directly into the live file instead of the staging `.tmp`.
+    InPlaceTruncate,
+    /// Omits `fsync` on `.tmp` before renaming over the live file.
+    SkipTmpSync,
+}
+
+@derive(Copy)
+pub struct AtomicSaveSpec {
+    pub max_ver: u8,
+    pub max_crashes: u8,
+    pub fault: SaveFault,
+}
+
+priv fn intact_at_least(fc: FileContent, min_ver: u8) -> bool {
+    match fc {
+        FileContent.Ver { v } => v >= min_ver,
+        _ => false,
+    }
+}
+
+priv fn intact_ver(fc: FileContent) -> Option<u8> {
+    match fc {
+        FileContent.Ver { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+impl verify.Model<SaveState, SaveAct> for AtomicSaveSpec {
+    fn init(m: Self, mut out: Vec<SaveState>) {
+        out.push(SaveState {
+            phase: SavePhase.Idle,
+            live_file: FileContent.Ver { v: 1u8 },
+            tmp_file: FileContent.Missing,
+            bak_file: FileContent.Missing,
+            tmp_synced: false,
+            bak_synced: false,
+            live_synced: true,
+            last_committed: 1u8,
+            target_ver: 1u8,
+            max_ver: m.max_ver,
+            crashes_left: m.max_crashes,
+        })
+    }
+
+    fn actions(_m: Self, s: SaveState, mut out: Vec<SaveAct>) {
+        match s.phase {
+            SavePhase.Idle => {
+                if s.last_committed < s.max_ver {
+                    out.push(SaveAct.BeginSave)
+                }
+            },
+            SavePhase.WritingTmp => {
+                match s.tmp_file {
+                    FileContent.Missing => out.push(SaveAct.StepWriteTmpPartial),
+                    FileContent.Partial => out.push(SaveAct.StepFinishTmp),
+                    FileContent.Ver { .. } => out.push(SaveAct.StepSyncTmp),
+                }
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.SyncedTmp => {
+                out.push(SaveAct.StepWriteBak)
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.WritingBak => {
+                out.push(SaveAct.StepSyncBak)
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.SyncedBak => {
+                out.push(SaveAct.StepRename)
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.Renamed => {
+                out.push(SaveAct.StepCleanBak)
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.CleaningBak => {
+                out.push(SaveAct.StepCleanBak)
+                if s.crashes_left > 0u8 {
+                    out.push(SaveAct.Crash)
+                }
+            },
+            SavePhase.Crashed => {
+                out.push(SaveAct.Recover)
+            },
+        }
+    }
+
+    fn step(m: Self, s: SaveState, a: SaveAct) -> Option<SaveState> {
+        match a {
+            SaveAct.BeginSave => {
+                if !(s.phase is SavePhase.Idle) || s.last_committed >= s.max_ver {
+                    return .None
+                }
+                .Some(SaveState {
+                    phase: SavePhase.WritingTmp,
+                    target_ver: s.last_committed + 1u8,
+                    tmp_file: FileContent.Missing,
+                    bak_file: FileContent.Missing,
+                    tmp_synced: false,
+                    bak_synced: false,
+                    ..s
+                })
+            },
+            SaveAct.StepWriteTmpPartial => {
+                if !(s.phase is SavePhase.WritingTmp) || !(s.tmp_file is FileContent.Missing) {
+                    return .None
+                }
+                if m.fault is SaveFault.InPlaceTruncate {
+                    .Some(SaveState {
+                        live_file: FileContent.Partial,
+                        live_synced: false,
+                        tmp_file: FileContent.Partial,
+                        ..s
+                    })
+                } else {
+                    .Some(SaveState {
+                        tmp_file: FileContent.Partial,
+                        tmp_synced: false,
+                        ..s
+                    })
+                }
+            },
+            SaveAct.StepFinishTmp => {
+                if !(s.phase is SavePhase.WritingTmp) || !(s.tmp_file is FileContent.Partial) {
+                    return .None
+                }
+                .Some(SaveState {
+                    phase: SavePhase.WritingTmp,
+                    tmp_file: FileContent.Ver { v: s.target_ver },
+                    tmp_synced: false,
+                    ..s
+                })
+            },
+            SaveAct.StepSyncTmp => {
+                if !(s.phase is SavePhase.WritingTmp) || !(s.tmp_file is FileContent.Ver { .. }) {
+                    return .None
+                }
+                let synced: bool = !(m.fault is SaveFault.SkipTmpSync)
+                .Some(SaveState {
+                    phase: SavePhase.SyncedTmp,
+                    tmp_synced: synced,
+                    ..s
+                })
+            },
+            SaveAct.StepWriteBak => {
+                if !(s.phase is SavePhase.SyncedTmp) {
+                    return .None
+                }
+                .Some(SaveState {
+                    phase: SavePhase.WritingBak,
+                    bak_file: s.live_file,
+                    bak_synced: false,
+                    ..s
+                })
+            },
+            SaveAct.StepSyncBak => {
+                if !(s.phase is SavePhase.WritingBak) {
+                    return .None
+                }
+                .Some(SaveState {
+                    phase: SavePhase.SyncedBak,
+                    bak_synced: true,
+                    ..s
+                })
+            },
+            SaveAct.StepRename => {
+                if !(s.phase is SavePhase.SyncedBak) {
+                    return .None
+                }
+                .Some(SaveState {
+                    phase: SavePhase.Renamed,
+                    live_file: s.tmp_file,
+                    live_synced: s.tmp_synced,
+                    tmp_file: FileContent.Missing,
+                    tmp_synced: false,
+                    ..s
+                })
+            },
+            SaveAct.StepCleanBak => {
+                match s.phase {
+                    SavePhase.Renamed => .Some(SaveState {
+                        phase: SavePhase.CleaningBak,
+                        bak_file: FileContent.Missing,
+                        bak_synced: false,
+                        ..s
+                    }),
+                    SavePhase.CleaningBak => .Some(SaveState {
+                        phase: SavePhase.Idle,
+                        bak_file: FileContent.Missing,
+                        bak_synced: false,
+                        last_committed: s.target_ver,
+                        ..s
+                    }),
+                    _ => .None,
+                }
+            },
+            SaveAct.Crash => {
+                if s.phase is SavePhase.Idle | SavePhase.Crashed || s.crashes_left == 0u8 {
+                    return .None
+                }
+                // Power loss drops unsynced page-cache writes.
+                let next_live: FileContent = if s.live_synced { s.live_file } else { FileContent.Partial }
+                let next_tmp: FileContent = if s.tmp_synced { s.tmp_file } else { FileContent.Missing }
+                let next_bak: FileContent = if s.bak_synced { s.bak_file } else { FileContent.Missing }
+                .Some(SaveState {
+                    phase: SavePhase.Crashed,
+                    live_file: next_live,
+                    tmp_file: next_tmp,
+                    bak_file: next_bak,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            },
+            SaveAct.Recover => {
+                if !(s.phase is SavePhase.Crashed) {
+                    return .None
+                }
+                // Mirrors `recover_note_path`: drop `.tmp`, restore `.bak` if live missing/partial.
+                let restored_live: FileContent = match s.live_file {
+                    FileContent.Ver { v } => FileContent.Ver { v },
+                    _ => s.bak_file,
+                }
+                let next_committed: u8 = match intact_ver(restored_live) {
+                    .Some(v) => if v == s.last_committed || v == s.target_ver { v } else { s.last_committed },
+                    .None => s.last_committed,
+                }
+                .Some(SaveState {
+                    phase: SavePhase.Idle,
+                    live_file: restored_live,
+                    tmp_file: FileContent.Missing,
+                    bak_file: FileContent.Missing,
+                    tmp_synced: false,
+                    bak_synced: false,
+                    live_synced: intact_ver(restored_live) is .Some(_),
+                    last_committed: next_committed,
+                    target_ver: next_committed,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SaveState, mut broken: Vec<verify.FailureId>) {
+        // 1. Idle state must always be clean and hold exactly `last_committed`.
+        if s.phase is SavePhase.Idle {
+            if !(s.live_file == FileContent.Ver { v: s.last_committed }) {
+                broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("idle_live_committed")))
+            }
+            if !(s.tmp_file is FileContent.Missing) || !(s.bak_file is FileContent.Missing) {
+                broken.push(verify.FailureId.invariant("idle", verify.FailureKind.Custom("idle_no_leftovers")))
+            }
+        }
+        // 2. Every reachable state (including mid-crash) preserves an intact version >= last_committed.
+        let safe_copy: bool = intact_at_least(s.live_file, s.last_committed)
+            || intact_at_least(s.bak_file, s.last_committed)
+            || intact_at_least(s.tmp_file, s.last_committed)
+        if !safe_copy {
+            broken.push(verify.FailureId.invariant("durability", verify.FailureKind.Custom("no_data_loss")))
+        }
+        // 3. Monotonic committed version bound.
+        if s.target_ver < s.last_committed || s.last_committed > s.max_ver {
+            broken.push(verify.FailureId.invariant("version", verify.FailureKind.Custom("monotonic")))
+        }
+    }
+}
+
+impl verify.Named<SaveAct> for AtomicSaveSpec {
+    fn action_name(_m: Self, a: SaveAct) -> str {
+        match a {
+            SaveAct.BeginSave => "begin_save",
+            SaveAct.StepWriteTmpPartial => "write_tmp_partial",
+            SaveAct.StepFinishTmp => "finish_tmp",
+            SaveAct.StepSyncTmp => "sync_tmp",
+            SaveAct.StepWriteBak => "write_bak",
+            SaveAct.StepSyncBak => "sync_bak",
+            SaveAct.StepRename => "rename_live",
+            SaveAct.StepCleanBak => "clean_bak",
+            SaveAct.Crash => "crash",
+            SaveAct.Recover => "recover",
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum SavePred { IsIdle, NotIdle }
+
+@derive(Eq, Hash, Copy)
+pub enum SaveLaw { Progress, DoRecover }
+
+impl verify.Temporal<SaveState, SaveAct, SavePred, SaveLaw> for AtomicSaveSpec {
+    fn holds(_m: Self, p: SavePred, s: SaveState) -> bool {
+        match p {
+            SavePred.IsIdle => s.phase is SavePhase.Idle,
+            SavePred.NotIdle => !(s.phase is SavePhase.Idle),
+        }
+    }
+
+    fn law(_m: Self, a: SaveAct) -> Option<SaveLaw> {
+        match a {
+            SaveAct.Recover => .Some(SaveLaw.DoRecover),
+            SaveAct.StepWriteTmpPartial
+            | SaveAct.StepFinishTmp
+            | SaveAct.StepSyncTmp
+            | SaveAct.StepWriteBak
+            | SaveAct.StepSyncBak
+            | SaveAct.StepRename
+            | SaveAct.StepCleanBak => .Some(SaveLaw.Progress),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: SaveLaw) -> u8 {
+        match law {
+            SaveLaw.Progress => 0u8,
+            SaveLaw.DoRecover => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SavePred>>, mut fair: Vec<verify.Fairness<SaveLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: SavePred.NotIdle, response: SavePred.IsIdle })
+        props.push(verify.Property.AlwaysEventually { pred: SavePred.IsIdle })
+        fair.push(verify.Fairness.Weak { law: SaveLaw.Progress })
+        fair.push(verify.Fairness.Weak { law: SaveLaw.DoRecover })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formal Model Checking Tests (pkg/verify)
+// ---------------------------------------------------------------------------
+
+test "atomic save crash recovery: exhaustive safety, liveness, and mutation gates" {
+    let model = AtomicSaveSpec { max_ver: 3u8, max_crashes: 2u8, fault: SaveFault.None }
+    let sp = verify.spec<AtomicSaveSpec, SaveState, SaveAct>(model)
+    let found = sp.try_explore(.{ name: "bloodnote_atomic_save", deadlock: false })
+
+    let ok_safety: bool = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("verify atomic_save: states=${states} edges=${edges} depth=${depth}")
+            }
+            states >= 40u64 && edges >= 80u64 && depth >= 6u32
+        },
+        _ => false,
+    }
+    assert ok_safety
+
+    let live = sp.try_liveness(found.space, .{ name: "bloodnote_atomic_save_live" })
+    assert live is verify.Proof.Proved { .. }
+
+    let chart: str = verify.Spec.render_statechart(model, "atomic_save", found)
+    assert chart.contains("%% verdict: PROVED atomic_save")
+    assert chart.contains("[*] --> Idle\n")
+    assert chart.contains("Crashed --> Idle : recover\n")
+
+    // Mutation gate: both InPlaceTruncate and SkipTmpSync MUST be caught by `no_data_loss`.
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "in_place_truncate",
+            verify.spec<AtomicSaveSpec, SaveState, SaveAct>(AtomicSaveSpec { max_ver: 3u8, max_crashes: 1u8, fault: SaveFault.InPlaceTruncate })
+                .try_explore(.{ name: "bloodnote_atomic_save", deadlock: false })
+                .verdict,
+            op: Option.Some("durability"),
+            kind: Option.Some(verify.FailureKind.Custom("no_data_loss")),
+        ),
+        verify.breaks(
+            "skip_tmp_sync",
+            verify.spec<AtomicSaveSpec, SaveState, SaveAct>(AtomicSaveSpec { max_ver: 3u8, max_crashes: 1u8, fault: SaveFault.SkipTmpSync })
+                .try_explore(.{ name: "bloodnote_atomic_save", deadlock: false })
+                .verdict,
+            op: Option.Some("durability"),
+            kind: Option.Some(verify.FailureKind.Custom("no_data_loss")),
+        ),
+    ]
+    assert verify.all_break(checks) == Result.Ok(2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Frontmatter Unit Tests
+// ---------------------------------------------------------------------------
+
+test "frontmatter round-trip, escaping, CRLF, and missing-frontmatter derivation" {
+    let meta = bloodnote.types.NoteMeta {
+        id: "note-001",
+        title: "Architecture: Notes & \"Design\"\nV2",
+        folder: "Engineering",
+        tags: ["blood", "rope", "performance"],
+        created_at: 1735000000000i64,
+        updated_at: 1735000100000i64,
+        pinned: true,
+        byte_len: 0u64,
+        line_count: 0u64,
+        excerpt: "",
+        path: "/vault/notes/arch.md",
+    }
+    let body: str = "# Heading One\n\nFirst paragraph with details.\nSecond line here.\n"
+    let file_text: str = format_note_file(meta, body)
+    let (parsed, parsed_body) = parse_frontmatter(file_text, "/vault/notes/arch.md")
+    assert parsed.id == "note-001"
+    assert parsed.title == "Architecture: Notes & \"Design\"\nV2"
+    assert parsed.folder == "Engineering"
+    assert parsed.tags.len() == 3u64
+    assert parsed.tags[0u64] == "blood"
+    assert parsed.tags[1u64] == "rope"
+    assert parsed.tags[2u64] == "performance"
+    assert parsed.created_at == 1735000000000i64
+    assert parsed.updated_at == 1735000100000i64
+    assert parsed.pinned == true
+    assert parsed.byte_len == body.len()
+    assert parsed.line_count == 5u64
+    assert parsed.excerpt == "First paragraph with details. Second line here."
+    assert parsed.path == "/vault/notes/arch.md"
+    assert parsed_body == body
+
+    // CRLF frontmatter and partial fields.
+    let crlf_raw: str = "---\r\ntitle: CRLF Note\r\ntags: [one, two]\r\n---\r\nHello world\r\n"
+    let (p2, b2) = parse_frontmatter(crlf_raw, "/vault/crlf-note.md")
+    assert p2.id == "crlf-note"
+    assert p2.title == "CRLF Note"
+    assert p2.folder == "Notes"
+    assert p2.pinned == false
+    assert p2.tags.len() == 2u64
+    assert b2 == "Hello world\r\n"
+
+    // No frontmatter at all derives title from first `# heading` and excerpt from body.
+    let plain_raw: str = "# Quick Idea\n\nSome concise summary text.\n"
+    let (p3, b3) = parse_frontmatter(plain_raw, "/vault/notes/idea.md")
+    assert p3.id == "idea"
+    assert p3.title == "Quick Idea"
+    assert p3.folder == "Notes"
+    assert p3.excerpt == "Some concise summary text."
+    assert b3 == plain_raw
+
+    // No frontmatter and no heading falls back to file stem.
+    let bare_raw: str = "Just plain body content."
+    let (p4, b4) = parse_frontmatter(bare_raw, "/vault/daily-log.md")
+    assert p4.id == "daily-log"
+    assert p4.title == "daily-log"
+    assert p4.excerpt == "Just plain body content."
+    assert b4 == bare_raw
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Write & Crash Recovery Tests (MemFs)
+// ---------------------------------------------------------------------------
+
+priv fn test_read_text(path: str) -> str needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail bloodnote.effects.io_err(std.sys.IoError { kind, path: ep }),
+        std.Malformed { .. } => fail bloodnote.types.NoteError.InvalidUtf8 { offset: 0u64 },
+    }
+}
+
+priv fn test_exists(path: str) -> bool needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+}
+
+test "atomic write and vault crash recovery on MemFs" {
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        provide { std.sys.MemFs } {
+            let _ = try std.sys.Fs.make_dir_all("/vault/notes")
+
+            let p1: str = "/vault/notes/a.md"
+            write_note_text_atomic(p1, "version 1")?
+            let r1: str = test_read_text(p1)?
+            assert r1 == "version 1"
+
+            // Overwrite creates backup, atomically replaces, then removes `.tmp` and `.bak`.
+            write_note_text_atomic(p1, "version 2")?
+            let r2: str = test_read_text(p1)?
+            assert r2 == "version 2"
+            assert !test_exists("${p1}.tmp")?
+            assert !test_exists("${p1}.bak")?
+            assert recover_note_path(p1)? is RecoveryAction.Clean
+
+            // Simulate orphan `.tmp` left behind before rename.
+            let _ = try std.sys.write_text("${p1}.tmp", "partial uncommitted")
+            assert recover_note_path(p1)? is RecoveryAction.CleanedOrphanTmp
+            assert !test_exists("${p1}.tmp")?
+            let r3: str = test_read_text(p1)?
+            assert r3 == "version 2"
+
+            // Simulate missing live note with valid `.bak` -> restored!
+            let p2: str = "/vault/notes/b.md"
+            let _ = try std.sys.write_text("${p2}.bak", "saved backup")
+            let _ = try std.sys.write_text("${p2}.tmp", "torn temp")
+            let events: Vec<RecoveryEvent> = recover_vault_dir("/vault")?
+            assert events.len() == 1u64
+            assert events[0u64].path == p2
+            assert events[0u64].action is RecoveryAction.RestoredFromBackup
+            let restored: str = test_read_text(p2)?
+            assert restored == "saved backup"
+            assert !test_exists("${p2}.tmp")?
+            assert !test_exists("${p2}.bak")?
+
+            // Simulate 0-byte live file with non-empty `.bak` -> restored!
+            let p3: str = "/vault/c.md"
+            let _ = try std.sys.write_text(p3, "")
+            let _ = try std.sys.write_text("${p3}.bak", "intact v1")
+            let events2: Vec<RecoveryEvent> = recover_vault_dir("/vault")?
+            assert events2.len() == 1u64
+            assert events2[0u64].path == p3
+            assert events2[0u64].action is RecoveryAction.RestoredFromBackup
+            let restored3: str = test_read_text(p3)?
+            assert restored3 == "intact v1"
+            true
+        }
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}

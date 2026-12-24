@@ -1,0 +1,224 @@
+namespace bloodnote.search
+
+// Benchmarks for BloodNote Milestone 4 Dual-Layer Search Engine:
+// - `bench_in_note_search_100k_and_jump_4000`: 100k-line Rope (~7–10 MB), >4,500 hits, <10 ms
+// - `bench_global_search_50mb_2000_notes`: 2,000-note / ~50 MB vault in MemFs + sqlite.Memory, <25 ms
+// - `bench_quick_switch_2000_notes`: fuzzy title search across 2,000 NoteMeta entries, <2 ms
+
+priv fn sb_generate_100k_note() -> str {
+    let lines: u64 = 100_000u64
+    let out: str = std.text.with_capacity(lines * 78u64)
+    let i: u64 = 0u64
+    while i < lines {
+        let slot: u64 = i % 20u64
+        if slot == 0u64 {
+            out.push("## Section ")
+            std.text.push_u64(mut out, i / 20u64)
+            out.push(" target_phrase overview and architecture checkpoint note line\n")
+        } else if slot == 10u64 {
+            out.push("- Action item: verify local indexing throughput and rope stability now.\n")
+        } else if slot == 15u64 {
+            out.push("Detail line with extra Markdown content for realistic ~75B average line length.\n")
+        } else {
+            out.push("Everyday writing inside a large plain-text Markdown knowledge base document.\n")
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sb_build_2000_metas() -> Vec<bloodnote.types.NoteMeta> {
+    let out: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(2000u64)
+    let folders: [str; 4] = ["Engineering", "Research", "Personal", "Planning"]
+    let topics: [str; 8] = [
+        "Architecture",
+        "Distributed Consensus",
+        "Rope Editor Design",
+        "Search Engine Index",
+        "Memory Layout Spec",
+        "Weekly Sync Notes",
+        "Performance Benchmarks",
+        "Local-First Storage",
+    ]
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let title = std.text.with_capacity(48u64)
+        title.push(topics[i % 8u64])
+        title.push(" #")
+        std.text.push_u64(mut title, i)
+        if i == 1337u64 {
+            title = "Quantum Search Architecture Plan"
+        }
+        out.push(bloodnote.types.NoteMeta {
+            id: "note_$i",
+            title,
+            folder: folders[i % 4u64].clone(),
+            tags: ["kb"],
+            created_at: 1_700_000_000_000i64,
+            updated_at: 1_700_000_000_000i64 + i.to_i64() * 1000i64,
+            pinned: (i % 50u64) == 0u64,
+            byte_len: 25_000u64,
+            line_count: 350u64,
+            excerpt: "Synthetic note summary for quick switcher benchmarking.",
+            path: "/vault/notes/note_$i.md",
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn sb_build_22kb_body(note_idx: u64) -> str {
+    let target_bytes: u64 = 22_200u64
+    let out: str = std.text.with_capacity(target_bytes + 256u64)
+    out.push("# Note ")
+    std.text.push_u64(mut out, note_idx)
+    out.push("\n\n")
+    if (note_idx % 80u64) == 0u64 {
+        out.push("## Hyperion Index Notes\n\n")
+        out.push("Context line before match.\n")
+        out.push("The hyperion search benchmark matches only a selective subset of notes.\n")
+        out.push("Context line after match.\n\n")
+    }
+    let chunk = "Plain Markdown paragraph describing local-first workflows, balanced trees, atomic saves, and fast incremental rendering across desktop platforms.\n"
+    while out.len() < target_bytes {
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn sb_build_1_5mb_body(include_hit_at_end: bool) -> str {
+    let target_bytes: u64 = 1_500_000u64
+    let out: str = std.text.with_capacity(target_bytes + 512u64)
+    out.push("# Massive Archive Note\n\n")
+    let block = "Plain Markdown paragraph describing local-first workflows, balanced trees, atomic saves, and fast incremental rendering across desktop platforms.\n"
+    let repeat_line = std.text.with_capacity(block.len() * 16u64)
+    let r: u64 = 0u64
+    while r < 16u64 {
+        repeat_line.push(block)
+        r += 1u64
+    }
+    while out.len() + repeat_line.len() < target_bytes {
+        out.push(repeat_line)
+    }
+    if include_hit_at_end {
+        out.push("\n## Deep Hyperion Tail Section\n")
+        out.push("Context before deep match.\n")
+        out.push("The hyperion search benchmark also scans massive 1.5 MB notes cleanly.\n")
+        out.push("Context after deep match.\n")
+    }
+    out
+}
+
+/// Benchmarks scanning a 100,000-line (~7.5 MB) Rope with 5,000 occurrences of `target_phrase`
+/// and jumping directly to match #4000 (`line_to_byte` + `viewport_match_slice`).
+/// Target: < 10 ms.
+pub fn bench_in_note_search_100k_and_jump_4000(mut b: std.perf.Bencher) -> u64 {
+    let doc = sb_generate_100k_note()
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    let opts = InNoteOptions.default()
+    b.set_bytes_per_iter(doc.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        let iter_res: std.Result<u64, bloodnote.types.NoteError> = try {
+            let res = search_in_note(rope, "target_phrase", opts)?
+            let m4000 = res.matches[3999u64]
+            let off = rope.line_to_byte(m4000.line)?
+            let (vlo, vhi) = viewport_match_slice(res.matches.view_of(), m4000.line, m4000.line + 40u64)
+            res.matches.len() ^ off ^ vlo ^ vhi
+        }
+        match iter_res {
+            .Ok(v) => acc = acc.wrapping_add(std.u64.black_box(v)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}
+
+/// Benchmarks fuzzy Quick Switcher search across 2,000 `NoteMeta` entries.
+/// Target: < 2 ms.
+pub fn bench_quick_switch_2000_notes(mut b: std.perf.Bencher) -> u64 {
+    let metas = sb_build_2000_metas()
+    let acc: u64 = 0u64
+    while b.step() {
+        let hits = quick_switch("qsap", metas.view_of(), 25u64)
+        acc = acc.wrapping_add(std.u64.black_box(hits.len()))
+    }
+    acc
+}
+
+/// Benchmarks global search (query compile, SIMD scan, Title > Heading > Body ranking,
+/// multi-line context snippet extraction, and top-25 sort) across a 2,000-note (~50 MB)
+/// in-memory corpus including four massive 1.5 MB notes.
+///
+/// Note: Blood v0.0.21 forbids `needs` on `blood bench` functions and forbids wiring
+/// `sql.sqlite.Memory` inside a non-entry function (`service_wiring`). The full end-to-end
+/// `search_global_indexed` path (SQLite/FTS5 + `MemFs` + `Tasks.Deterministic`) over the
+/// identical 50 MB / 2,000-note vault is timed across 10 samples in `src/search/search_tests.blood`.
+/// Target: < 25 ms.
+pub fn bench_global_search_50mb_2000_notes(mut b: std.perf.Bencher) -> u64 {
+    let filler_body = sb_build_22kb_body(1u64)
+    let hit_body = sb_build_22kb_body(0u64)
+    let huge_hit_body = sb_build_1_5mb_body(true)
+    let metas: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(2000u64)
+    let bodies: Vec<str> = Vec.with_capacity(2000u64)
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let is_huge = i == 0u64 || i == 400u64 || i == 800u64 || i == 1200u64
+        let is_hit = (i % 80u64) == 0u64
+        let body = if is_huge {
+            huge_hit_body.clone()
+        } else if is_hit {
+            hit_body.clone()
+        } else {
+            filler_body.clone()
+        }
+        let line_est: u64 = if is_huge { 10_500u64 } else { 310u64 }
+        metas.push(bloodnote.types.NoteMeta {
+            id: "n_$i",
+            title: if i == 0u64 { "Hyperion Core Spec" } else { "Synthetic Note $i" },
+            folder: "Engineering",
+            tags: ["bench"],
+            created_at: 1_700_000_000_000i64,
+            updated_at: 1_700_000_000_000i64 + i.to_i64() * 1000i64,
+            pinned: i == 0u64,
+            byte_len: body.len(),
+            line_count: line_est,
+            excerpt: "Synthetic note excerpt.",
+            path: "/vault/notes/n_$i.md",
+        })
+        total_bytes += body.len()
+        bodies.push(body)
+        i += 1u64
+    }
+    assert total_bytes >= 50_000_000u64
+    b.set_bytes_per_iter(total_bytes)
+
+    let opts = GlobalSearchOptions.default()
+    let now_ms: i64 = 1_700_000_000_000i64
+    let acc: u64 = 0u64
+    while b.step() {
+        let iter_res: std.Result<u64, bloodnote.types.NoteError> = try {
+            let parsed = parse_query("hyperion", now_ms)
+            let cq = compile_query(parsed)?
+            let hits: Vec<bloodnote.types.SearchHit> = []
+            let k: u64 = 0u64
+            while k < 2000u64 {
+                if gs_search_note_compiled(cq, metas[k], bodies[k], opts) is .Some(hit) {
+                    hits.push(hit)
+                }
+                k += 1u64
+            }
+            gs_sort_hits(mut hits)
+            if hits.len() > opts.limit {
+                hits.truncate(opts.limit)
+            }
+            hits.len()
+        }
+        match iter_res {
+            .Ok(v) => acc = acc.wrapping_add(std.u64.black_box(v)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}

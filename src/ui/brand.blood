@@ -1,0 +1,324 @@
+/// BloodNote's mark and icon set, drawn as strokes and triangles so they stay sharp at any scale.
+///
+/// Icons live on a 24 unit grid with round caps. The mark is a drop whose point is a pen's
+/// writing tip: the same geometry as `assets/icon.svg` and `assets/mark.svg`.
+namespace bloodnote.ui
+
+pub const APP_NAME: str = "BloodNote"
+pub const VERSION: str = "0.1.0"
+pub const TAGLINE: str = "Start a page, or find one."
+/// Source of the app icon, checked by the brand tests.
+pub const ICON_PATH: str = "assets/icon.svg"
+
+@derive(Copy, Eq, Show)
+pub enum IconKind {
+    Notes,
+    Folder,
+    Tag,
+    Pin,
+    PinFilled,
+    Search,
+    Outline,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    ArrowUp,
+    ArrowDown,
+    Expand,
+    Plus,
+    Sidebar,
+    NoteList,
+    Sun,
+    Moon,
+    Image,
+    Check,
+    Dot,
+    Close,
+    Rebuild,
+    Vault,
+    Command,
+    Fold,
+    Unfold,
+    Trash,
+    Warning,
+    Sort,
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Maps the 24 unit icon grid onto a square at `(x, y)`.
+@derive(Copy)
+priv struct Grid { x: f32, y: f32, k: f32 }
+
+priv fn Grid.at(g: Grid, x: f32, y: f32) -> ui.canvas.Pt { pt(g.x + x * g.k, g.y + y * g.k) }
+
+priv fn Grid.line(g: Grid, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.line(g.at(x0, y0), g.at(x1, y1), st)
+}
+
+priv fn Grid.circle(g: Grid, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(g.at(x, y), r * g.k, 0.0, TAU, st)
+}
+
+/// Rounded rectangle outline.
+priv fn Grid.frame(g: Grid, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    g.line(mut c, x + r, y, x + w - r, y, st)
+    g.line(mut c, x + w, y + r, x + w, y + h - r, st)
+    g.line(mut c, x + r, y + h, x + w - r, y + h, st)
+    g.line(mut c, x, y + r, x, y + h - r, st)
+    c.quad_bezier(g.at(x, y + r), g.at(x, y), g.at(x + r, y), st)
+    c.quad_bezier(g.at(x + w - r, y), g.at(x + w, y), g.at(x + w, y + r), st)
+    c.quad_bezier(g.at(x + w, y + h - r), g.at(x + w, y + h), g.at(x + w - r, y + h), st)
+    c.quad_bezier(g.at(x + r, y + h), g.at(x, y + h), g.at(x, y + h - r), st)
+}
+
+pub const TAU: f32 = 6.2831855
+
+/// Paints `kind` in a `size` point square at `(x, y)` of the canvas.
+pub fn paint_icon(mut c: ui.canvas.Ctx, kind: IconKind, x: f32, y: f32, size: f32, ink: ui.Color) {
+    let g = Grid { x, y, k: size / 24.0 }
+    // Small icons need proportionally heavier strokes to hold the same colour on screen.
+    let weight: f32 = if size <= 14.0 { 1.35 } else { 1.45 }
+    let st = ui.canvas.StrokeStyle { width: weight, ink }
+    match kind {
+        .Notes => {
+            g.frame(mut c, 5.0, 3.5, 14.0, 17.0, 3.0, st)
+            g.line(mut c, 8.8, 8.8, 15.2, 8.8, st)
+            g.line(mut c, 8.8, 12.4, 15.2, 12.4, st)
+            g.line(mut c, 8.8, 16.0, 12.4, 16.0, st)
+        },
+        .Folder => {
+            g.line(mut c, 3.5, 17.0, 3.5, 6.8, st)
+            c.quad_bezier(g.at(3.5, 6.8), g.at(3.5, 5.0), g.at(5.3, 5.0), st)
+            g.line(mut c, 5.3, 5.0, 9.2, 5.0, st)
+            g.line(mut c, 9.2, 5.0, 11.4, 7.4, st)
+            g.line(mut c, 11.4, 7.4, 18.7, 7.4, st)
+            c.quad_bezier(g.at(18.7, 7.4), g.at(20.5, 7.4), g.at(20.5, 9.2), st)
+            g.line(mut c, 20.5, 9.2, 20.5, 17.0, st)
+            c.quad_bezier(g.at(20.5, 17.0), g.at(20.5, 19.0), g.at(18.5, 19.0), st)
+            g.line(mut c, 18.5, 19.0, 5.5, 19.0, st)
+            c.quad_bezier(g.at(5.5, 19.0), g.at(3.5, 19.0), g.at(3.5, 17.0), st)
+        },
+        .Tag => {
+            g.line(mut c, 4.5, 4.5, 12.0, 4.5, st)
+            g.line(mut c, 12.0, 4.5, 19.8, 12.3, st)
+            c.quad_bezier(g.at(19.8, 12.3), g.at(21.0, 13.5), g.at(19.8, 14.7), st)
+            g.line(mut c, 19.8, 14.7, 14.7, 19.8, st)
+            c.quad_bezier(g.at(14.7, 19.8), g.at(13.5, 21.0), g.at(12.3, 19.8), st)
+            g.line(mut c, 12.3, 19.8, 4.5, 12.0, st)
+            g.line(mut c, 4.5, 12.0, 4.5, 4.5, st)
+            g.circle(mut c, 8.6, 8.6, 1.1, st)
+        },
+        .Pin | .PinFilled => {
+            if kind is .PinFilled {
+                quad(mut c, g.at(9.0, 4.0), g.at(15.0, 4.0), g.at(15.6, 13.6), g.at(8.4, 13.6), ink)
+            }
+            g.line(mut c, 7.8, 4.0, 16.2, 4.0, st)
+            g.line(mut c, 9.2, 4.0, 9.2, 9.6, st)
+            g.line(mut c, 14.8, 4.0, 14.8, 9.6, st)
+            c.quad_bezier(g.at(9.2, 9.6), g.at(6.4, 11.0), g.at(6.2, 13.8), st)
+            c.quad_bezier(g.at(14.8, 9.6), g.at(17.6, 11.0), g.at(17.8, 13.8), st)
+            g.line(mut c, 6.2, 13.8, 17.8, 13.8, st)
+            g.line(mut c, 12.0, 13.8, 12.0, 20.5, st)
+        },
+        .Search => {
+            g.circle(mut c, 10.6, 10.6, 6.3, st)
+            g.line(mut c, 15.3, 15.3, 20.2, 20.2, st)
+        },
+        .Outline => {
+            g.line(mut c, 4.0, 6.0, 20.0, 6.0, st)
+            g.line(mut c, 8.0, 12.0, 20.0, 12.0, st)
+            g.line(mut c, 12.0, 18.0, 20.0, 18.0, st)
+        },
+        .ChevronRight => {
+            g.line(mut c, 9.0, 5.8, 15.2, 12.0, st)
+            g.line(mut c, 15.2, 12.0, 9.0, 18.2, st)
+        },
+        .ChevronDown => {
+            g.line(mut c, 5.8, 9.0, 12.0, 15.2, st)
+            g.line(mut c, 12.0, 15.2, 18.2, 9.0, st)
+        },
+        .ChevronUp => {
+            g.line(mut c, 5.8, 15.0, 12.0, 8.8, st)
+            g.line(mut c, 12.0, 8.8, 18.2, 15.0, st)
+        },
+        .ArrowUp => {
+            g.line(mut c, 12.0, 19.2, 12.0, 5.0, st)
+            g.line(mut c, 6.2, 10.8, 12.0, 5.0, st)
+            g.line(mut c, 12.0, 5.0, 17.8, 10.8, st)
+        },
+        .ArrowDown => {
+            g.line(mut c, 12.0, 4.8, 12.0, 19.0, st)
+            g.line(mut c, 6.2, 13.2, 12.0, 19.0, st)
+            g.line(mut c, 12.0, 19.0, 17.8, 13.2, st)
+        },
+        .Expand => {
+            g.line(mut c, 13.8, 10.2, 19.5, 4.5, st)
+            g.line(mut c, 13.8, 4.5, 19.5, 4.5, st)
+            g.line(mut c, 19.5, 4.5, 19.5, 10.2, st)
+            g.line(mut c, 10.2, 13.8, 4.5, 19.5, st)
+            g.line(mut c, 4.5, 13.8, 4.5, 19.5, st)
+            g.line(mut c, 4.5, 19.5, 10.2, 19.5, st)
+        },
+        .Plus => {
+            g.line(mut c, 12.0, 4.8, 12.0, 19.2, st)
+            g.line(mut c, 4.8, 12.0, 19.2, 12.0, st)
+        },
+        .Sidebar => {
+            g.frame(mut c, 3.0, 4.5, 18.0, 15.0, 3.0, st)
+            g.line(mut c, 9.0, 4.5, 9.0, 19.5, st)
+        },
+        .NoteList => {
+            g.frame(mut c, 3.0, 4.5, 18.0, 15.0, 3.0, st)
+            g.line(mut c, 7.0, 9.0, 17.0, 9.0, st)
+            g.line(mut c, 7.0, 12.0, 17.0, 12.0, st)
+            g.line(mut c, 7.0, 15.0, 13.0, 15.0, st)
+        },
+        .Sun => {
+            g.circle(mut c, 12.0, 12.0, 4.0, st)
+            let i: u64 = 0u64
+            while i < 8u64 {
+                let a = i.to_f32() * TAU / 8.0
+                let (cs, sn) = (std.f32.cos(a), std.f32.sin(a))
+                g.line(mut c, 12.0 + cs * 6.8, 12.0 + sn * 6.8, 12.0 + cs * 9.0, 12.0 + sn * 9.0, st)
+                i += 1u64
+            }
+        },
+        .Moon => {
+            c.cubic_bezier(g.at(19.6, 14.4), g.at(13.0, 17.4), g.at(6.8, 11.0), g.at(9.6, 4.4), st)
+            c.cubic_bezier(g.at(9.6, 4.4), g.at(2.6, 7.0), g.at(2.4, 16.4), g.at(8.6, 19.6), st)
+            c.cubic_bezier(g.at(8.6, 19.6), g.at(12.8, 21.8), g.at(18.2, 19.4), g.at(19.6, 14.4), st)
+        },
+        .Image => {
+            g.frame(mut c, 3.5, 4.5, 17.0, 15.0, 3.0, st)
+            g.circle(mut c, 8.6, 9.6, 1.4, st)
+            g.line(mut c, 4.2, 17.6, 9.6, 13.0, st)
+            g.line(mut c, 9.6, 13.0, 12.4, 15.4, st)
+            g.line(mut c, 12.4, 15.4, 15.8, 11.6, st)
+            g.line(mut c, 15.8, 11.6, 20.2, 15.8, st)
+        },
+        .Check => {
+            g.line(mut c, 5.0, 12.8, 9.8, 17.4, st)
+            g.line(mut c, 9.8, 17.4, 19.2, 7.0, st)
+        },
+        .Dot => {
+            c.arc(g.at(12.0, 12.0), 3.0 * g.k, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 6.0 * g.k, ink })
+        },
+        .Close => {
+            g.line(mut c, 6.4, 6.4, 17.6, 17.6, st)
+            g.line(mut c, 17.6, 6.4, 6.4, 17.6, st)
+        },
+        .Rebuild => {
+            c.arc(g.at(12.0, 12.0), 7.4 * g.k, -0.4, 4.3, st)
+            g.line(mut c, 9.2, 2.6, 9.0, 5.3, st)
+            g.line(mut c, 9.0, 5.3, 11.8, 6.6, st)
+        },
+        .Vault => {
+            g.frame(mut c, 3.5, 4.5, 17.0, 15.0, 3.0, st)
+            g.circle(mut c, 12.0, 12.0, 3.4, st)
+            g.line(mut c, 12.0, 12.0, 14.4, 9.6, st)
+        },
+        .Command => {
+            g.line(mut c, 5.0, 7.0, 10.0, 12.0, st)
+            g.line(mut c, 10.0, 12.0, 5.0, 17.0, st)
+            g.line(mut c, 12.5, 17.5, 19.0, 17.5, st)
+        },
+        .Fold => {
+            g.line(mut c, 4.0, 12.0, 20.0, 12.0, st)
+            g.line(mut c, 8.0, 4.0, 12.0, 8.0, st)
+            g.line(mut c, 12.0, 8.0, 16.0, 4.0, st)
+            g.line(mut c, 8.0, 20.0, 12.0, 16.0, st)
+            g.line(mut c, 12.0, 16.0, 16.0, 20.0, st)
+        },
+        .Unfold => {
+            g.line(mut c, 4.0, 12.0, 20.0, 12.0, st)
+            g.line(mut c, 8.0, 7.6, 12.0, 3.6, st)
+            g.line(mut c, 12.0, 3.6, 16.0, 7.6, st)
+            g.line(mut c, 8.0, 16.4, 12.0, 20.4, st)
+            g.line(mut c, 12.0, 20.4, 16.0, 16.4, st)
+        },
+        .Trash => {
+            g.line(mut c, 4.5, 6.5, 19.5, 6.5, st)
+            g.line(mut c, 9.5, 6.5, 9.5, 4.0, st)
+            g.line(mut c, 9.5, 4.0, 14.5, 4.0, st)
+            g.line(mut c, 14.5, 4.0, 14.5, 6.5, st)
+            g.line(mut c, 6.4, 6.5, 7.2, 20.0, st)
+            g.line(mut c, 7.2, 20.0, 16.8, 20.0, st)
+            g.line(mut c, 16.8, 20.0, 17.6, 6.5, st)
+        },
+        .Warning => {
+            g.line(mut c, 12.0, 4.0, 21.0, 19.5, st)
+            g.line(mut c, 21.0, 19.5, 3.0, 19.5, st)
+            g.line(mut c, 3.0, 19.5, 12.0, 4.0, st)
+            g.line(mut c, 12.0, 10.0, 12.0, 14.0, st)
+            g.line(mut c, 12.0, 16.8, 12.01, 16.8, st)
+        },
+        .Sort => {
+            g.line(mut c, 4.0, 6.5, 20.0, 6.5, st)
+            g.line(mut c, 4.0, 12.0, 15.0, 12.0, st)
+            g.line(mut c, 4.0, 17.5, 10.0, 17.5, st)
+        },
+    }
+}
+
+priv fn quad(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, ink: ui.Color) {
+    c.tri_solid(a, b, d, ink, ui.engine.TRI_SHARP_CA)
+    c.tri_solid(a, d, e, ink, ui.engine.TRI_SHARP_AB)
+}
+
+/// Paints the BloodNote mark: a drop shaped nib, its point down and to the left.
+///
+/// The outline is walked once and filled as a fan from the centre of the bowl. Every fan spoke is
+/// an interior edge, so only the rim is feathered.
+pub fn paint_mark(mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, ink: ui.Color, slit: ui.Color) {
+    let k = size / 24.0
+    let (cx, cy) = (x + 13.6 * k, y + 10.4 * k)
+    let hub = mark_pt(cx, cy, k, 0.0, -1.4)
+    let steps: u64 = 28u64
+    let flank: u64 = 14u64
+    // The bowl: a half circle from the right shoulder over the top to the left one.
+    let prev = mark_pt(cx, cy, k, 7.4, -1.4)
+    let i: u64 = 1u64
+    while i <= steps {
+        let a = 0.0 - i.to_f32() / steps.to_f32() * TAU / 2.0
+        let next = mark_pt(cx, cy, k, 7.4 * std.f32.cos(a), -1.4 + 7.4 * std.f32.sin(a))
+        c.tri_solid(hub, prev, next, ink, FAN)
+        prev = next
+        i += 1u64
+    }
+    // The left flank down to the tip, then back up the right.
+    i = 1u64
+    while i <= flank * 2u64 {
+        let down = i <= flank
+        let t = if down { i.to_f32() / flank.to_f32() } else { (flank * 2u64 - i).to_f32() / flank.to_f32() }
+        let u = 1.0 - t
+        let bx = 7.4 * u * u * u + 22.2 * u * u * t + 3.6 * u * t * t
+        let by = -1.4 * u * u * u + 16.2 * u * u * t + 29.4 * u * t * t + 14.2 * t * t * t
+        let next = mark_pt(cx, cy, k, if down { 0.0 - bx } else { bx }, by)
+        c.tri_solid(hub, prev, next, ink, FAN)
+        prev = next
+        i += 1u64
+    }
+    c.line(hub, mark_pt(cx, cy, k, 0.0, 9.6), ui.canvas.StrokeStyle { width: 1.2 * k, ink: slit })
+    c.line(hub, pt(hub.x + 0.01, hub.y), ui.canvas.StrokeStyle { width: 4.4 * k, ink: slit })
+}
+
+priv const FAN: u32 = 40u32
+
+/// A point of the upright drop, turned 45 degrees so it points like a pen in the hand.
+priv fn mark_pt(cx: f32, cy: f32, k: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    let r: f32 = 0.70710677
+    pt(cx + (x - y) * r * k, cy + (x + y) * r * k)
+}
+
+/// An icon as a view node.
+pub fn icon<M>(mut v: ui.View<M>, key: str, kind: IconKind, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| paint_icon(mut c, kind, 0.0, 0.0, size, ink))
+    v.decorative()
+}
+
+/// The mark as a view node.
+pub fn mark<M>(mut v: ui.View<M>, key: str, size: f32, p: Palette) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| paint_mark(mut c, 0.0, 0.0, size, p.accent, p.on_accent))
+    v.decorative()
+}

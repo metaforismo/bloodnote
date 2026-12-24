@@ -1,0 +1,432 @@
+namespace bloodnote.storage
+
+@derive(Eq, Show)
+pub struct FolderCount {
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct TagCount {
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(sql.Row)
+pub struct NoteMetaRow {
+    pub id: str,
+    pub title: str,
+    pub folder: str,
+    pub tags_csv: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub pinned: i64,
+    pub byte_len: i64,
+    pub line_count: i64,
+    pub excerpt: str,
+    pub path: str,
+}
+
+@derive(sql.Row)
+pub struct NameCountRow {
+    pub name: str,
+    pub count: i64,
+}
+
+@derive(sql.Row)
+pub struct RowIdRow {
+    pub rowid: i64,
+}
+
+@derive(sql.Row)
+pub struct IdRow {
+    pub id: str,
+}
+
+priv fn idx_err(detail: str) -> bloodnote.types.NoteError {
+    bloodnote.types.NoteError.IndexFailed { detail: detail.clone() }
+}
+
+priv fn sql_err(err: sql.Error) -> bloodnote.types.NoteError {
+    let detail = match err {
+        .Connection => "connection",
+        .Busy => "busy",
+        .Timeout => "timeout",
+        .UniqueViolation => "unique_violation",
+        .ForeignKeyViolation => "foreign_key_violation",
+        .Constraint => "constraint",
+        .Syntax { at } => "syntax_error_at_$at",
+        .NotFound => "not_found",
+        .Decode => "decode",
+        .Transaction => "transaction",
+        .MigrationMismatch { version } => "migration_mismatch_$version",
+        .Usage => "usage",
+        .Internal => "internal",
+    }
+    idx_err(detail)
+}
+
+priv fn is_sql_query_syntax_err(err: sql.Error) -> bool {
+    match err {
+        .Syntax { .. } => true,
+        .Usage => true,
+        .Internal => true,
+        _ => false,
+    }
+}
+
+priv fn u64_to_i64(n: u64) -> i64 {
+    let max_u: u64 = std.i64.MAX.to_u64()
+    if n > max_u { std.i64.MAX } else { n.to_i64() }
+}
+
+priv fn i64_to_u64(n: i64) -> u64 {
+    if n <= 0i64 { 0u64 } else { n.to_u64() }
+}
+
+priv fn idx_is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn normalize_tags(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tags.len() {
+        let t = std.text.trim(tags[i])
+        if t.len() > 0u64 && !vec_contains_str(out.view_of(), t) {
+            out.push(t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn join_tags_csv(tags: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if i > 0u64 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, tags[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn idx_owned_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let out: str = std.text.with_capacity(end - start)
+    out.push(s[start..end])
+    out
+}
+
+priv fn split_tags_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = csv.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= len {
+        let at_sep = i == len || csv.byte(i) == 0x2Cu8 // ','
+        if at_sep {
+            if i > start {
+                let raw = idx_owned_slice(csv, start, i)
+                let t = std.text.trim(raw)
+                if t.len() > 0u64 && !vec_contains_str(out.view_of(), t) {
+                    out.push(t)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn row_to_meta(row: NoteMetaRow) -> bloodnote.types.NoteMeta {
+    bloodnote.types.NoteMeta {
+        id: row.id.clone(),
+        title: row.title.clone(),
+        folder: row.folder.clone(),
+        tags: split_tags_csv(row.tags_csv),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        pinned: row.pinned != 0i64,
+        byte_len: i64_to_u64(row.byte_len),
+        line_count: i64_to_u64(row.line_count),
+        excerpt: row.excerpt.clone(),
+        path: row.path.clone(),
+    }
+}
+
+priv fn rows_to_metas(rows: Vec<NoteMetaRow>) -> Vec<bloodnote.types.NoteMeta> {
+    let out: Vec<bloodnote.types.NoteMeta> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out.push(row_to_meta(rows[i].clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn sanitize_fts_query(raw: str) -> str {
+    let out = ""
+    let len = raw.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && idx_is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && !idx_is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok = idx_owned_slice(raw, start, i)
+            let is_prefix = tok.len() > 1u64 && tok.byte(tok.len() - 1u64) == 0x2Au8 // '*'
+            let core_end = if is_prefix { tok.len() - 1u64 } else { tok.len() }
+            let clean = ""
+            let j: u64 = 0u64
+            while j < core_end {
+                let b = tok.byte(j)
+                // Strip double quotes, control bytes, and leading/trailing FTS5 syntax chars
+                if b >= 0x20u8 && b != 0x22u8 && b != 0x28u8 && b != 0x29u8 && b != 0x5Eu8 && b != 0x3Au8 {
+                    let ch = idx_owned_slice(tok, j, j + 1u64)
+                    std.text.push(mut clean, ch)
+                }
+                j += 1u64
+            }
+            if clean.len() > 0u64 {
+                if out.len() > 0u64 {
+                    std.text.push(mut out, " ")
+                }
+                std.text.push(mut out, "\"")
+                std.text.push(mut out, clean)
+                std.text.push(mut out, "\"")
+                if is_prefix {
+                    std.text.push(mut out, "*")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Initializes the rebuildable SQLite + FTS5 secondary index schema.
+pub fn init_index_schema() needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let schema = "CREATE TABLE IF NOT EXISTS notes_meta (id TEXT UNIQUE NOT NULL, title TEXT NOT NULL, folder TEXT NOT NULL, tags_csv TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, pinned INTEGER NOT NULL, byte_len INTEGER NOT NULL, line_count INTEGER NOT NULL, excerpt TEXT NOT NULL, path TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_notes_meta_folder ON notes_meta(folder); CREATE INDEX IF NOT EXISTS idx_notes_meta_sort ON notes_meta(pinned DESC, updated_at DESC, title ASC); CREATE TABLE IF NOT EXISTS notes_tags (note_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (note_id, tag)); CREATE INDEX IF NOT EXISTS idx_notes_tags_tag ON notes_tags(tag); CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(title, headings, body);"
+    match (try sql.exec_script(schema)) {
+        .Ok(_) => (),
+        .Err(e) => fail sql_err(e),
+    }
+}
+
+/// Clears all rows from `notes_meta`, `notes_tags`, and `notes_fts` atomically.
+pub fn clear_index() needs { sql.Db } fails { bloodnote.types.NoteError } {
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            let fts_rows = tx.query_as<RowIdRow>(sql"SELECT rowid FROM notes_fts")?
+            let i: u64 = 0u64
+            while i < fts_rows.len() {
+                let rid = fts_rows[i].rowid
+                let _ = tx.exec(sql"DELETE FROM notes_fts WHERE rowid = $rid")?
+                i += 1u64
+            }
+            let _ = tx.exec(sql"DELETE FROM notes_tags")?
+            let _ = tx.exec(sql"DELETE FROM notes_meta")?
+        })?
+    } catch {
+        e => fail sql_err(e),
+    }
+}
+
+/// Inserts or updates a note in `notes_meta`, `notes_tags`, and `notes_fts` atomically.
+pub fn upsert_note_index(
+    meta: bloodnote.types.NoteMeta,
+    headings_text: str,
+    body: str,
+) needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let clean_tags = normalize_tags(meta.tags.view_of())
+    let tags_csv = join_tags_csv(clean_tags.view_of())
+    let id = meta.id
+    let title = meta.title
+    let folder = meta.folder
+    let created_at = meta.created_at
+    let updated_at = meta.updated_at
+    let pinned_i: i64 = if meta.pinned { 1i64 } else { 0i64 }
+    let byte_len_i = u64_to_i64(meta.byte_len)
+    let line_count_i = u64_to_i64(meta.line_count)
+    let excerpt = meta.excerpt
+    let path = meta.path
+
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            let existing = tx.scalar_opt<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $id")?
+            let rid: i64 = match existing {
+                .Some(old_rid) => {
+                    let _ = tx.exec(sql"UPDATE notes_meta SET title = $title, folder = $folder, tags_csv = $tags_csv, created_at = $created_at, updated_at = $updated_at, pinned = $pinned_i, byte_len = $byte_len_i, line_count = $line_count_i, excerpt = $excerpt, path = $path WHERE rowid = $old_rid")?
+                    let _ = tx.exec(sql"DELETE FROM notes_fts WHERE rowid = $old_rid")?
+                    old_rid
+                }
+                .None => {
+                    let _ = tx.exec(sql"INSERT INTO notes_meta(id, title, folder, tags_csv, created_at, updated_at, pinned, byte_len, line_count, excerpt, path) VALUES($id, $title, $folder, $tags_csv, $created_at, $updated_at, $pinned_i, $byte_len_i, $line_count_i, $excerpt, $path)")?
+                    tx.scalar<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $id")?
+                }
+            }
+            let _ = tx.exec(sql"INSERT INTO notes_fts(rowid, title, headings, body) VALUES($rid, $title, $headings_text, $body)")?
+            let _ = tx.exec(sql"DELETE FROM notes_tags WHERE note_id = $id")?
+            let i: u64 = 0u64
+            while i < clean_tags.len() {
+                let tag = clean_tags[i]
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO notes_tags(note_id, tag) VALUES($id, $tag)")?
+                i += 1u64
+            }
+        })?
+    } catch {
+        e => fail sql_err(e),
+    }
+}
+
+/// Removes a note from `notes_fts`, `notes_tags`, and `notes_meta` atomically.
+pub fn delete_note_index(note_id: str) needs { sql.Db } fails { bloodnote.types.NoteError } {
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            let existing = tx.scalar_opt<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $note_id")?
+            if existing is .Some(rid) {
+                let _ = tx.exec(sql"DELETE FROM notes_fts WHERE rowid = $rid")?
+            }
+            let _ = tx.exec(sql"DELETE FROM notes_tags WHERE note_id = $note_id")?
+            let _ = tx.exec(sql"DELETE FROM notes_meta WHERE id = $note_id")?
+        })?
+    } catch {
+        e => fail sql_err(e),
+    }
+}
+
+/// Fetches indexed metadata for a single note id, if present.
+pub fn get_note_meta(note_id: str) -> Option<bloodnote.types.NoteMeta> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let res = try sql"SELECT id, title, folder, tags_csv, created_at, updated_at, pinned, byte_len, line_count, excerpt, path FROM notes_meta WHERE id = $note_id".query_opt<NoteMetaRow>()
+    match res {
+        .Ok(opt) => match opt {
+            .Some(row) => .Some(row_to_meta(row)),
+            .None => .None,
+        },
+        .Err(e) => fail sql_err(e),
+    }
+}
+
+/// Lists indexed notes filtered optionally by folder and/or tag,
+/// sorted by `pinned DESC, updated_at DESC, title ASC`.
+pub fn list_notes_meta(
+    folder_filter: Option<str>,
+    tag_filter: Option<str>,
+) -> Vec<bloodnote.types.NoteMeta> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let res = match (folder_filter, tag_filter) {
+        (.None, .None) => {
+            try sql"SELECT id, title, folder, tags_csv, created_at, updated_at, pinned, byte_len, line_count, excerpt, path FROM notes_meta ORDER BY pinned DESC, updated_at DESC, title ASC".query_as<NoteMetaRow>()
+        }
+        (.Some(folder), .None) => {
+            try sql"SELECT id, title, folder, tags_csv, created_at, updated_at, pinned, byte_len, line_count, excerpt, path FROM notes_meta WHERE folder = $folder ORDER BY pinned DESC, updated_at DESC, title ASC".query_as<NoteMetaRow>()
+        }
+        (.None, .Some(tag)) => {
+            try sql"SELECT m.id, m.title, m.folder, m.tags_csv, m.created_at, m.updated_at, m.pinned, m.byte_len, m.line_count, m.excerpt, m.path FROM notes_meta m JOIN notes_tags t ON t.note_id = m.id WHERE t.tag = $tag ORDER BY m.pinned DESC, m.updated_at DESC, m.title ASC".query_as<NoteMetaRow>()
+        }
+        (.Some(folder), .Some(tag)) => {
+            try sql"SELECT m.id, m.title, m.folder, m.tags_csv, m.created_at, m.updated_at, m.pinned, m.byte_len, m.line_count, m.excerpt, m.path FROM notes_meta m JOIN notes_tags t ON t.note_id = m.id WHERE m.folder = $folder AND t.tag = $tag ORDER BY m.pinned DESC, m.updated_at DESC, m.title ASC".query_as<NoteMetaRow>()
+        }
+    }
+    match res {
+        .Ok(rows) => rows_to_metas(rows),
+        .Err(e) => fail sql_err(e),
+    }
+}
+
+/// Lists all indexed folders with note counts, ordered by folder name ascending.
+pub fn list_folders() -> Vec<FolderCount> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let res = try sql"SELECT folder AS name, COUNT(*) AS count FROM notes_meta GROUP BY folder ORDER BY folder ASC".query_as<NameCountRow>()
+    match res {
+        .Ok(rows) => {
+            let out: Vec<FolderCount> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                out.push(FolderCount {
+                    name: rows[i].name.clone(),
+                    count: i64_to_u64(rows[i].count),
+                })
+                i += 1u64
+            }
+            out
+        }
+        .Err(e) => fail sql_err(e),
+    }
+}
+
+/// Lists all indexed tags with note counts, ordered by tag name ascending.
+pub fn list_tags() -> Vec<TagCount> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let res = try sql"SELECT tag AS name, COUNT(*) AS count FROM notes_tags GROUP BY tag ORDER BY tag ASC".query_as<NameCountRow>()
+    match res {
+        .Ok(rows) => {
+            let out: Vec<TagCount> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                out.push(TagCount {
+                    name: rows[i].name.clone(),
+                    count: i64_to_u64(rows[i].count),
+                })
+                i += 1u64
+            }
+            out
+        }
+        .Err(e) => fail sql_err(e),
+    }
+}
+
+/// Runs an FTS5 MATCH query and returns up to `limit` candidate note IDs.
+/// Safely sanitizes invalid FTS5 syntax; returns an empty Vec for blank or unparseable queries.
+pub fn fts_candidate_ids(fts_query: str, limit: u64) -> Vec<str> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    if limit == 0u64 { return [] }
+    let trimmed = std.text.trim(fts_query)
+    if trimmed.len() == 0u64 { return [] }
+    let lim = u64_to_i64(limit)
+
+    let safe = sanitize_fts_query(trimmed)
+    if safe.len() == 0u64 { return [] }
+
+    let res = try sql"SELECT m.id FROM notes_fts f JOIN notes_meta m ON m.rowid = f.rowid WHERE notes_fts MATCH $safe LIMIT $lim".query_as<IdRow>()
+    match res {
+        .Ok(rows) => {
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                out.push(rows[i].id.clone())
+                i += 1u64
+            }
+            out
+        }
+        .Err(e) => {
+            if is_sql_query_syntax_err(e) {
+                []
+            } else {
+                fail sql_err(e)
+            }
+        }
+    }
+}
+
+/// Returns total number of notes currently in the index.
+pub fn indexed_note_count() -> u64 needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let res = try sql"SELECT COUNT(*) FROM notes_meta".scalar<i64>()
+    match res {
+        .Ok(n) => i64_to_u64(n),
+        .Err(e) => fail sql_err(e),
+    }
+}

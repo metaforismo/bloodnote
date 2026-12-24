@@ -1,0 +1,653 @@
+/// The editor column: toolbar, page, find bar, outline and the empty state.
+///
+/// The page is one clipped node. Its text, selection and code surfaces are painted straight from
+/// `AppState.frame`, so a frame costs what is on screen, never what is in the note.
+namespace bloodnote.ui
+
+priv fn box_at(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y } }
+
+/// A square icon button with a tooltip-grade label for assistive technology.
+pub fn icon_button(mut v: ui.View<Msg>, key: str, label: str, kind: IconKind, active: bool, p: Palette, move msg: Msg) {
+    let base = ghost_style(p, 7.0)
+    let st = v.style(if active { ui.Style { bg: .Some(p.pressed), ..base } } else { base })
+    v.col(key, ui.Box { style: st, w: .fixed(30.0), h: .fixed(28.0), align: .Center, justify: .Center }, |mut v| {
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        icon(mut v, "icon", kind, 17.0, if active { p.ink } else { p.ink_soft })
+    })
+}
+
+/// Text with the vertical metrics of its own line, truncated to the room it gets.
+pub fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, h: f32) {
+    let st = v.style(ink_style(size, face, color))
+    v.text_box(key, text, .Fill, .fixed(h), st)
+}
+
+/// Text as wide as it is.
+pub fn word(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ink_style(size, face, color))
+    v.text(key, text, st)
+}
+
+/// The rounded label used for folders and tags.
+pub fn pill(mut v: ui.View<Msg>, key: str, text: str, kind: Option<IconKind>, ink: ui.Color, bg: ui.Color) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..fill_style(bg, 6.0) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .fixed(21.0), gap: 5.0, align: .Center, max_w: 180.0 }, |mut v| {
+        if kind is .Some(k) { icon(mut v, "icon", k, 12.0, ink) }
+        word(mut v, "text", text, 11.5, ui.FACE_MEDIUM, ink)
+    })
+}
+
+/// Shortcut keycaps, one per space separated key.
+pub fn keycaps(mut v: ui.View<Msg>, key: str, keys: str, p: Palette) {
+    if keys.len() == 0u64 { return }
+    v.row(key, ui.Box { w: .Hug, h: .fixed(20.0), gap: 3.0, align: .Center }, |mut v| {
+        let start: u64 = 0u64
+        let n: u64 = 0u64
+        for i in 0u64..keys.len() + 1u64 {
+            if i == keys.len() || keys.byte(i) == 32u8 {
+                let cap = keys[start..i].clone()
+                let st = v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..fill_style(p.well, 5.0) })
+                v.row_ix(n, ui.Box { style: st, w: .Hug, h: .fixed(20.0), min_w: 20.0, align: .Center, justify: .Center }, |mut v| {
+                    word(mut v, "cap", cap, 11.5, ui.FACE_MEDIUM, p.ink_soft)
+                })
+                n += 1u64
+                start = i + 1u64
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Column
+// ---------------------------------------------------------------------------
+
+pub fn draw_editor(st: AppState, mut v: ui.View<Msg>) {
+    let p = palette(st.mode)
+    let bg = v.style(ui.Style { bg: .Some(p.paper), clip_children: true })
+    v.col("editor", ui.Box { style: bg, w: .Fill, h: .Fill }, |mut v| {
+        draw_toolbar(st, mut v, p)
+        if st.is_open { draw_page(st, mut v, p) } else { draw_empty(st, mut v, p) }
+    })
+}
+
+priv fn draw_toolbar(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let left: f32 = if st.left_w() == 0.0 { LIGHTS_W } else { 12.0 }
+    v.row("toolbar", ui.Box { w: .Fill, h: .fixed(TOOLBAR_H), gap: 4.0, align: .Center, pad: ui.Insets { left, right: 12.0 } }, |mut v| {
+        icon_button(mut v, "rail", "Toggle sidebar", .Sidebar, st.show_rail, p, Msg.Run { command: .ToggleSidebar })
+        icon_button(mut v, "list", "Toggle note list", .NoteList, st.show_list, p, Msg.Run { command: .ToggleList })
+        if st.is_open {
+            v.spacer("s0", .fixed(6.0), .fixed(1.0))
+            // The find bar needs the room in a narrow editor.
+            if !(st.overlay is .InNoteFind) || st.editor_size().0 > 760.0 { draw_place(st, mut v, p) }
+        }
+        v.spacer("s1", .Fill, .fixed(1.0))
+        if st.is_open {
+            draw_status(st, mut v, p)
+            v.spacer("s2", .fixed(6.0), .fixed(1.0))
+            icon_button(mut v, "pin", if st.meta.pinned { "Unpin note" } else { "Pin note" }, if st.meta.pinned { .PinFilled } else { .Pin }, false, p, Msg.Run { command: .TogglePin })
+            icon_button(mut v, "attach", "Insert image or attachment", .Image, false, p, Msg.Run { command: .InsertImage })
+            icon_button(mut v, "outline", "Toggle outline", .Outline, st.show_outline, p, Msg.Run { command: .ToggleOutline })
+        }
+    })
+}
+
+/// Folder and tags of the open note. Each opens its editor.
+priv fn draw_place(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    // Tags give way before the status does.
+    let (room, _h) = st.editor_size()
+    let most: u64 = if room > 900.0 { 3u64 } else if room > 720.0 { 1u64 } else { 0u64 }
+    let plain = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover) })
+    let named = st.meta.folder.len() > 0u64
+    v.row("folder", ui.Box { style: plain, w: .Hug, h: .fixed(24.0), align: .Center }, |mut v| {
+        v.on_click(Msg.Run { command: .MoveToFolder })
+        v.describe(0u8, "Move to folder")
+        pill(mut v, "pill", if named { st.meta.folder } else { "No folder" }, .Some(.Folder), if named { p.ink_soft } else { p.ink_faint }, ui.Color.clear())
+    })
+    if room < 560.0 && st.meta.tags.len() == 0u64 { return }
+    if room < 420.0 { return }
+    v.row("tags", ui.Box { style: plain, w: .Hug, h: .fixed(24.0), gap: 4.0, align: .Center }, |mut v| {
+        v.on_click(Msg.Run { command: .EditTags })
+        v.describe(0u8, "Edit tags")
+        let n = std.num.min<u64>(st.meta.tags.len(), most)
+        for i in 0u64..n {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| pill(mut v, "pill", "#${st.meta.tags[i]}", .None, p.ink_soft, p.hover))
+        }
+        if st.meta.tags.len() == 0u64 { pill(mut v, "none", "Add tags", .Some(.Tag), p.ink_faint, ui.Color.clear()) }
+        else if st.meta.tags.len() > n { pill(mut v, "more", "${st.meta.tags.len() - n} more", .None, p.ink_faint, ui.Color.clear()) }
+    })
+}
+
+/// Counts and save state, in words.
+priv fn draw_status(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let (room, _h) = st.editor_size()
+    if room > 540.0 {
+        let words = "${group_digits(st.words)} words"
+        let more = if room > 980.0 { "  ${group_digits(st.rope.line_count())} lines  ${size_text(st.rope.byte_len())}" } else { "" }
+        words.push(more)
+        word(mut v, "count", words, 11.5, ui.FACE_TABULAR_MONO, p.ink_faint)
+        v.spacer("gap", .fixed(8.0), .fixed(1.0))
+    }
+    let (text, dot) = status_text(st, p)
+    v.row("status", ui.Box { w: .Hug, h: .fixed(22.0), gap: 5.0, align: .Center }, |mut v| {
+        if dot == p.good { icon(mut v, "ok", .Check, 13.0, dot) } else { icon(mut v, "dot", .Dot, 12.0, dot) }
+        word(mut v, "text", text, 11.5, ui.FACE_MEDIUM, p.ink_soft)
+    })
+}
+
+/// What the status pill says, and the colour of its mark.
+pub fn status_text(st: AppState, p: Palette) -> (str, ui.Color) {
+    match st.index_state {
+        .Rebuilding => { return ("Rebuilding index", p.amber) },
+        .Indexing { done, total } => { return ("Indexing ${group_digits(done)} of ${group_digits(total)}", p.amber) },
+        _ => {},
+    }
+    match st.save_state {
+        .Clean => ("Up to date", p.good),
+        .Dirty { .. } => ("Editing", p.amber),
+        .Saving => ("Saving", p.amber),
+        .Saved { .. } => ("Saved", p.good),
+        .Error => ("Not saved", p.accent),
+    }
+}
+
+/// 1234567 as "1,234,567".
+pub fn group_digits(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_000u64 { return "$bytes B" }
+    if bytes < 1_000_000u64 { return "${bytes / 1_000u64} KB" }
+    "${bytes / 1_000_000u64}.${bytes / 100_000u64 % 10u64} MB"
+}
+
+// ---------------------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------------------
+
+/// Id of the node that takes pointer input for the page, relative to the root scope.
+priv fn draw_page(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(p.paper) })
+    let f: view EditorFrame = st.frame
+    let max = st.max_scroll()
+    v.stack("page", ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        v.describe(0u8, st.meta.title)
+        paint_page(st, mut v, p)
+        draw_images(st, mut v, p)
+        draw_marks(st, mut v, p)
+        if st.thumb_drag is .Some { draw_position(st, mut v, p) } else { draw_jumps(st, mut v, p) }
+    })
+    v.on_input(|move e| {
+        match e.kind {
+            .Down { button, clicks } => if button is .Left {
+                if max > 0.0 && e.x > f.view_w - SCROLLBAR_W { .Send(Msg.ScrollThumbDown { y: e.y }) }
+                else {
+                    match hit_control(st, e.x, e.y) {
+                        .Some(m) => .Send(m),
+                        .None => .Send(Msg.PointerDown { x: e.x, y: e.y, clicks, extend: e.mods.shift }),
+                    }
+                }
+            } else { .Take },
+            .Move => {
+                let over = max > 0.0 && e.x > f.view_w - SCROLLBAR_W
+                if st.thumb_drag is .Some { .Send(Msg.ScrollThumbDrag { y: e.y }) }
+                else if st.drag_from is .Some { .Send(Msg.PointerDrag { x: e.x, y: e.y }) }
+                else if over != st.thumb_hover { .Send(Msg.ScrollThumbHover { on: over }) }
+                else { .Pass }
+            },
+            .Up { .. } | .Cancel => .Send(if st.thumb_drag is .Some { Msg.ScrollThumbUp } else { Msg.PointerUp }),
+            .Leave => if st.thumb_hover { .Send(Msg.ScrollThumbHover { on: false }) } else { .Pass },
+            .Wheel { dy, precise, .. } => .Send(Msg.Scroll { dy: if precise { dy } else { dy * 3.0 } }),
+            _ => .Pass,
+        }
+    })
+}
+
+/// Buttons to the ends of a long note, in the margin beside the scrollbar. Each has a place of its
+/// own, so a second click never lands on the other one.
+priv fn draw_jumps(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let (up, down) = jump_buttons(st)
+    let f: view EditorFrame = st.frame
+    if up { jump_button(mut v, "jump top", .JumpToTop, f.view_w - 44.0, f.view_h - 78.0, p) }
+    if down { jump_button(mut v, "jump bottom", .JumpToBottom, f.view_w - 44.0, f.view_h - 44.0, p) }
+}
+
+priv fn jump_button(mut v: ui.View<Msg>, key: str, command: Command, x: f32, y: f32, p: Palette) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: box_at(x, y) }, |mut v| {
+        let st = v.style(ui.Style { hover_bg: .Some(p.well), pressed_bg: .Some(p.well), border_w: 1.0, border: .Some(p.hairline), ..fill_style(p.raised, 13.0) })
+        v.col("button", ui.Box { style: st, w: .fixed(26.0), h: .fixed(26.0), align: .Center, justify: .Center }, |mut v| {
+            v.on_click(Msg.Run { command })
+            v.describe(0u8, command.label())
+            icon(mut v, "icon", command.icon(), 14.0, p.ink_soft)
+        })
+    })
+}
+
+/// "Line 4,210 / 7,947" beside the thumb while it is held.
+priv fn draw_position(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let (top, size) = thumb_span(st, .Page)
+    let y = std.num.max<f32>(std.num.min<f32>(top + size / 2.0 - 14.0, st.frame.view_h - 34.0), 6.0)
+    v.row("position", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: y, right: SCROLLBAR_W + 4.0 } }, |mut v| {
+        let bar = v.style(ui.Style { shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: p.shadow, border_w: 1.0, border: .Some(p.hairline), ..fill_style(p.raised, 14.0) })
+        v.row("pill", ui.Box { style: bar, w: .Hug, h: .fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+            word(mut v, "text", position_text(st), 12.0, ui.FACE_TABULAR_MONO, p.ink)
+        })
+    })
+}
+
+pub fn position_text(st: AppState) -> str { "Line ${group_digits(scrubbed_line(st))} / ${group_digits(st.rope.line_count())}" }
+
+/// The row under a page-local y.
+priv fn row_at(f: EditorFrame, doc_y: f64) -> Option<u64> {
+    let (lo, hi) = (0u64, f.rows.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if f.rows[mid].y + f.rows[mid].height <= doc_y { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < f.rows.len() && doc_y >= f.rows[lo].y { .Some(lo) } else { .None }
+}
+
+/// Fold chevrons, fold badges and checkboxes, which take a click before the text does.
+pub fn hit_control(st: AppState, x: f32, y: f32) -> Option<Msg> {
+    let f: view EditorFrame = st.frame
+    let doc_y = y.to_f64() + st.scroll_y - PROSE_TOP
+    let .Some(i) = row_at(f, doc_y) else { return .None }
+    let r: view PlacedRow = f.rows[i]
+    let px = x - f.column_x
+    if r.heading > 0u8 && px > -40.0 && px < -8.0 { return .Some(Msg.ToggleFold { line: r.line }) }
+    if r.hidden_lines > 0u64 {
+        let (bx, _by, bw, _bh) = badge_rect(r)
+        if px >= bx && px <= bx + bw { return .Some(Msg.ToggleFold { line: r.line }) }
+    }
+    if checkbox_x(r) is .Some(cx) && px >= cx - 5.0 && px <= cx + 21.0 && (doc_y - r.y).to_f32() < r.segs[0u64].h {
+        return .Some(Msg.ToggleCheckbox { line: r.line })
+    }
+    .None
+}
+
+/// Left edge of a row's checkbox, if it has one. The box leans into the space its hidden dash left.
+priv fn checkbox_x(r: PlacedRow) -> Option<f32> {
+    for k in 0u64..r.segs[0u64].runs.len() {
+        if r.segs[0u64].runs[k].style is .Checkbox { .. } { return .Some(std.num.max<f32>(r.x_at(0u64, r.segs[0u64].runs[k].start) - 6.0, 0.0)) }
+    }
+    .None
+}
+
+/// The "24 lines" badge that follows a folded heading.
+priv fn badge_rect(r: PlacedRow) -> (f32, f32, f32, f32) {
+    let s = r.segs.len() - 1u64
+    let label = badge_text(r.hidden_lines)
+    let w = (label.len() - 2u64).to_f32() * 6.0 + 14.0
+    (r.x_at(s, r.segs[s].end) + 12.0, r.segs[s].y + (r.segs[s].h - 21.0) / 2.0, w, 21.0)
+}
+
+priv fn badge_text(n: u64) -> str {
+    if n == 1u64 { "⋯ 1 line" } else { "⋯ ${group_digits(n)} lines" }
+}
+
+priv fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: c, radius })
+}
+
+/// Draws `text` with its capitals centred `mid` points down, whatever its size, so runs of
+/// different sizes share a baseline.
+priv fn ink_text(mut v: ui.View<Msg>, text: str, x: f32, y: f32, h: f32, size: f32, face: u8, base: f32, c: ui.Color) {
+    // Cap height is close to 0.705 em in SF: shift smaller text down to the base run's baseline.
+    let drop = (base - size) * 0.3525
+    let _ = v.paint_text(text, ui.PaintText {
+        // Generous width: the text was measured, so it must never be cut.
+        at: ui.Rect.new(x, y + drop, 100_000.0, h),
+        color: c,
+        font: ui.Font.sized(size, face),
+        trim_cap: true,
+    })
+}
+
+/// Everything flat on the page, back to front.
+priv fn paint_page(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let f: view EditorFrame = st.frame
+    let (cx, cw) = (f.column_x, f.column_w)
+    let top = PROSE_TOP - st.scroll_y
+    let sel = st.selection.ordered()
+    let (first, end) = f.on_screen(st.scroll_y)
+    // The margin rule, as on a legal pad. Fold chevrons sit to its left.
+    fill(mut v, cx - 14.0, 0.0, 1.0, f.view_h, p.margin_rule, 0.0)
+    // Code cards span runs of rows, so one card covers a whole block, from where it starts above
+    // the window if need be.
+    let i = first
+    while i > 0u64 && i < f.rows.len() && (f.rows[i - 1u64].in_code || f.rows[i - 1u64].is_fence) { i -= 1u64 }
+    while i < end {
+        if f.rows[i].in_code || f.rows[i].is_fence {
+            let j = i + 1u64
+            while j < f.rows.len() && (f.rows[j].in_code || (f.rows[j].is_fence && f.rows[j - 1u64].in_code) || (f.rows[j].is_fence && f.rows[j - 1u64].is_fence && j == i + 1u64)) {
+                if f.rows[j].is_fence { j += 1u64; break }
+                j += 1u64
+            }
+            let y0 = (f.rows[i].y + top).to_f32()
+            let y1 = (f.rows[j - 1u64].y + f.rows[j - 1u64].height + top).to_f32()
+            fill(mut v, cx, y0, cw, y1 - y0, p.code, 9.0)
+            i = j
+        } else { i += 1u64 }
+    }
+    for i in first..end {
+        let r: view PlacedRow = f.rows[i]
+        let y = (r.y + top).to_f32()
+        if r.is_quote { fill(mut v, cx, y, 3.0, r.height.to_f32(), p.accent.with_alpha(0.55), 1.5) }
+        if r.is_rule && !r.marks { fill(mut v, cx, y + r.height.to_f32() / 2.0, cw, 1.0, p.hairline, 0.0) }
+        if r.hidden_lines > 0u64 {
+            let (bx, by, bw, bh) = badge_rect(r)
+            fill(mut v, cx + bx, y + by, bw, bh, p.accent_wash, 10.5)
+        }
+        for s in 0u64..r.segs.len() {
+            let seg: view PlacedSeg = r.segs[s]
+            let sy = y + seg.y
+            for k in 0u64..seg.runs.len() {
+                let run = seg.runs[k]
+                if run.hidden { continue }
+                let x0 = cx + r.x_at(s, run.start)
+                let w = r.x_at(s, run.end) - r.x_at(s, run.start)
+                if run.style is .InlineCode { fill(mut v, x0 - 1.5, sy + (seg.h - 20.0) / 2.0, w + 3.0, 20.0, p.code, 4.0) }
+                match run.hit {
+                    .Plain => {},
+                    .Found => fill(mut v, x0 - 1.0, sy + 2.0, w + 2.0, seg.h - 4.0, p.found, 4.0),
+                    .Current => fill(mut v, x0 - 2.0, sy + 1.0, w + 4.0, seg.h - 2.0, p.found_active, 5.0),
+                }
+            }
+            paint_selection(st, mut v, p, r, s, cx, sy, sel)
+        }
+        paint_checkbox(mut v, p, r, cx, y)
+        paint_bullet(mut v, p, r, cx, y)
+    }
+    if st.focus is .Editor && st.caret_on && sel.start == sel.end { paint_caret(st, mut v, p, top) }
+    paint_thumb(st, mut v, p)
+    for i in first..end {
+        let r: view PlacedRow = f.rows[i]
+        paint_row_text(mut v, p, r, cx, (r.y + top).to_f32())
+    }
+    if st.preedit.len() > 0u64 { paint_preedit(st, mut v, p, top) }
+}
+
+priv fn paint_selection(st: AppState, mut v: ui.View<Msg>, p: Palette, r: PlacedRow, s: u64, cx: f32, sy: f32, sel: bloodnote.types.ByteRange) {
+    let seg: view PlacedSeg = r.segs[s]
+    let (a, b) = (r.byte_start + seg.start, r.byte_start + seg.end)
+    if sel.start == sel.end || sel.end < a || sel.start > b { return }
+    // The current match already has its own colour.
+    if st.overlay is .InNoteFind && st.match_index is .Some { return }
+    let from = if sel.start > a { sel.start - r.byte_start } else { seg.start }
+    let to = if sel.end < b { sel.end - r.byte_start } else { seg.end }
+    let x0 = r.x_at(s, from)
+    let last = s + 1u64 == r.segs.len()
+    // A selected line break shows as a short tail.
+    let tail: f32 = if last && sel.end > b { 7.0 } else { 0.0 }
+    let w = r.x_at(s, to) - x0 + tail
+    if w > 0.0 { fill(mut v, cx + x0, sy, w, seg.h, p.selection, 2.0) }
+}
+
+priv fn paint_checkbox(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y: f32) {
+    let .Some(x) = checkbox_x(r) else { return }
+    let on = is_checked(r)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(cx + x, y + r.segs[0u64].y + (r.segs[0u64].h - 16.0) / 2.0, 16.0, 16.0),
+        fill: if on { p.accent } else { p.raised },
+        radius: 5.0,
+        border_w: if on { 0.0 } else { 1.5 },
+        border_color: p.ink_faint,
+    })
+}
+
+priv fn is_checked(r: PlacedRow) -> bool {
+    for k in 0u64..r.segs[0u64].runs.len() {
+        if r.segs[0u64].runs[k].style is .Checkbox { checked } { return checked }
+    }
+    false
+}
+
+/// A round bullet for "-", "*" and "+". Checklists show only their box.
+priv fn paint_bullet(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y: f32) {
+    let .Some(k) = bullet_run(r) else { return }
+    let x = r.x_at(0u64, r.segs[0u64].runs[k].start)
+    fill(mut v, cx + x + 1.5, y + r.segs[0u64].y + r.segs[0u64].h / 2.0 - 2.5, 5.0, 5.0, p.accent, 2.5)
+}
+
+priv fn bullet_run(r: PlacedRow) -> Option<u64> {
+    if checkbox_x(r) is .Some { return .None }
+    for k in 0u64..r.segs[0u64].runs.len() {
+        let run = r.segs[0u64].runs[k]
+        if run.style is .ListMarker && !is_digit(r.text.byte(run.start)) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Where the caret is on the page, for painting and for input method windows.
+pub fn caret_on_page(st: AppState) -> Option<ui.Rect> {
+    let .Some(c) = st.frame.caret_rect(st.line_of(st.selection.caret), st.selection.caret) else { return .None }
+    .Some(ui.Rect.new(st.frame.column_x + c.x, (c.y + PROSE_TOP - st.scroll_y).to_f32(), c.w, c.h))
+}
+
+priv fn paint_caret(st: AppState, mut v: ui.View<Msg>, p: Palette, top: f64) {
+    let .Some(c) = caret_on_page(st) else { return }
+    fill(mut v, c.x - 1.0, c.y, 2.0, c.h, p.accent, 1.0)
+}
+
+priv fn paint_preedit(st: AppState, mut v: ui.View<Msg>, p: Palette, top: f64) {
+    let .Some(c) = caret_on_page(st) else { return }
+    ink_text(mut v, st.preedit, c.x + 1.0, c.y, c.h, BODY_PT, ui.FACE_REGULAR, BODY_PT, p.accent)
+}
+
+priv fn paint_thumb(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    if st.max_scroll() <= 0.0 { return }
+    let (top, size) = thumb_span(st, .Page)
+    let (w, ink) = thumb_look(st.thumb_drag is .Some, st.thumb_hover)
+    // It widens around its own centre line.
+    fill(mut v, st.frame.view_w - 6.5 - w / 2.0, top, w, size, p.ink.with_alpha(ink), w / 2.0)
+}
+
+/// Width and strength of a scrollbar thumb: slim until the pointer is near, firm while held.
+pub fn thumb_look(held: bool, hover: bool) -> (f32, f32) {
+    if held { (7.0, 0.55) } else if hover { (7.0, 0.40) } else { (5.0, 0.22) }
+}
+
+priv fn paint_row_text(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y: f32) {
+    let mono = r.in_code || r.is_fence
+    let base = if r.heading > 0u8 { heading_pt(r.heading) } else if mono { CODE_PT } else { BODY_PT }
+    let bullet = bullet_run(r)
+    let done = is_checked(r)
+    let has_box = checkbox_x(r) is .Some
+    for s in 0u64..r.segs.len() {
+        for k in 0u64..r.segs[s].runs.len() {
+            let run = r.segs[s].runs[k]
+            if run.hidden || run.end <= run.start { continue }
+            if run.style is .Checkbox { .. } { continue }
+            if run.style is .ListMarker && s == 0u64 && (has_box || bullet == .Some(k)) { continue }
+            let (size, face) = run_font(run.style, r.heading, mono)
+            let ink = if run.hit is .Current { p.on_found_active } else { run_ink(p, run.style, r, done) }
+            ink_text(mut v, r.text[run.start..run.end], cx + r.x_at(s, run.start), y + r.segs[s].y, r.segs[s].h, size, face, base, ink)
+        }
+    }
+    if r.hidden_lines > 0u64 {
+        let (bx, by, _bw, bh) = badge_rect(r)
+        ink_text(mut v, badge_text(r.hidden_lines), cx + bx + 8.0, y + by, bh, 11.5, ui.FACE_MEDIUM, 11.5, p.accent)
+    }
+}
+
+priv fn run_ink(p: Palette, style: bloodnote.layout.RunStyle, r: PlacedRow, done: bool) -> ui.Color {
+    match style {
+        .Heading { level } => if level >= 5u8 { p.ink_soft } else { p.ink },
+        .InlineCode | .CodeBlock => p.code_ink,
+        .Blockquote => p.ink_soft,
+        .ListMarker => p.accent,
+        .Link => p.accent,
+        .ImageTag | .HorizontalRule | .SyntaxDim => p.ink_faint,
+        .Plain | .Bold | .Italic | .BoldItalic => if done { p.ink_faint } else { p.ink },
+        .Checkbox { .. } => p.ink_faint,
+    }
+}
+
+/// Chevrons and ticks: strokes, which rects and text cannot draw.
+priv fn draw_marks(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let f: view EditorFrame = st.frame
+    let top = PROSE_TOP - st.scroll_y
+    let here = st.outline.active_heading_for_line(st.line_of(st.selection.caret))
+    let active: u64 = match here { .Some(i) => st.outline.headings()[i].line, .None => std.u64.MAX }
+    let (first, end) = f.on_screen(st.scroll_y)
+    v.canvas_static("marks", ui.Size { w: f.view_w, h: f.view_h }, |mut c| {
+        for i in first..end {
+            let r: view PlacedRow = f.rows[i]
+            let y = (r.y + top).to_f32()
+            if r.heading > 0u8 {
+                let folded = r.hidden_lines > 0u64
+                let ink = if folded || r.line == active { p.accent } else { p.ink_faint.with_alpha(0.7) }
+                paint_icon(mut c, if folded { .ChevronRight } else { .ChevronDown }, f.column_x - 35.0, y + r.segs[0u64].y + (r.segs[0u64].h - 14.0) / 2.0, 14.0, ink)
+            }
+            if checkbox_x(r) is .Some(x) && is_checked(r) {
+                paint_icon(mut c, .Check, f.column_x + x + 2.0, y + r.segs[0u64].y + (r.segs[0u64].h - 12.0) / 2.0, 12.0, p.on_accent)
+            }
+        }
+    })
+    v.decorative()
+}
+
+/// Inline images, or a quiet card that holds their place while the worker decodes them.
+priv fn draw_images(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let f: view EditorFrame = st.frame
+    let top = PROSE_TOP - st.scroll_y
+    let (first, end) = f.on_screen(st.scroll_y)
+    for i in first..end {
+        let r: view PlacedRow = f.rows[i]
+        if r.image is .Some(img) {
+            let y = (r.y + top).to_f32() + r.image_y
+            if y + r.image_h < 0.0 || y > f.view_h { continue }
+            v.stack_at("image", r.line, ui.Box { w: .Fill, h: .Fill, pad: box_at(f.column_x, y) }, |mut v| {
+                draw_image(st, mut v, p, img.alt, img.rel_path, r.image_w, r.image_h)
+            })
+        }
+    }
+}
+
+priv fn draw_image(st: AppState, mut v: ui.View<Msg>, p: Palette, alt: str, rel_path: str, w: f32, h: f32) {
+    let slot = st.images.lookup(asset_hash(rel_path))
+    if slot is .Some(s) && s.id is .Some(id) {
+        let style = v.style(ui.Style { radius: 10.0 })
+        v.image_styled("pixels", ui.Size { w, h }, id, style)
+        v.describe(0u8, alt)
+        return
+    }
+    let failed = slot is .Some(s) && s.state is .Failed
+    let card = v.style(ui.Style { border_w: 1.0, border: .Some(p.hairline), ..fill_style(p.code, 10.0) })
+    v.col("card", ui.Box { style: card, w: .fixed(w), h: .fixed(h), gap: 8.0, align: .Center, justify: .Center }, |mut v| {
+        icon(mut v, "icon", if failed { .Warning } else { .Image }, 26.0, p.ink_faint)
+        word(mut v, "text", if failed { "This image could not be read" } else if alt.len() > 0u64 { alt } else { "Loading image" }, 12.5, ui.FACE_REGULAR, p.ink_faint)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Outline
+// ---------------------------------------------------------------------------
+
+pub fn draw_outline(st: AppState, mut v: ui.View<Msg>) {
+    let p = palette(st.mode)
+    let bg = v.style(ui.Style { bg: .Some(p.list), clip_children: true })
+    v.row("outline", ui.Box { style: bg, w: .fixed(OUTLINE_W), h: .Fill }, |mut v| {
+        let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+        v.rect("edge", ui.Box { style: edge, w: .fixed(1.0), h: .Fill })
+        v.col("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.row("head", ui.Box { w: .Fill, h: .fixed(TOOLBAR_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+                line(mut v, "title", "Outline", 13.0, ui.FACE_SEMIBOLD, p.ink, 20.0)
+                word(mut v, "count", group_digits(st.outline.len()), 11.5, ui.FACE_TABULAR_MONO, p.ink_faint)
+            })
+            draw_outline_rows(st, mut v, p)
+        })
+    })
+}
+
+priv fn draw_outline_rows(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    if st.outline.is_empty() {
+        v.col("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 4.0) }, |mut v| {
+            line(mut v, "a", "Start a line with # to add", 12.5, ui.FACE_REGULAR, p.ink_faint, 19.0)
+            line(mut v, "b", "a heading here.", 12.5, ui.FACE_REGULAR, p.ink_faint, 19.0)
+        })
+        return
+    }
+    let room = outline_room(st)
+    let w = bloodnote.layout.compute_virtual_list(st.outline.len(), OUTLINE_ROW_H, st.outline_scroll, room, 4u64)
+    let active = st.outline.active_heading_for_line(reading_line(st))
+    let clip = v.style(ui.Style { clip_children: true })
+    // Indent from the shallowest level in use.
+    let heads = st.outline.headings()
+    let base: u64 = 6u64
+    for i in w.start_idx..w.end_idx { base = std.num.min<u64>(base, heads[i].level.to_u64()) }
+    v.stack("rows", ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        for i in w.start_idx..w.end_idx {
+            let y = (i.to_f64() * OUTLINE_ROW_H - st.outline_scroll).to_f32()
+            if y < 0.0 { continue }
+            if y > room.to_f32() { break }
+            let on = active == .Some(i)
+            let depth = (heads[i].level.to_u64() - base).to_f32()
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y, right: 8.0 } }, |mut v| {
+                let row = v.style(ghost_style(p, 6.0))
+                v.row("row", ui.Box { style: row, w: .Fill, h: .fixed(OUTLINE_ROW_H.to_f32()), gap: 7.0, align: .Center, pad: ui.Insets { left: 6.0 + depth * 13.0, right: 6.0 } }, |mut v| {
+                    v.on_click(Msg.JumpToLine { line: heads[i].line })
+                    v.describe(0u8, heads[i].title)
+                    let tick = v.style(fill_style(if on { p.accent } else { ui.Color.clear() }, 1.0))
+                    v.rect("tick", ui.Box { style: tick, w: .fixed(2.0), h: .fixed(14.0) })
+                    let title: view str = if heads[i].title.len() > 0u64 { heads[i].title } else { "Untitled section" }
+                    line(mut v, "title", title, 12.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { p.accent } else if depth == 0.0 { p.ink } else { p.ink_soft }, 18.0)
+                })
+            })
+        }
+    })
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, precise, .. } => .Send(Msg.ScrollOutline { dy: if precise { dy } else { dy * 3.0 } }),
+        _ => .Pass,
+    })
+}
+
+/// The line being read: the caret while it is on screen, otherwise the top of the page.
+pub fn reading_line(st: AppState) -> u64 {
+    let caret = st.line_of(st.selection.caret)
+    if st.frame.caret_rect(caret, st.selection.caret) is .Some(c) {
+        let y = c.y + PROSE_TOP - st.scroll_y
+        if y >= 0.0 && y < st.frame.view_h.to_f64() { return caret }
+    }
+    st.anchor.0
+}
+
+// ---------------------------------------------------------------------------
+// Empty state
+// ---------------------------------------------------------------------------
+
+priv fn draw_empty(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, pad: ui.Insets { bottom: 40.0 } }, |mut v| {
+        if !st.library_ready || st.opening.len() > 0u64 { return }
+        mark(mut v, "mark", 76.0, p)
+        v.spacer("a", .fixed(1.0), .fixed(20.0))
+        word(mut v, "name", APP_NAME, 24.0, ui.FACE_BOLD, p.ink)
+        v.spacer("b", .fixed(1.0), .fixed(6.0))
+        word(mut v, "line", TAGLINE, 15.0, ui.FACE_REGULAR, p.ink_soft)
+        v.spacer("c", .fixed(1.0), .fixed(26.0))
+        v.col("hints", ui.Box { w: .fixed(260.0), h: .Hug, gap: 2.0 }, |mut v| {
+            for c in [Command.NewNote, Command.SwitchNote, Command.SearchNotes] { hint(mut v, p, c.label(), c.keys(), Msg.Run { command: c }) }
+            hint(mut v, p, "See every command", "⌘ K", Msg.Open { overlay: .CommandPalette })
+        })
+    })
+}
+
+priv fn hint(mut v: ui.View<Msg>, p: Palette, label: str, keys: str, move msg: Msg) {
+    let st = v.style(ghost_style(p, 8.0))
+    v.row(label, ui.Box { style: st, w: .Fill, h: .fixed(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        line(mut v, "label", label, 13.5, ui.FACE_REGULAR, p.ink, 20.0)
+        keycaps(mut v, "keys", keys, p)
+    })
+}

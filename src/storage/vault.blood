@@ -1,0 +1,547 @@
+namespace bloodnote.storage
+
+pub struct AutosaveController {
+    pub dirty: bool,
+    pub dirty_since_ms: i64,
+    pub last_saved_ms: i64,
+    pub debounce_ms: i64,
+}
+
+pub fn AutosaveController.new(debounce_ms: i64) -> AutosaveController {
+    AutosaveController {
+        dirty: false,
+        dirty_since_ms: 0i64,
+        last_saved_ms: 0i64,
+        debounce_ms: if debounce_ms < 0i64 { 0i64 } else { debounce_ms },
+    }
+}
+
+pub fn AutosaveController.mark_dirty(mut a: AutosaveController, now_ms: i64) {
+    if !a.dirty {
+        a.dirty = true
+        a.dirty_since_ms = now_ms
+    }
+}
+
+pub fn AutosaveController.should_flush(a: AutosaveController, now_ms: i64) -> bool {
+    a.dirty && (now_ms - a.dirty_since_ms >= a.debounce_ms)
+}
+
+pub fn AutosaveController.mark_saved(mut a: AutosaveController, now_ms: i64) {
+    a.dirty = false
+    a.dirty_since_ms = 0i64
+    a.last_saved_ms = now_ms
+}
+
+pub fn AutosaveController.save_state(a: AutosaveController) -> bloodnote.types.SaveState {
+    if a.dirty {
+        bloodnote.types.SaveState.Dirty { pending_since_ms: a.dirty_since_ms }
+    } else if a.last_saved_ms > 0i64 {
+        bloodnote.types.SaveState.Saved { at_ms: a.last_saved_ms }
+    } else {
+        bloodnote.types.SaveState.Clean
+    }
+}
+
+priv fn vlt_owned_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let out: str = std.text.with_capacity(end - start)
+    out.push(s[start..end])
+    out
+}
+
+priv fn vlt_join_path(dir: str, child: str) -> str {
+    let dlen = dir.len()
+    if dlen == 0u64 { return child.clone() }
+    if child.len() == 0u64 { return dir.clone() }
+    let trimmed = if dlen > 1u64 && dir.byte(dlen - 1u64) == 0x2Fu8 {
+        vlt_owned_slice(dir, 0u64, dlen - 1u64)
+    } else {
+        dir.clone()
+    }
+    if trimmed == "/" {
+        let out = "/"
+        std.text.push(mut out, child)
+        out
+    } else {
+        let out = trimmed
+        std.text.push(mut out, "/")
+        std.text.push(mut out, child)
+        out
+    }
+}
+
+priv fn vlt_count_lines(body: str) -> u64 {
+    let count: u64 = 1u64
+    let i: u64 = 0u64
+    let len = body.len()
+    while i < len {
+        if body.byte(i) == 0x0Au8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn vlt_is_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8
+}
+
+priv fn vlt_owned_bytes_slice(bytes: [u8], start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    match (try std.text.from_utf8_slice(bytes[start..end])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn vlt_trim_line_end_bytes(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && vlt_is_ws(bytes[a]) { a += 1u64 }
+    while b > a && vlt_is_ws(bytes[b - 1u64]) { b -= 1u64 }
+    (a, b)
+}
+
+priv fn vlt_is_fence_marker_bytes(bytes: [u8], start: u64, end: u64) -> Option<u8> {
+    let (a, b) = vlt_trim_line_end_bytes(bytes, start, end)
+    if b - a < 3u64 { return .None }
+    let ch = bytes[a]
+    if ch != 0x60u8 && ch != 0x7Eu8 { return .None } // '`' or '~'
+    if bytes[a + 1u64] == ch && bytes[a + 2u64] == ch {
+        .Some(ch)
+    } else {
+        .None
+    }
+}
+
+priv fn vlt_extract_atx_heading_bytes(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    let a = start
+    let b = end
+    while a < b && bytes[a] == 0x20u8 && (a - start) < 3u64 {
+        a += 1u64
+    }
+    let hashes: u64 = 0u64
+    while a < b && bytes[a] == 0x23u8 { // '#'
+        hashes += 1u64
+        a += 1u64
+    }
+    if hashes < 1u64 || hashes > 6u64 { return .None }
+    if a < b && bytes[a] != 0x20u8 && bytes[a] != 0x09u8 { return .None }
+    while a < b && (bytes[a] == 0x20u8 || bytes[a] == 0x09u8) {
+        a += 1u64
+    }
+    while b > a && vlt_is_ws(bytes[b - 1u64]) {
+        b -= 1u64
+    }
+    // Strip optional closing ATX hashes preceded by whitespace.
+    let close_end = b
+    while close_end > a && bytes[close_end - 1u64] == 0x23u8 {
+        close_end -= 1u64
+    }
+    if close_end < b && (close_end == a || bytes[close_end - 1u64] == 0x20u8 || bytes[close_end - 1u64] == 0x09u8) {
+        b = close_end
+        while b > a && vlt_is_ws(bytes[b - 1u64]) {
+            b -= 1u64
+        }
+    }
+    if b <= a { return .None }
+    .Some(vlt_owned_bytes_slice(bytes, a, b))
+}
+
+priv fn vlt_is_fence_marker(s: str, start: u64, end: u64) -> Option<u8> {
+    vlt_is_fence_marker_bytes(s, start, end)
+}
+
+priv fn vlt_extract_atx_heading(s: str, start: u64, end: u64) -> Option<str> {
+    vlt_extract_atx_heading_bytes(s, start, end)
+}
+
+priv struct HeadingScanState {
+    priv in_fence: bool,
+    priv fence_ch: u8,
+    priv skipping_line: bool,
+}
+
+priv fn vlt_process_heading_line_bytes(
+    line: [u8],
+    mut state: HeadingScanState,
+    mut out: str,
+) {
+    let n = line.len
+    if n == 0u64 { return }
+    match vlt_is_fence_marker_bytes(line, 0u64, n) {
+        .Some(ch) => {
+            if !state.in_fence {
+                state.in_fence = true
+                state.fence_ch = ch
+            } else if ch == state.fence_ch {
+                state.in_fence = false
+                state.fence_ch = 0u8
+            }
+        }
+        .None => {
+            if !state.in_fence {
+                if vlt_extract_atx_heading_bytes(line, 0u64, n) is .Some(h) {
+                    if out.len() > 0u64 {
+                        std.text.push(mut out, "\n")
+                    }
+                    std.text.push(mut out, h)
+                }
+            }
+        }
+    }
+}
+
+/// Ensures `<vault_dir>`, `notes/`, `assets/`, and `.bloodnote/` directories exist.
+pub fn ensure_vault_layout(vault_dir: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let notes_dir = vlt_join_path(vault_dir, "notes")
+    let assets_dir = vlt_join_path(vault_dir, "assets")
+    let meta_dir = vlt_join_path(vault_dir, ".bloodnote")
+    try { std.sys.Fs.make_dir_all(vault_dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+    try { std.sys.Fs.make_dir_all(notes_dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+    try { std.sys.Fs.make_dir_all(assets_dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+    try { std.sys.Fs.make_dir_all(meta_dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+}
+
+/// Returns the canonical Markdown file path for a note ID inside a vault.
+pub fn note_path_for(vault_dir: str, note_id: str) -> str {
+    let notes_dir = vlt_join_path(vault_dir, "notes")
+    vlt_join_path(notes_dir, "$note_id.md")
+}
+
+/// Returns the path to the rebuildable SQLite index database inside a vault.
+pub fn index_db_path(vault_dir: str) -> str {
+    let meta_dir = vlt_join_path(vault_dir, ".bloodnote")
+    vlt_join_path(meta_dir, "index.sqlite")
+}
+
+/// Extracts newline-separated ATX heading titles from Markdown body text, skipping fenced code blocks.
+pub fn extract_headings_text(body: str) -> str {
+    let out = ""
+    let len = body.len()
+    let pos: u64 = 0u64
+    let in_fence = false
+    let fence_ch: u8 = 0u8
+    while pos < len {
+        let line_end = pos
+        while line_end < len && body.byte(line_end) != 0x0Au8 {
+            line_end += 1u64
+        }
+        match vlt_is_fence_marker(body, pos, line_end) {
+            .Some(ch) => {
+                if !in_fence {
+                    in_fence = true
+                    fence_ch = ch
+                } else if ch == fence_ch {
+                    in_fence = false
+                    fence_ch = 0u8
+                }
+            }
+            .None => {
+                if !in_fence {
+                    if vlt_extract_atx_heading(body, pos, line_end) is .Some(h) {
+                        if out.len() > 0u64 {
+                            std.text.push(mut out, "\n")
+                        }
+                        std.text.push(mut out, h)
+                    }
+                }
+            }
+        }
+        pos = if line_end < len { line_end + 1u64 } else { len }
+    }
+    out
+}
+
+/// Extracts newline-separated ATX heading titles directly from a `Rope` by streaming leaf
+/// chunks via `Rope.for_each_chunk`, skipping fenced code blocks without materializing a flat `str`.
+pub fn extract_headings_text_from_rope(rope: bloodnote.rope.Rope) -> str {
+    let out = ""
+    let carry = std.bytes.Bytes.new()
+    let state = HeadingScanState {
+        in_fence: false,
+        fence_ch: 0u8,
+        skipping_line: false,
+    }
+    rope.for_each_chunk(|_chunk_byte: u64, _chunk_line: u64, chunk: view str| -> bool {
+        let bytes: [u8] = chunk
+        let clen = bytes.len
+        let pos: u64 = 0u64
+        while pos < clen {
+            let nl = std.bytes.find_byte(bytes, pos, clen, 10u8)
+            if state.skipping_line {
+                if nl < clen {
+                    state.skipping_line = false
+                    pos = nl + 1u64
+                    continue
+                }
+                break
+            }
+            if carry.len() > 0u64 {
+                if nl >= clen {
+                    carry.push_bytes(bytes[pos..clen])
+                    break
+                }
+                carry.push_bytes(bytes[pos..nl])
+                vlt_process_heading_line_bytes(carry.view_of(), mut state, mut out)
+                carry.clear()
+                pos = nl + 1u64
+                continue
+            }
+            let b = bytes[pos]
+            let may_match: bool = if state.in_fence {
+                b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == state.fence_ch
+            } else {
+                b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x23u8 || b == 0x60u8 || b == 0x7Eu8
+            }
+            if !may_match {
+                if nl >= clen {
+                    state.skipping_line = true
+                    break
+                }
+                pos = nl + 1u64
+                continue
+            }
+            if nl >= clen {
+                carry.push_bytes(bytes[pos..clen])
+                break
+            }
+            vlt_process_heading_line_bytes(bytes[pos..nl], mut state, mut out)
+            pos = nl + 1u64
+        }
+        true
+    })
+    if !state.skipping_line && carry.len() > 0u64 {
+        vlt_process_heading_line_bytes(carry.view_of(), mut state, mut out)
+    }
+    out
+}
+
+/// Persists a note atomically as Markdown with YAML-like frontmatter and returns updated metadata.
+pub fn save_note(
+    vault_dir: str,
+    meta: bloodnote.types.NoteMeta,
+    body: str,
+) -> bloodnote.types.NoteMeta needs { std.sys.Fs, std.sys.Clock } fails { bloodnote.types.NoteError } {
+    ensure_vault_layout(vault_dir)?
+    let now = bloodnote.effects.wall_ms()
+    let target_path = if meta.path.len() > 0u64 {
+        meta.path.clone()
+    } else {
+        note_path_for(vault_dir, meta.id)
+    }
+    let created = if meta.created_at == 0i64 { now } else { meta.created_at }
+    let derived_pair = extract_title_and_excerpt(body, meta.title)
+    let out_title = if meta.title.len() > 0u64 { meta.title.clone() } else { derived_pair.0 }
+    let out_excerpt = if meta.excerpt.len() > 0u64 { meta.excerpt.clone() } else { derived_pair.1 }
+    let out_meta = bloodnote.types.NoteMeta {
+        id: meta.id.clone(),
+        title: out_title,
+        folder: meta.folder.clone(),
+        tags: meta.tags.clone(),
+        created_at: created,
+        updated_at: now,
+        pinned: meta.pinned,
+        byte_len: body.len(),
+        line_count: vlt_count_lines(body),
+        excerpt: out_excerpt,
+        path: target_path,
+    }
+    let content = format_note_file(out_meta, body)
+    write_note_text_atomic(out_meta.path, content)?
+    out_meta
+}
+
+/// Persists a note backed by a `Rope` atomically in a single allocated output buffer without
+/// calling `rope.to_string()`. Missing `title`/`excerpt` are derived solely from the first
+/// `<= 2048` bytes of the rope clamped to a UTF-8 character boundary.
+pub fn save_note_rope(
+    vault_dir: str,
+    meta: bloodnote.types.NoteMeta,
+    rope: bloodnote.rope.Rope,
+) -> bloodnote.types.NoteMeta needs { std.sys.Fs, std.sys.Clock } fails { bloodnote.types.NoteError } {
+    ensure_vault_layout(vault_dir)?
+    let now = bloodnote.effects.wall_ms()
+    let target_path = if meta.path.len() > 0u64 {
+        meta.path.clone()
+    } else {
+        note_path_for(vault_dir, meta.id)
+    }
+    let created = if meta.created_at == 0i64 { now } else { meta.created_at }
+    let need_title = meta.title.len() == 0u64
+    let need_excerpt = meta.excerpt.len() == 0u64
+    let out_title = meta.title.clone()
+    let out_excerpt = meta.excerpt.clone()
+    if need_title || need_excerpt {
+        let total = rope.byte_len()
+        let preview_end: u64 = if total > 2048u64 { 2048u64 } else { total }
+        while preview_end > 0u64 && !rope.is_char_boundary(preview_end) {
+            preview_end -= 1u64
+        }
+        let preview = rope.slice(0u64, preview_end)?
+        let derived_pair = extract_title_and_excerpt(preview, meta.title)
+        if need_title {
+            out_title = derived_pair.0
+        }
+        if need_excerpt {
+            out_excerpt = derived_pair.1
+        }
+    }
+    let out_meta = bloodnote.types.NoteMeta {
+        id: meta.id.clone(),
+        title: out_title,
+        folder: meta.folder.clone(),
+        tags: meta.tags.clone(),
+        created_at: created,
+        updated_at: now,
+        pinned: meta.pinned,
+        byte_len: rope.byte_len(),
+        line_count: rope.line_count(),
+        excerpt: out_excerpt,
+        path: target_path,
+    }
+    let header = format_frontmatter_header(out_meta)
+    let buf = std.bytes.Bytes.with_capacity(header.len() + rope.byte_len())
+    buf.push_str(header)
+    rope.push_bytes_into(mut buf)
+    write_note_atomic(out_meta.path, buf.view_of())?
+    out_meta
+}
+
+priv fn vlt_remove_best_effort(path: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    if exists {
+        try { std.sys.Fs.remove(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    }
+}
+
+/// Removes a note's Markdown file and any atomic sidecars (`.tmp`, `.bak`) if present.
+pub fn delete_note_file(vault_dir: str, note_id: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let path = note_path_for(vault_dir, note_id)
+    vlt_remove_best_effort(path)?
+    vlt_remove_best_effort("$path.tmp")?
+    vlt_remove_best_effort("$path.bak")?
+}
+
+/// Reads a note from disk, validates UTF-8, and parses its frontmatter and body.
+pub fn load_note_raw(path: str) -> (bloodnote.types.NoteMeta, str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    let raw = match (try std.text.from_utf8_slice(bytes.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail bloodnote.types.NoteError.InvalidUtf8 { offset: 0u64 },
+    }
+    let pair = parse_frontmatter(raw, path)
+    let meta = pair.0
+    let body = pair.1
+    let resolved_path = if meta.path.len() > 0u64 { meta.path } else { path.clone() }
+    let fixed_meta = bloodnote.types.NoteMeta {
+        id: meta.id,
+        title: meta.title,
+        folder: meta.folder,
+        tags: meta.tags,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+        pinned: meta.pinned,
+        byte_len: body.len(),
+        line_count: vlt_count_lines(body),
+        excerpt: meta.excerpt,
+        path: resolved_path,
+    }
+    (fixed_meta, body)
+}
+
+/// Reads a note from disk directly into a `Rope` with zero redundant full-body copies.
+pub fn load_note_rope(path: str) -> (bloodnote.types.NoteMeta, bloodnote.rope.Rope) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    let view = bytes.view_of()
+    let (meta, body_start) = parse_frontmatter_bytes(view, path)
+    let rope = bloodnote.rope.Rope.from_bytes(view[body_start..view.len])?
+    let resolved_path = if meta.path.len() > 0u64 { meta.path } else { path.clone() }
+    let fixed_meta = bloodnote.types.NoteMeta {
+        id: meta.id,
+        title: meta.title,
+        folder: meta.folder,
+        tags: meta.tags,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+        pinned: meta.pinned,
+        byte_len: rope.byte_len(),
+        line_count: rope.line_count(),
+        excerpt: meta.excerpt,
+        path: resolved_path,
+    }
+    (fixed_meta, move rope)
+}
+
+priv fn vlt_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && std.text.cmp(xs[j - 1u64], key) == .Greater {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn vlt_scan_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail bloodnote.effects.io_err(e) }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        let name = entry.name
+        if name == ".bloodnote" || name == ".git" || name == "assets" {
+            i += 1u64
+            continue
+        }
+        let full = vlt_join_path(dir, name)
+        match entry.kind {
+            .Dir => vlt_scan_dir(full, mut out)?,
+            .File => {
+                if std.text.ends_with(name, ".md") {
+                    out.push(full)
+                }
+            }
+            _ => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Recursively scans `<vault_dir>` for `.md` files (excluding `.bloodnote`, `.git`, and `assets`)
+/// and returns paths sorted lexicographically.
+pub fn scan_vault_markdown_files(vault_dir: str) -> Vec<str> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let out: Vec<str> = []
+    vlt_scan_dir(vault_dir, mut out)?
+    vlt_sort_strings(mut out)
+    out
+}
+
+/// Rebuilds the entire SQLite/FTS5 index from Markdown files on disk.
+/// Returns the number of indexed notes.
+pub fn rebuild_index_from_disk(vault_dir: str) -> u64 needs { std.sys.Fs, sql.Db } fails { bloodnote.types.NoteError } {
+    init_index_schema()?
+    clear_index()?
+    let files = scan_vault_markdown_files(vault_dir)?
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < files.len() {
+        let path = files[i].clone()
+        let pair = load_note_raw(path)?
+        let meta = pair.0
+        let body = pair.1
+        let headings = extract_headings_text(body)
+        upsert_note_index(meta, headings, body)?
+        count += 1u64
+        i += 1u64
+    }
+    count
+}

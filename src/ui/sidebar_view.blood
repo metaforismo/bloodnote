@@ -1,0 +1,326 @@
+/// The two rails left of the editor: folders and tags, then the note list.
+namespace bloodnote.ui
+
+// ---------------------------------------------------------------------------
+// Folders and tags
+// ---------------------------------------------------------------------------
+
+pub fn draw_rail(st: AppState, mut v: ui.View<Msg>) {
+    let p = palette(st.mode)
+    let bg = v.style(ui.Style { bg: .Some(p.rail), clip_children: true })
+    v.col("rail", ui.Box { style: bg, w: .fixed(RAIL_W), h: .Fill }, |mut v| {
+        // The traffic lights own the title bar strip.
+        v.spacer("lights", .Fill, .fixed(LIGHTS_H))
+        v.row("brand", ui.Box { w: .Fill, h: .fixed(BRAND_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+            mark(mut v, "mark", 22.0, p)
+            line(mut v, "name", APP_NAME, 15.0, ui.FACE_BOLD, p.ink, 20.0)
+        })
+        v.spacer("gap", .Fill, .fixed(RAIL_GAP_H))
+        draw_scopes(st, mut v, p)
+        draw_utility(st, mut v, p)
+    })
+}
+
+/// Rows are placed by the same arithmetic the reducer scrolls with, and only visible ones exist.
+priv fn draw_scopes(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let room = rail_room(st)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("scopes", ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        for i in 0u64..rail_len(st) {
+            let y = rail_row_top(st, i) - st.rail_scroll
+            let head = rail_head(st, i)
+            let head_y = y - RAIL_HEAD_H + 13.0
+            if head.len() > 0u64 && head_y >= 0.0 && head_y < room + 13.0 {
+                v.stack_at("head", i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, top: head_y.to_f32() } }, |mut v| {
+                    line(mut v, "text", head, 11.5, ui.FACE_SEMIBOLD, p.ink_faint, 16.0)
+                })
+            }
+            if y >= 0.0 && y < room {
+                let scope = rail_scope(st, i)
+                let count = match scope {
+                    .All => st.notes.len(),
+                    .Pinned => st.pinned_count,
+                    .Folder { .. } => st.folders[i - 2u64].count,
+                    .Tag { .. } => st.tags[i - 2u64 - st.folders.len()].count,
+                }
+                draw_scope(st, mut v, p, i, scope, count, y.to_f32())
+            }
+        }
+    })
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, precise, .. } => .Send(Msg.ScrollRail { dy: if precise { dy } else { dy * 3.0 } }),
+        _ => .Pass,
+    })
+}
+
+priv fn draw_scope(st: AppState, mut v: ui.View<Msg>, p: Palette, ix: u64, scope: Scope, count: u64, y: f32) {
+    let on = st.scope == scope
+    let focused = on && st.focus is .Sidebar
+    let (kind, label): (IconKind, str) = match scope {
+        .All => (.Notes, "All notes"),
+        .Pinned => (.Pin, "Pinned"),
+        .Folder { name } => (.Folder, if name.len() > 0u64 { name.clone() } else { "No folder" }),
+        .Tag { name } => (.Tag, "#$name"),
+    }
+    v.stack_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y, right: 8.0 } }, |mut v| {
+        let base = ghost_style(p, 7.0)
+        let target = st.drop_target is .Some(over) && over == scope
+        // A card let go here lands in this row.
+        let landing = ui.Style { bg: .Some(p.accent_wash), border_w: 1.5, border: .Some(p.accent.with_alpha(0.7)), ..base }
+        let row = v.style(if target { landing } else if focused { ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent), ..base } } else if on { ui.Style { bg: .Some(p.pressed), ..base } } else { base })
+        let solid = focused && !target
+        let ink = if solid { p.on_accent } else { p.ink }
+        let soft = if solid { p.on_accent } else if on || target { p.accent } else { p.ink_soft }
+        v.row("row", ui.Box { style: row, w: .Fill, h: .fixed((RAIL_ROW_H - 2.0).to_f32()), gap: 8.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }, |mut v| {
+            v.on_click(Msg.ShowScope { scope: scope.clone() })
+            v.describe(0u8, label)
+            if scope is .Tag { .. } {
+                let chip = v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), ..fill_style(if focused { ui.Color.clear() } else { p.hover }, 6.0) })
+                v.row("chip", ui.Box { style: chip, w: .Hug, h: .fixed(21.0), align: .Center, max_w: 140.0 }, |mut v| {
+                    word(mut v, "text", label, 12.5, ui.FACE_MEDIUM, if focused { p.on_accent } else if on { p.accent } else { p.ink_soft })
+                })
+                v.spacer("fill", .Fill, .fixed(1.0))
+            } else {
+                icon(mut v, "icon", kind, 16.0, soft)
+                line(mut v, "text", label, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink, 18.0)
+            }
+            word(mut v, "count", group_digits(count), 11.5, ui.FACE_TABULAR_MONO, if solid { p.on_accent } else { p.ink_faint })
+        })
+    })
+}
+
+/// Vault status, theme and index controls.
+priv fn draw_utility(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect("rule", ui.Box { style: edge, w: .Fill, h: .fixed(1.0) })
+    v.row("utility", ui.Box { w: .Fill, h: .fixed(UTILITY_H), gap: 2.0, align: .Center, pad: ui.Insets { left: 16.0, right: 8.0 } }, |mut v| {
+        v.col("vault", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            line(mut v, "name", st.vault_name, 12.5, ui.FACE_MEDIUM, p.ink, 16.0)
+            line(mut v, "state", index_text(st), 11.0, ui.FACE_REGULAR, p.ink_faint, 14.0)
+        })
+        icon_button(mut v, "rebuild", "Rebuild search index", .Rebuild, false, p, Msg.Run { command: .RebuildIndex })
+        icon_button(mut v, "theme", if st.mode is .Light { "Use dark theme" } else { "Use light theme" }, if st.mode is .Light { .Moon } else { .Sun }, false, p, Msg.Run { command: .ToggleTheme })
+    })
+}
+
+pub fn index_text(st: AppState) -> str {
+    match st.index_state {
+        .Idle => if st.library_ready { "Vault open" } else { "Opening vault" },
+        .Indexing { done, total } => "Indexing ${group_digits(done)} of ${group_digits(total)}",
+        .Rebuilding => "Rebuilding index",
+        .Ready { note_count } => if note_count == 1u64 { "1 note indexed" } else { "${group_digits(note_count)} notes indexed" },
+        .Error => "Index needs a rebuild",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Note list
+// ---------------------------------------------------------------------------
+
+pub fn draw_list(st: AppState, mut v: ui.View<Msg>) {
+    let p = palette(st.mode)
+    let bg = v.style(ui.Style { bg: .Some(p.list), clip_children: true })
+    v.row("list", ui.Box { style: bg, w: .fixed(LIST_W), h: .Fill }, |mut v| {
+        v.col("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            let left: f32 = if st.show_rail { 16.0 } else { LIGHTS_W }
+            v.row("head", ui.Box { w: .Fill, h: .fixed(TOOLBAR_H), gap: 2.0, align: .Center, pad: ui.Insets { left: left - SORT_PAD, right: 10.0 } }, |mut v| {
+                v.col("title", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    v.row("name", ui.Box { w: .Fill, h: .fixed(18.0), pad: ui.Insets { left: SORT_PAD } }, |mut v| {
+                        line(mut v, "text", scope_title(st.scope), 14.0, ui.FACE_BOLD, p.ink, 18.0)
+                    })
+                    draw_sort(st, mut v, p)
+                })
+                icon_button(mut v, "search", "Search all notes", .Search, false, p, Msg.Open { overlay: .GlobalSearch })
+                icon_button(mut v, "new", "New note", .Plus, false, p, Msg.Run { command: .NewNote })
+            })
+            let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+            v.rect("rule", ui.Box { style: edge, w: .Fill, h: .fixed(1.0) })
+            if st.shown.len() == 0u64 { draw_no_notes(st, mut v, p) } else { draw_cards(st, mut v, p) }
+        })
+        let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+        v.rect("edge", ui.Box { style: edge, w: .fixed(1.0), h: .Fill })
+    })
+}
+
+pub fn scope_title(scope: Scope) -> str {
+    match scope {
+        .All => "All notes",
+        .Pinned => "Pinned",
+        .Folder { name } => if name.len() > 0u64 { name.clone() } else { "No folder" },
+        .Tag { name } => "#$name",
+    }
+}
+
+/// Room around the sort control's label. The header moves left by as much, so its text stays in line.
+pub const SORT_PAD: f32 = 6.0
+
+/// "499 notes · Newest", which opens the sort menu.
+priv fn draw_sort(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let base = ghost_style(p, 5.0)
+    let style = v.style(if st.sort_menu { ui.Style { bg: .Some(p.pressed), ..base } } else { base })
+    v.row("sort", ui.Box { style, w: .Hug, h: .fixed(18.0), gap: 3.0, align: .Center, pad: ui.Insets.xy(SORT_PAD, 0.0) }, |mut v| {
+        v.on_click(Msg.ToggleSortMenu)
+        v.describe(0u8, "Sort notes")
+        word(mut v, "text", sort_text(st.shown.len(), st.sort), 11.0, ui.FACE_REGULAR, p.ink_faint)
+        icon(mut v, "more", .ChevronDown, 9.0, p.ink_faint)
+    })
+}
+
+pub fn sort_text(n: u64, sort: NoteSort) -> str {
+    let count = if n == 1u64 { "1 note" } else { "${group_digits(n)} notes" }
+    "$count · ${sort.label()}"
+}
+
+priv fn draw_no_notes(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    v.col("none", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(18.0, 22.0) }, |mut v| {
+        if !st.library_ready { line(mut v, "wait", "Opening your vault", 13.0, ui.FACE_REGULAR, p.ink_faint, 18.0); return }
+        line(mut v, "text", if st.scope is .Pinned { "Pin a note to keep it here." } else { "Nothing here yet." }, 13.0, ui.FACE_REGULAR, p.ink_soft, 18.0)
+        let fillp = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent.with_alpha(0.9)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("new", ui.Box { style: fillp, w: .Hug, h: .fixed(30.0), align: .Center }, |mut v| {
+            v.on_click(Msg.Run { command: .NewNote })
+            word(mut v, "text", "New note", 13.0, ui.FACE_SEMIBOLD, p.on_accent)
+        })
+    })
+}
+
+/// The virtualized cards: only the rows on screen and a small overscan exist.
+priv fn draw_cards(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let room = list_room(st)
+    let w = bloodnote.layout.compute_virtual_list(st.shown.len(), NOTE_ROW_H, st.list_scroll, room, bloodnote.layout.SIDEBAR_OVERSCAN)
+    let clip = v.style(ui.Style { clip_children: true })
+    let current: view str = if st.opening.len() > 0u64 { st.opening } else { st.meta.id }
+    v.stack("cards", ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        for i in w.start_idx..w.end_idx {
+            let y = (i.to_f64() * NOTE_ROW_H - st.list_scroll).to_f32() + 8.0
+            if y < 0.0 { continue }
+            if y > room.to_f32() { break }
+            // The key is the slot, so scrolling reuses nodes instead of making new ones.
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y, right: 8.0 } }, |mut v| {
+                let m: view bloodnote.types.NoteMeta = st.notes[st.shown[i]]
+                draw_card(st, mut v, p, m, m.id == current)
+            })
+        }
+        if list_max(st) > 0.0 { draw_list_bar(st, mut v, p) }
+    })
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
+        _ => .Pass,
+    })
+}
+
+/// The list's scrollbar: a strip over the cards' right edge that takes the pointer.
+priv fn draw_list_bar(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let held = st.list_thumb_drag is .Some
+    let (top, size) = thumb_span(st, .List)
+    let (w, ink) = thumb_look(held, st.list_thumb_hover)
+    v.stack("bar", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: LIST_W - 1.0 - SCROLLBAR_W } }, |mut v| {
+        v.stack("track", ui.Box { w: .fixed(SCROLLBAR_W), h: .fixed(list_room(st).to_f32()) }, |mut v| {
+            v.stack("thumb", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: SCROLLBAR_W - 5.5 - w / 2.0, top } }, |mut v| {
+                let thumb = v.style(fill_style(p.ink.with_alpha(ink), w / 2.0))
+                v.rect("bar", ui.Box { style: thumb, w: .fixed(w), h: .fixed(size) })
+            })
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(Msg.ScrollThumbDown { y: e.y, bar: .List }) } else { .Take },
+            .Move => if held { .Send(Msg.ScrollThumbDrag { y: e.y, bar: .List }) }
+                else if !st.list_thumb_hover { .Send(Msg.ScrollThumbHover { on: true, bar: .List }) }
+                else { .Pass },
+            .Up { .. } | .Cancel => .Send(Msg.ScrollThumbUp),
+            .Leave => if st.list_thumb_hover { .Send(Msg.ScrollThumbHover { on: false, bar: .List }) } else { .Pass },
+            .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
+            _ => .Pass,
+        })
+    })
+}
+
+priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, m: bloodnote.types.NoteMeta, on: bool) {
+    let focused = on && st.focus is .NoteList
+    let base = ghost_style(p, 10.0)
+    let held = st.card_drag is .Some(d) && d.note_id == m.id
+    let lifted = held && st.card_drag is .Some(d) && d.active
+    let quiet: Option<ui.Color> = if on && focused { .Some(p.accent_wash) } else if on || held { .Some(p.pressed) } else { .None }
+    // The menu belongs to the card it was opened on, so that one is outlined.
+    let asked = st.context_menu is .Some(c) && c.note_id == m.id
+    let card = v.style(ui.Style {
+        bg: quiet, hover_bg: if quiet is .Some { quiet } else { base.hover_bg }, opacity: if lifted { 0.5 } else { 1.0 },
+        border_w: if asked { 1.5 } else { 0.0 }, border: if asked { .Some(p.accent.with_alpha(0.7)) } else { .None }, ..base
+    })
+    v.col("card", ui.Box { style: card, w: .Fill, h: .fixed((NOTE_ROW_H - 4.0).to_f32()), pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 7.0 } }, |mut v| {
+        v.on_click(Msg.SelectNote { id: m.id.clone() })
+        let title = note_title(m)
+        v.describe(0u8, title)
+        v.row("top", ui.Box { w: .Fill, h: .fixed(19.0), gap: 5.0, align: .Center }, |mut v| {
+            if m.pinned { icon(mut v, "pin", .PinFilled, 13.0, p.amber_text) }
+            line(mut v, "title", title, 13.5, ui.FACE_SEMIBOLD, if focused { p.accent } else { p.ink }, 19.0)
+            word(mut v, "when", when_text(if st.sort is .Created { m.created_at } else { m.updated_at }, st.now_ms), 11.0, ui.FACE_REGULAR, p.ink_faint)
+        })
+        let body = v.style(ink_style(12.0, ui.FACE_REGULAR, p.ink_soft))
+        let excerpt = tidy_excerpt(m.excerpt)
+        // Two lines of excerpt.
+        v.text_box("excerpt", if excerpt.len() > 0u64 { excerpt } else { "No text yet" }, .Fill, .fixed(32.0), body)
+        v.row("foot", ui.Box { w: .Fill, h: .fixed(20.0), gap: 8.0, align: .Center }, |mut v| {
+            if m.folder.len() > 0u64 {
+                icon(mut v, "folder", .Folder, 12.0, p.ink_faint)
+                word(mut v, "folder name", m.folder, 11.0, ui.FACE_MEDIUM, p.ink_faint)
+            }
+            if m.tags.len() > 0u64 { word(mut v, "tag", "#${m.tags[0u64]}", 11.0, ui.FACE_MEDIUM, p.ink_faint) }
+            v.spacer("fill", .Fill, .fixed(1.0))
+            // Only unusually long notes say how long they are.
+            if m.line_count >= 1_000u64 { word(mut v, "size", "${short_count(m.line_count)} lines, ${size_text(m.byte_len)}", 11.0, ui.FACE_MEDIUM, p.amber_text) }
+        })
+    })
+    // A press holds the pointer until it is let go, so a drag is followed anywhere in the window.
+    // The click message above stays for assistive technology.
+    let dragging = st.card_drag is .Some
+    v.on_input(|move e| {
+        let (x, y) = (e.rect.x + e.x, e.rect.y + e.y)
+        match e.kind {
+            .Down { button, .. } => if button is .Right || (button is .Left && e.mods.ctrl) { .Send(Msg.OpenCardMenu { id: m.id.clone(), x, y }) }
+                else if button is .Left { .Send(Msg.CardDown { id: m.id.clone(), x, y }) }
+                else { .Take },
+            .Move => if dragging { .Send(Msg.CardMove { x, y }) } else { .Pass },
+            .Up { .. } => if dragging { .Send(Msg.CardUp { x, y }) } else { .Take },
+            .Cancel => if dragging { .Send(Msg.CardCancel) } else { .Pass },
+            _ => .Pass,
+        }
+    })
+}
+
+pub fn short_count(n: u64) -> str {
+    if n >= 10_000u64 { "${n / 1_000u64}k" } else { group_digits(n) }
+}
+
+/// "Now", "12 min", "3 h", "Yesterday", "4 days", then a date.
+pub fn when_text(at_ms: i64, now_ms: i64) -> str {
+    let s = (now_ms - at_ms) / 1_000i64
+    if s < 60i64 { return "Now" }
+    if s < 3_600i64 { return "${s / 60i64} min" }
+    if s < 86_400i64 { return "${s / 3_600i64} h" }
+    if s < 172_800i64 { return "Yesterday" }
+    if s < 604_800i64 { return "${s / 86_400i64} days" }
+    let dt = std.time.at_offset(std.time.Timestamp { ns: at_ms * 1_000_000i64 }, 0i64)
+    std.time.format_civil(dt, if s < 31_536_000i64 { "%d %b" } else { "%b %Y" })
+}
+
+/// An excerpt without image paths, which are long hashes, or a leading list dash.
+pub fn tidy_excerpt(text: str) -> str {
+    let out = ""
+    let i: u64 = if std.text.starts_with(text, "- ") { 2u64 } else { 0u64 }
+    while i < text.len() {
+        if text.byte(i) == 33u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 91u8 {
+            // Skip "![", keep the description, drop "](...)", even when the excerpt cuts it short.
+            let close = i + 2u64
+            while close < text.len() && text.byte(close) != 93u8 { close += 1u64 }
+            out.push(text[i + 2u64..close])
+            i = close
+            while i < text.len() && text.byte(i) != 41u8 { i += 1u64 }
+            if i < text.len() { i += 1u64 }
+            continue
+        }
+        let next = i + 1u64
+        while next < text.len() && is_continuation(text.byte(next)) { next += 1u64 }
+        out.push(text[i..next])
+        i = next
+    }
+    out
+}

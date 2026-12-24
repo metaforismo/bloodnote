@@ -1,0 +1,1235 @@
+namespace bloodnote.rope
+
+// ---------------------------------------------------------------------------
+// Oracle and error-assertion helpers
+// ---------------------------------------------------------------------------
+
+priv fn oracle_line_count(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 1u64
+    for i: u64 in 0u64..b.len {
+        if b[i] == 10u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn oracle_newline_count(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0u64
+    for i: u64 in 0u64..b.len {
+        if b[i] == 10u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn oracle_byte_to_line(s: str, byte_offset: u64) -> u64 {
+    let b: [u8] = s
+    let lim: u64 = if byte_offset < b.len { byte_offset } else { b.len }
+    let line: u64 = 0u64
+    for i: u64 in 0u64..lim {
+        if b[i] == 10u8 {
+            line = line + 1u64
+        }
+    }
+    line
+}
+
+priv fn oracle_line_byte_range(s: str, target_line: u64) -> bloodnote.types.ByteRange {
+    let b: [u8] = s
+    let line: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while line < target_line && i < b.len {
+        if b[i] == 10u8 {
+            line = line + 1u64
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let end: u64 = start
+    while end < b.len && b[end] != 10u8 {
+        end = end + 1u64
+    }
+    bloodnote.types.ByteRange { start, end }
+}
+
+priv fn oracle_owned_slice(s: str, start: u64, end: u64) -> str {
+    let out: str = std.text.with_capacity(end - start)
+    out.push(s[start..end])
+    out
+}
+
+priv fn oracle_line_text(s: str, target_line: u64) -> str {
+    let br: bloodnote.types.ByteRange = oracle_line_byte_range(s, target_line)
+    oracle_owned_slice(s, br.start, br.end)
+}
+
+priv fn oracle_line_text_with_newline(s: str, target_line: u64) -> str {
+    let br: bloodnote.types.ByteRange = oracle_line_byte_range(s, target_line)
+    let end: u64 = if br.end < s.len() && s.byte(br.end) == 10u8 {
+        br.end + 1u64
+    } else {
+        br.end
+    }
+    oracle_owned_slice(s, br.start, end)
+}
+
+priv fn oracle_insert(s: str, byte_offset: u64, text: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + text.len())
+    out.push(s[0u64..byte_offset])
+    out.push(text)
+    out.push(s[byte_offset..s.len()])
+    out
+}
+
+priv fn oracle_delete(s: str, start: u64, end: u64) -> (str, str) {
+    let deleted: str = oracle_owned_slice(s, start, end)
+    let out: str = std.text.with_capacity(s.len() - (end - start))
+    out.push(s[0u64..start])
+    out.push(s[end..s.len()])
+    (out, deleted)
+}
+
+priv fn oracle_replace(s: str, start: u64, end: u64, text: str) -> (str, str) {
+    let deleted: str = oracle_owned_slice(s, start, end)
+    let out: str = std.text.with_capacity(s.len() - (end - start) + text.len())
+    out.push(s[0u64..start])
+    out.push(text)
+    out.push(s[end..s.len()])
+    (out, deleted)
+}
+
+priv fn pop_str(mut stack: Vec<str>) -> Option<str> {
+    if stack.len() == 0u64 {
+        return .None
+    }
+    try {
+        .Some(stack.pop()?)
+    } catch {
+        std.NotFound => .None,
+    }
+}
+
+priv fn verify_matches_oracle(r: Rope, oracle: str) -> bool {
+    if r.to_string() != oracle { return false }
+    if r.byte_len() != oracle.len() { return false }
+    if r.char_count() != std.text.char_count(oracle) { return false }
+    if r.line_count() != oracle_line_count(oracle) { return false }
+    if r.newline_count() != oracle_newline_count(oracle) { return false }
+    if r.is_empty() != (oracle.len() == 0u64) { return false }
+    r.check_invariants()
+}
+
+priv fn build_multi_leaf_text(lines: u64) -> str {
+    let out: str = std.text.with_capacity(lines * 64u64)
+    for i: u64 in 0u64..lines {
+        out.push("line ")
+        std.text.push_u64(mut out, i)
+        out.push(": alpha beta gamma delta — città caffè 日本語 🚀\n")
+    }
+    out
+}
+
+priv fn build_large_chunk(kind: u64, target_len: u64) -> str {
+    let unit: str = match kind % 4u64 {
+        0u64 => "abcdef0123456789\n",
+        1u64 => "perché così più già è\n",
+        2u64 => "日本語ノート編集\n",
+        _ => "🚀🔥📝 alpha beta\n",
+    }
+    let out: str = std.text.with_capacity(target_len + unit.len())
+    while out.len() < target_len {
+        out.push(unit)
+    }
+    out
+}
+
+priv fn sample_utf8_token(kind: u64) -> str {
+    match kind {
+        0u64 => "a",
+        1u64 => " ",
+        2u64 => "\n",
+        3u64 => "\n\n",
+        4u64 => "à",
+        5u64 => "èéìòù",
+        6u64 => "città",
+        7u64 => "日",
+        8u64 => "日本語",
+        9u64 => "🚀",
+        10u64 => "🔥📝",
+        11u64 => "alpha\nbeta",
+        12u64 => "",
+        13u64 => "perché così più\n🚀日本語\n",
+        _ => "xyz",
+    }
+}
+
+priv fn check_bytes_equal(bytes: [u8], text: str) -> bool {
+    let expected: [u8] = text
+    if bytes.len != expected.len { return false }
+    for i: u64 in 0u64..bytes.len {
+        if bytes[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn expect_invalid_utf8_from_bytes(bytes: [u8]) -> bool {
+    try {
+        let _r: Rope = Rope.from_bytes(bytes)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidUtf8 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_utf8_insert(mut r: Rope, offset: u64, text: str) -> bool {
+    try {
+        Rope.insert(mut r, offset, text)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidUtf8 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_utf8_delete(mut r: Rope, start: u64, end: u64) -> bool {
+    try {
+        let _d: str = Rope.delete(mut r, start, end)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidUtf8 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_utf8_replace(mut r: Rope, start: u64, end: u64, text: str) -> bool {
+    try {
+        let _d: str = Rope.replace(mut r, start, end, text)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidUtf8 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_utf8_slice(r: Rope, start: u64, end: u64) -> bool {
+    try {
+        let _s: str = Rope.slice(r, start, end)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidUtf8 { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_insert(mut r: Rope, offset: u64, text: str) -> bool {
+    try {
+        Rope.insert(mut r, offset, text)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_delete(mut r: Rope, start: u64, end: u64) -> bool {
+    try {
+        let _d: str = Rope.delete(mut r, start, end)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_replace(mut r: Rope, start: u64, end: u64, text: str) -> bool {
+    try {
+        let _d: str = Rope.replace(mut r, start, end, text)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_slice(r: Rope, start: u64, end: u64) -> bool {
+    try {
+        let _s: str = Rope.slice(r, start, end)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_line_to_byte(r: Rope, line: u64) -> bool {
+    try {
+        let _b: u64 = Rope.line_to_byte(r, line)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_line_byte_range(r: Rope, line: u64) -> bool {
+    try {
+        let _br: bloodnote.types.ByteRange = Rope.line_byte_range(r, line)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_line_text(r: Rope, line: u64) -> bool {
+    try {
+        let _s: str = Rope.line_text(r, line)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_line_text_nl(r: Rope, line: u64) -> bool {
+    try {
+        let _s: str = Rope.line_text_with_newline(r, line)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expect_invalid_range_byte_to_line(r: Rope, byte_offset: u64) -> bool {
+    try {
+        let _l: u64 = Rope.byte_to_line(r, byte_offset)?
+        false
+    } catch {
+        bloodnote.types.NoteError.InvalidRange { .. } => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: Empty, single-chunk, multi-chunk, UTF-8, errors, lines, chunks
+// ---------------------------------------------------------------------------
+
+test "rope empty invariants and basic operations" {
+    let r: Rope = Rope.new()
+    assert r.is_empty()
+    assert r.byte_len() == 0u64
+    assert r.char_count() == 0u64
+    assert r.line_count() == 1u64
+    assert r.newline_count() == 0u64
+    assert r.height() == 0u64
+    assert r.to_string() == ""
+    assert r.is_char_boundary(0u64)
+    assert !r.is_char_boundary(1u64)
+    assert r.check_invariants()
+
+    let r2: Rope = Rope.from_str("")
+    assert verify_matches_oracle(r2, "")
+
+    let empty_bytes: [u8] = ""
+    let res_from_bytes: Result<Rope, bloodnote.types.NoteError> = try { Rope.from_bytes(empty_bytes)? }
+    match res_from_bytes {
+        .Ok(rb) => assert verify_matches_oracle(rb, ""),
+        .Err(_) => assert false,
+    }
+
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        assert r.line_to_byte(0u64)? == 0u64
+        assert r.byte_to_line(0u64)? == 0u64
+        let br: bloodnote.types.ByteRange = r.line_byte_range(0u64)?
+        assert br.start == 0u64 && br.end == 0u64
+        assert r.line_text(0u64)? == ""
+        assert r.line_text_with_newline(0u64)? == ""
+        assert r.slice(0u64, 0u64)? == ""
+        let deleted: str = Rope.delete(mut r, 0u64, 0u64)?
+        assert deleted == ""
+        Rope.insert(mut r, 0u64, "hello")?
+        assert r.to_string() == "hello"
+        assert !r.is_empty()
+        assert r.check_invariants()
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.push_bytes_into(mut out)
+    assert check_bytes_equal(out.view_of(), "hello")
+}
+
+test "rope single chunk insert delete replace and from_bytes" {
+    let sample: str = "hello world\nsecond line\nthird"
+    let r: Rope = Rope.from_str(sample)
+    assert verify_matches_oracle(r, sample)
+
+    let raw: [u8] = sample
+    let r_bytes: Result<Rope, bloodnote.types.NoteError> = try { Rope.from_bytes(raw)? }
+    match r_bytes {
+        .Ok(rb) => assert verify_matches_oracle(rb, sample),
+        .Err(_) => assert false,
+    }
+
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        Rope.insert(mut r, 0u64, ">> ")?
+        assert r.to_string() == ">> hello world\nsecond line\nthird"
+
+        Rope.insert(mut r, r.byte_len(), "!")?
+        assert r.to_string() == ">> hello world\nsecond line\nthird!"
+
+        let d: str = Rope.delete(mut r, 3u64, 9u64)?
+        assert d == "hello "
+        assert r.to_string() == ">> world\nsecond line\nthird!"
+
+        let prev: str = Rope.replace(mut r, 3u64, 8u64, "bloodnote")?
+        assert prev == "world"
+        assert r.to_string() == ">> bloodnote\nsecond line\nthird!"
+        assert r.check_invariants()
+        assert r.slice(3u64, 12u64)? == "bloodnote"
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        r.push_bytes_into(mut out)
+        assert check_bytes_equal(out.view_of(), ">> bloodnote\nsecond line\nthird!")
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "rope multi-chunk btree splits and merges above 64kb" {
+    let text: str = build_multi_leaf_text(1400u64)
+    assert text.len() > 65_536u64
+
+    let r: Rope = Rope.from_str(text)
+    assert verify_matches_oracle(r, text)
+    assert r.leaf_count() > 16u64
+    assert r.height() >= 1u64
+
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        // Insert across the middle of the multi-level tree.
+        let mid_raw: u64 = text.len() / 2u64
+        let mid: u64 = std.text.floor_char_boundary(text, mid_raw)
+        let insert_block: str = build_large_chunk(1u64, 5000u64)
+        Rope.insert(mut r, mid, insert_block)?
+        let oracle: str = oracle_insert(text, mid, insert_block)
+        assert verify_matches_oracle(r, oracle)
+
+        // Delete a large span crossing many leaves to exercise merge/rebalance.
+        let del_start: u64 = std.text.floor_char_boundary(oracle, 8000u64)
+        let del_end: u64 = std.text.floor_char_boundary(oracle, oracle.len() - 4000u64)
+        let (expected_after, expected_del) = oracle_delete(oracle, del_start, del_end)
+        let got_del: str = Rope.delete(mut r, del_start, del_end)?
+        assert got_del == expected_del
+        assert verify_matches_oracle(r, expected_after)
+
+        // Delete almost everything down to a single chunk.
+        let rem_end: u64 = std.text.floor_char_boundary(expected_after, expected_after.len())
+        let tail_keep: u64 = std.text.floor_char_boundary(expected_after, expected_after.len() - 100u64)
+        let (final_oracle, _d2) = oracle_delete(expected_after, 0u64, tail_keep)
+        let _got2: str = Rope.delete(mut r, 0u64, tail_keep)?
+        assert verify_matches_oracle(r, final_oracle)
+        assert r.slice(0u64, r.byte_len())? == final_oracle
+        assert rem_end == expected_after.len()
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "rope multi-chunk incremental inserts across boundaries" {
+    let r: Rope = Rope.new()
+    let oracle: str = ""
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        for i: u64 in 0u64..40u64 {
+            let chunk: str = build_large_chunk(i, 600u64)
+            let off: u64 = if i % 3u64 == 0u64 {
+                0u64
+            } else if i % 3u64 == 1u64 {
+                oracle.len()
+            } else {
+                std.text.floor_char_boundary(oracle, oracle.len() / 2u64)
+            }
+            Rope.insert(mut r, off, chunk)?
+            oracle = oracle_insert(oracle, off, chunk)
+            assert r.check_invariants()
+            assert r.byte_len() == oracle.len()
+            assert r.line_count() == oracle_line_count(oracle)
+        }
+        assert oracle.len() > 20_000u64
+        assert verify_matches_oracle(r, oracle)
+        assert r.leaf_count() > 1u64
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "rope utf8 italian accents cjk and 4-byte emoji" {
+    let sample: str = "àèéìòù\n日本語テスト\n🚀🔥📝\n"
+    let r: Rope = Rope.from_str(sample)
+    assert verify_matches_oracle(r, sample)
+
+    // Verify is_char_boundary matches std.text.is_char_boundary at every byte.
+    for i: u64 in 0u64..(sample.len() + 2u64) {
+        let want: bool = std.text.is_char_boundary(sample, i)
+        assert r.is_char_boundary(i) == want
+    }
+
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        // Line 0: "àèéìòù" (12 bytes + '\n' at 12)
+        assert r.line_text(0u64)? == "àèéìòù"
+        assert r.line_text_with_newline(0u64)? == "àèéìòù\n"
+        // Line 1: "日本語テスト" (18 bytes)
+        assert r.line_text(1u64)? == "日本語テスト"
+        assert r.line_to_byte(1u64)? == 13u64
+        // Line 2: "🚀🔥📝" (12 bytes)
+        assert r.line_text(2u64)? == "🚀🔥📝"
+        assert r.line_to_byte(2u64)? == 32u64
+        // Line 3: trailing empty line after '\n'
+        assert r.line_text(3u64)? == ""
+        assert r.line_count() == 4u64
+
+        // Slice strictly around 4-byte emoji "🔥" at byte 36..40.
+        assert r.slice(36u64, 40u64)? == "🔥"
+        // Replace 3-byte CJK "本" at byte 16..19 with Italian "caffè".
+        let replaced: str = Rope.replace(mut r, 16u64, 19u64, "caffè")?
+        assert replaced == "本"
+        assert r.line_text(1u64)? == "日caffè語テスト"
+        assert r.check_invariants()
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "rope rejects invalid utf8 bytes and mid-scalar boundaries" {
+    // Raw invalid UTF-8 byte sequences.
+    let bad1: [u8; 2] = [0xffu8, 0xfeu8]
+    assert expect_invalid_utf8_from_bytes(bad1)
+    let bad2: [u8; 2] = [0xe6u8, 0x97u8]
+    assert expect_invalid_utf8_from_bytes(bad2)
+    let bad3: [u8; 3] = [0xf0u8, 0x9fu8, 0x9au8]
+    assert expect_invalid_utf8_from_bytes(bad3)
+
+    // "à" (0..2), "日" (2..5), "🚀" (5..9)
+    let sample: str = "à日🚀"
+    let r: Rope = Rope.from_str(sample)
+
+    assert !r.is_char_boundary(1u64)
+    assert !r.is_char_boundary(3u64)
+    assert !r.is_char_boundary(4u64)
+    assert !r.is_char_boundary(6u64)
+    assert !r.is_char_boundary(7u64)
+    assert !r.is_char_boundary(8u64)
+
+    assert expect_invalid_utf8_insert(mut r, 1u64, "x")
+    assert expect_invalid_utf8_insert(mut r, 3u64, "x")
+    assert expect_invalid_utf8_insert(mut r, 7u64, "x")
+
+    assert expect_invalid_utf8_delete(mut r, 1u64, 5u64)
+    assert expect_invalid_utf8_delete(mut r, 0u64, 4u64)
+    assert expect_invalid_utf8_delete(mut r, 6u64, 8u64)
+
+    assert expect_invalid_utf8_replace(mut r, 1u64, 5u64, "ok")
+    assert expect_invalid_utf8_replace(mut r, 2u64, 7u64, "ok")
+
+    assert expect_invalid_utf8_slice(r, 1u64, 9u64)
+    assert expect_invalid_utf8_slice(r, 0u64, 6u64)
+
+    // Failed operations must leave the rope intact.
+    assert verify_matches_oracle(r, sample)
+}
+
+test "rope rejects out-of-range offsets and line indices" {
+    let sample: str = "one\ntwo\nthree"
+    let r: Rope = Rope.from_str(sample)
+    let len: u64 = r.byte_len()
+    let lines: u64 = r.line_count()
+
+    assert expect_invalid_range_insert(mut r, len + 1u64, "x")
+    assert expect_invalid_range_delete(mut r, 5u64, 2u64)
+    assert expect_invalid_range_delete(mut r, 0u64, len + 1u64)
+    assert expect_invalid_range_replace(mut r, 5u64, 2u64, "x")
+    assert expect_invalid_range_replace(mut r, 0u64, len + 1u64, "x")
+    assert expect_invalid_range_slice(r, 5u64, 2u64)
+    assert expect_invalid_range_slice(r, 0u64, len + 1u64)
+    assert expect_invalid_range_line_to_byte(r, lines)
+    assert expect_invalid_range_line_byte_range(r, lines)
+    assert expect_invalid_range_line_text(r, lines)
+    assert expect_invalid_range_line_text_nl(r, lines)
+    assert expect_invalid_range_byte_to_line(r, len + 1u64)
+
+    assert verify_matches_oracle(r, sample)
+}
+
+test "rope line mapping edge cases" {
+    let cases: [str; 4] = [
+        "single line",
+        "alpha\nbeta\ngamma",
+        "alpha\nbeta\n",
+        "\n\n\n",
+    ]
+    for c: u64 in 0u64..4u64 {
+        let s: str = cases[c]
+        let r: Rope = Rope.from_str(s)
+        let lc: u64 = oracle_line_count(s)
+        assert r.line_count() == lc
+        assert r.newline_count() == oracle_newline_count(s)
+
+        let ok: Result<bool, bloodnote.types.NoteError> = try {
+            for line: u64 in 0u64..lc {
+                let want_br: bloodnote.types.ByteRange = oracle_line_byte_range(s, line)
+                let got_br: bloodnote.types.ByteRange = r.line_byte_range(line)?
+                assert got_br == want_br
+                assert r.line_to_byte(line)? == want_br.start
+                assert r.byte_to_line(want_br.start)? == line
+                assert r.byte_to_line(want_br.end)? == line
+                assert r.line_text(line)? == oracle_line_text(s, line)
+                assert r.line_text_with_newline(line)? == oracle_line_text_with_newline(s, line)
+            }
+            true
+        }
+        match ok {
+            .Ok(v) => assert v,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "rope for_each_chunk and for_each_chunk_from" {
+    let text: str = build_multi_leaf_text(400u64)
+    let r: Rope = Rope.from_str(text)
+
+    // Full scan checks contiguous offsets, line numbers, and exact bytes.
+    let collected: str = std.text.with_capacity(text.len())
+    let expect_byte: u64 = 0u64
+    let expect_line: u64 = 0u64
+    let chunks_seen: u64 = 0u64
+    let scan_ok: bool = true
+    r.for_each_chunk(|byte_off: u64, line_off: u64, chunk: view str| -> bool {
+        if byte_off != expect_byte || line_off != expect_line {
+            scan_ok = false
+            return false
+        }
+        collected.push(chunk)
+        let n: u64 = std.text.len(chunk)
+        expect_byte = expect_byte + n
+        for i: u64 in 0u64..n {
+            if std.text.byte(chunk, i) == 10u8 {
+                expect_line = expect_line + 1u64
+            }
+        }
+        chunks_seen = chunks_seen + 1u64
+        true
+    })
+    assert scan_ok
+    assert chunks_seen > 1u64
+    assert collected == text
+    assert expect_byte == text.len()
+    assert expect_line == oracle_newline_count(text)
+
+    // Early stop after 2 chunks.
+    let stopped_after: u64 = 0u64
+    r.for_each_chunk(|_b: u64, _l: u64, _c: view str| -> bool {
+        stopped_after = stopped_after + 1u64
+        stopped_after < 2u64
+    })
+    assert stopped_after == 2u64
+
+    // for_each_chunk_from covering the tail starting in the middle of the document.
+    let start_byte: u64 = std.text.floor_char_boundary(text, text.len() / 2u64)
+    let tail_collected: str = std.text.with_capacity(text.len() - start_byte)
+    let tail_ok: bool = true
+    let prev_end: u64 = 0u64
+    let first_chunk: bool = true
+    r.for_each_chunk_from(start_byte, |byte_off: u64, line_off: u64, chunk: view str| -> bool {
+        let n: u64 = std.text.len(chunk)
+        let chunk_end: u64 = byte_off + n
+        if first_chunk {
+            if byte_off > start_byte || chunk_end <= start_byte {
+                tail_ok = false
+                return false
+            }
+            if line_off != oracle_byte_to_line(text, byte_off) {
+                tail_ok = false
+                return false
+            }
+            let local_start: u64 = start_byte - byte_off
+            tail_collected.push(chunk[local_start..n])
+            first_chunk = false
+        } else {
+            if byte_off != prev_end {
+                tail_ok = false
+                return false
+            }
+            tail_collected.push(chunk)
+        }
+        prev_end = chunk_end
+        true
+    })
+    assert tail_ok
+    assert tail_collected == oracle_owned_slice(text, start_byte, text.len())
+    assert prev_end == text.len()
+
+    // for_each_chunk_from at EOF visits nothing.
+    let eof_visits: u64 = 0u64
+    r.for_each_chunk_from(r.byte_len(), |_b: u64, _l: u64, _c: view str| -> bool {
+        eof_visits = eof_visits + 1u64
+        true
+    })
+    assert eof_visits == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: EditHistory coalescing and undo/redo round-trips
+// ---------------------------------------------------------------------------
+
+test "edit history empty state" {
+    let h: EditHistory = EditHistory.new()
+    let r: Rope = Rope.from_str("abc")
+    assert !h.can_undo()
+    assert !h.can_redo()
+    assert h.undo_len() == 0u64
+    assert h.redo_len() == 0u64
+
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        assert h.undo(mut r)? is .None
+        assert h.redo(mut r)? is .None
+        assert r.to_string() == "abc"
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "edit history coalescing adjacent typing and break rules" {
+    let r: Rope = Rope.new()
+    let h: EditHistory = EditHistory.with_coalesce_ms(500i64)
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        // Adjacent typing "abc" within 500ms coalesces into 1 entry.
+        Rope.insert(mut r, 0u64, "a")?
+        h.record_insert(0u64, "a", bloodnote.types.Selection.caret_only(0u64), bloodnote.types.Selection.caret_only(1u64), 100i64)
+        Rope.insert(mut r, 1u64, "b")?
+        h.record_insert(1u64, "b", bloodnote.types.Selection.caret_only(1u64), bloodnote.types.Selection.caret_only(2u64), 200i64)
+        Rope.insert(mut r, 2u64, "c")?
+        h.record_insert(2u64, "c", bloodnote.types.Selection.caret_only(2u64), bloodnote.types.Selection.caret_only(3u64), 300i64)
+        assert h.undo_len() == 1u64
+        assert r.to_string() == "abc"
+
+        // Space breaks coalescing.
+        Rope.insert(mut r, 3u64, " ")?
+        h.record_insert(3u64, " ", bloodnote.types.Selection.caret_only(3u64), bloodnote.types.Selection.caret_only(4u64), 350i64)
+        assert h.undo_len() == 2u64
+
+        // Word after space starts a new entry, then coalesces.
+        Rope.insert(mut r, 4u64, "d")?
+        h.record_insert(4u64, "d", bloodnote.types.Selection.caret_only(4u64), bloodnote.types.Selection.caret_only(5u64), 400i64)
+        Rope.insert(mut r, 5u64, "e")?
+        h.record_insert(5u64, "e", bloodnote.types.Selection.caret_only(5u64), bloodnote.types.Selection.caret_only(6u64), 450i64)
+        assert h.undo_len() == 3u64
+
+        // Newline breaks coalescing.
+        Rope.insert(mut r, 6u64, "\n")?
+        h.record_insert(6u64, "\n", bloodnote.types.Selection.caret_only(6u64), bloodnote.types.Selection.caret_only(7u64), 460i64)
+        assert h.undo_len() == 4u64
+
+        // Typing after newline starts a new entry.
+        Rope.insert(mut r, 7u64, "f")?
+        h.record_insert(7u64, "f", bloodnote.types.Selection.caret_only(7u64), bloodnote.types.Selection.caret_only(8u64), 470i64)
+        assert h.undo_len() == 5u64
+
+        // Timeout (> 500ms) breaks coalescing.
+        Rope.insert(mut r, 8u64, "g")?
+        h.record_insert(8u64, "g", bloodnote.types.Selection.caret_only(8u64), bloodnote.types.Selection.caret_only(9u64), 1200i64)
+        assert h.undo_len() == 6u64
+
+        // Cursor jump breaks coalescing even within timeout.
+        Rope.insert(mut r, 0u64, "!")?
+        h.record_insert(0u64, "!", bloodnote.types.Selection.caret_only(0u64), bloodnote.types.Selection.caret_only(1u64), 1250i64)
+        assert h.undo_len() == 7u64
+
+        // Explicit break_coalescing breaks adjacent typing.
+        h.break_coalescing()
+        Rope.insert(mut r, 1u64, "?")?
+        h.record_insert(1u64, "?", bloodnote.types.Selection.caret_only(1u64), bloodnote.types.Selection.caret_only(2u64), 1260i64)
+        assert h.undo_len() == 8u64
+
+        assert r.to_string() == "!?abc de\nfg"
+
+        // Undo one step -> restores "!?abc de\nfg" minus "?".
+        let sel1: Option<bloodnote.types.Selection> = h.undo(mut r)?
+        assert sel1 == .Some(bloodnote.types.Selection.caret_only(1u64))
+        assert r.to_string() == "!abc de\nfg"
+        assert h.can_redo()
+        assert h.redo_len() == 1u64
+
+        // Redo restores "!?abc de\nfg" and after_sel.
+        let sel2: Option<bloodnote.types.Selection> = h.redo(mut r)?
+        assert sel2 == .Some(bloodnote.types.Selection.caret_only(2u64))
+        assert r.to_string() == "!?abc de\nfg"
+
+        // Undo all the way back to empty.
+        while h.can_undo() {
+            let _s: Option<bloodnote.types.Selection> = h.undo(mut r)?
+        }
+        assert r.to_string() == ""
+        assert h.redo_len() == 8u64
+
+        // Redo all the way forward.
+        while h.can_redo() {
+            let _s: Option<bloodnote.types.Selection> = h.redo(mut r)?
+        }
+        assert r.to_string() == "!?abc de\nfg"
+        assert r.check_invariants()
+
+        // New edit after undo clears the redo stack.
+        let _s3: Option<bloodnote.types.Selection> = h.undo(mut r)?
+        assert h.redo_len() == 1u64
+        Rope.insert(mut r, 1u64, "X")?
+        h.record_insert(1u64, "X", bloodnote.types.Selection.caret_only(1u64), bloodnote.types.Selection.caret_only(2u64), 2000i64)
+        assert !h.can_redo()
+        assert h.redo_len() == 0u64
+        assert r.to_string() == "!Xabc de\nfg"
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+test "edit history delete undo and redo round-trip" {
+    let r: Rope = Rope.from_str("città 🚀 hello")
+    let h: EditHistory = EditHistory.with_coalesce_ms(500i64)
+    let ok: Result<bool, bloodnote.types.NoteError> = try {
+        // Delete "🚀" (bytes 7..11).
+        let del: str = Rope.delete(mut r, 7u64, 11u64)?
+        assert del == "🚀"
+        h.record_delete(7u64, del, bloodnote.types.Selection { anchor: 7u64, caret: 11u64 }, bloodnote.types.Selection.caret_only(7u64), 100i64)
+        assert r.to_string() == "città  hello"
+
+        let sel_u: Option<bloodnote.types.Selection> = h.undo(mut r)?
+        assert sel_u == .Some(bloodnote.types.Selection { anchor: 7u64, caret: 11u64 })
+        assert r.to_string() == "città 🚀 hello"
+
+        let sel_r: Option<bloodnote.types.Selection> = h.redo(mut r)?
+        assert sel_r == .Some(bloodnote.types.Selection.caret_only(7u64))
+        assert r.to_string() == "città  hello"
+        assert r.check_invariants()
+        true
+    }
+    match ok {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests with shrinking via pkg/verify
+// ---------------------------------------------------------------------------
+
+test "property: rope fine-grained utf8 emoji edits and undo/redo" {
+    verify.property(name: "rope_utf8_undo_redo", seed: 0xB100_D407_E001u64, trials: 120u64, shrink_replays: 128u64) { mut t =>
+        let r: Rope = Rope.new()
+        let oracle: str = ""
+        let h: EditHistory = EditHistory.new()
+        let undo_stack: Vec<str> = []
+        let redo_stack: Vec<str> = []
+        let steps: u64 = t.uint_span(1u64, 40u64)
+        let ts: i64 = 1000i64
+        let passed: bool = true
+
+        for _step: u64 in 0u64..steps {
+            let op: u64 = t.pick(6u64)
+            ts = ts + 100i64
+            let step_res: Result<bool, bloodnote.types.NoteError> = try {
+                let step_ok: bool = true
+                if op == 0u64 {
+                    // Insert UTF-8 / emoji / newline token at a valid char boundary.
+                    let raw_pos: u64 = t.uint_span(0u64, oracle.len())
+                    let pos: u64 = std.text.floor_char_boundary(oracle, raw_pos)
+                    let tok: str = sample_utf8_token(t.pick(15u64))
+                    let before: bloodnote.types.Selection = bloodnote.types.Selection.caret_only(pos)
+                    let after: bloodnote.types.Selection = bloodnote.types.Selection.caret_only(pos + tok.len())
+                    if tok.len() > 0u64 {
+                        undo_stack.push(oracle.clone())
+                        redo_stack.clear()
+                        h.break_coalescing()
+                        h.record_insert(pos, tok, before, after, ts)
+                    }
+                    Rope.insert(mut r, pos, tok)?
+                    oracle = oracle_insert(oracle, pos, tok)
+                } else if op == 1u64 {
+                    // Delete a valid char-boundary span.
+                    let a_raw: u64 = t.uint_span(0u64, oracle.len())
+                    let b_raw: u64 = t.uint_span(0u64, oracle.len())
+                    let a: u64 = std.text.floor_char_boundary(oracle, a_raw)
+                    let b: u64 = std.text.floor_char_boundary(oracle, b_raw)
+                    let lo: u64 = if a <= b { a } else { b }
+                    let hi: u64 = if a <= b { b } else { a }
+                    let (next_oracle, want_del) = oracle_delete(oracle, lo, hi)
+                    if hi > lo {
+                        undo_stack.push(oracle.clone())
+                        redo_stack.clear()
+                        h.break_coalescing()
+                        h.record_delete(
+                            lo,
+                            want_del,
+                            bloodnote.types.Selection { anchor: lo, caret: hi },
+                            bloodnote.types.Selection.caret_only(lo),
+                            ts,
+                        )
+                    }
+                    let got_del: str = Rope.delete(mut r, lo, hi)?
+                    if got_del != want_del {
+                        step_ok = false
+                    } else {
+                        oracle = next_oracle
+                    }
+                } else if op == 2u64 {
+                    // Slice check on valid char boundaries.
+                    let a_raw: u64 = t.uint_span(0u64, oracle.len())
+                    let b_raw: u64 = t.uint_span(0u64, oracle.len())
+                    let a: u64 = std.text.floor_char_boundary(oracle, a_raw)
+                    let b: u64 = std.text.floor_char_boundary(oracle, b_raw)
+                    let lo: u64 = if a <= b { a } else { b }
+                    let hi: u64 = if a <= b { b } else { a }
+                    if r.slice(lo, hi)? != oracle_owned_slice(oracle, lo, hi) {
+                        step_ok = false
+                    }
+                } else if op == 3u64 {
+                    // Line lookup check.
+                    let lc: u64 = oracle_line_count(oracle)
+                    let line: u64 = t.uint_span(0u64, lc - 1u64)
+                    let want_br: bloodnote.types.ByteRange = oracle_line_byte_range(oracle, line)
+                    if r.line_to_byte(line)? != want_br.start
+                        || r.line_byte_range(line)? != want_br
+                        || r.byte_to_line(want_br.start)? != line
+                        || r.byte_to_line(want_br.end)? != line
+                        || r.line_text(line)? != oracle_line_text(oracle, line)
+                        || r.line_text_with_newline(line)? != oracle_line_text_with_newline(oracle, line)
+                    {
+                        step_ok = false
+                    }
+                } else if op == 4u64 {
+                    // Undo and verify against oracle stack.
+                    let got_sel: Option<bloodnote.types.Selection> = h.undo(mut r)?
+                    match pop_str(mut undo_stack) {
+                        .Some(prev) => {
+                            if !(got_sel is .Some) {
+                                step_ok = false
+                            } else {
+                                redo_stack.push(oracle.clone())
+                                oracle = prev
+                            }
+                        },
+                        .None => {
+                            if !(got_sel is .None) { step_ok = false }
+                        },
+                    }
+                } else {
+                    // Redo and verify against oracle stack.
+                    let got_sel: Option<bloodnote.types.Selection> = h.redo(mut r)?
+                    match pop_str(mut redo_stack) {
+                        .Some(next) => {
+                            if !(got_sel is .Some) {
+                                step_ok = false
+                            } else {
+                                undo_stack.push(oracle.clone())
+                                oracle = next
+                            }
+                        },
+                        .None => {
+                            if !(got_sel is .None) { step_ok = false }
+                        },
+                    }
+                }
+                step_ok && verify_matches_oracle(r, oracle)
+            }
+            match step_res {
+                .Ok(ok) => {
+                    if !ok {
+                        passed = false
+                        break
+                    }
+                },
+                .Err(_) => {
+                    passed = false
+                    break
+                },
+            }
+        }
+        passed
+    }
+}
+
+test "property: rope large multi-leaf splits and merges" {
+    verify.property(name: "rope_large_splits_merges", seed: 0xB100_D407_E002u64, trials: 40u64, shrink_replays: 64u64) { mut t =>
+        let r: Rope = Rope.new()
+        let oracle: str = ""
+        let h: EditHistory = EditHistory.new()
+        let undo_stack: Vec<str> = []
+        let redo_stack: Vec<str> = []
+        let steps: u64 = t.uint_span(4u64, 18u64)
+        let ts: i64 = 100i64
+        let passed: bool = true
+
+        for _step: u64 in 0u64..steps {
+            let op: u64 = t.pick(6u64)
+            ts = ts + 1000i64
+            let step_res: Result<bool, bloodnote.types.NoteError> = try {
+                let step_ok: bool = true
+                if op == 0u64 || op == 1u64 {
+                    // Insert large >2KB chunks (sometimes >4KB) to force leaf & internal splits.
+                    let raw_pos: u64 = t.uint_span(0u64, oracle.len())
+                    let pos: u64 = std.text.floor_char_boundary(oracle, raw_pos)
+                    let sz_sel: u64 = t.pick(4u64)
+                    let target_sz: u64 = match sz_sel {
+                        0u64 => 600u64,
+                        1u64 => 2200u64,
+                        2u64 => 4500u64,
+                        _ => 8500u64,
+                    }
+                    let chunk: str = build_large_chunk(t.pick(4u64), target_sz)
+                    undo_stack.push(oracle.clone())
+                    redo_stack.clear()
+                    h.break_coalescing()
+                    h.record_insert(
+                        pos,
+                        chunk,
+                        bloodnote.types.Selection.caret_only(pos),
+                        bloodnote.types.Selection.caret_only(pos + chunk.len()),
+                        ts,
+                    )
+                    Rope.insert(mut r, pos, chunk)?
+                    oracle = oracle_insert(oracle, pos, chunk)
+                } else if op == 2u64 {
+                    // Delete a small or multi-leaf span.
+                    let raw_a: u64 = t.uint_span(0u64, oracle.len())
+                    let span: u64 = t.uint_span(0u64, oracle.len())
+                    let lo: u64 = std.text.floor_char_boundary(oracle, raw_a)
+                    let raw_hi: u64 = if lo + span < oracle.len() { lo + span } else { oracle.len() }
+                    let hi: u64 = std.text.floor_char_boundary(oracle, raw_hi)
+                    if hi > lo {
+                        let (next_oracle, want_del) = oracle_delete(oracle, lo, hi)
+                        undo_stack.push(oracle.clone())
+                        redo_stack.clear()
+                        h.break_coalescing()
+                        h.record_delete(
+                            lo,
+                            want_del,
+                            bloodnote.types.Selection { anchor: lo, caret: hi },
+                            bloodnote.types.Selection.caret_only(lo),
+                            ts,
+                        )
+                        let got_del: str = Rope.delete(mut r, lo, hi)?
+                        if got_del != want_del {
+                            step_ok = false
+                        } else {
+                            oracle = next_oracle
+                        }
+                    }
+                } else if op == 3u64 {
+                    // Replace span across leaf boundaries.
+                    let raw_a: u64 = t.uint_span(0u64, oracle.len())
+                    let raw_b: u64 = t.uint_span(0u64, oracle.len())
+                    let a: u64 = std.text.floor_char_boundary(oracle, raw_a)
+                    let b: u64 = std.text.floor_char_boundary(oracle, raw_b)
+                    let lo: u64 = if a <= b { a } else { b }
+                    let hi: u64 = if a <= b { b } else { a }
+                    let chunk: str = build_large_chunk(t.pick(4u64), t.uint_span(16u64, 3000u64))
+                    let (next_oracle, want_del) = oracle_replace(oracle, lo, hi, chunk)
+                    let got_del: str = Rope.replace(mut r, lo, hi, chunk)?
+                    if got_del != want_del {
+                        step_ok = false
+                    } else {
+                        // Keep undo stack in sync: clear history after untracked replace.
+                        undo_stack.clear()
+                        redo_stack.clear()
+                        h = EditHistory.new()
+                        oracle = next_oracle
+                    }
+                } else if op == 4u64 {
+                    // Line lookup + slice check across large tree.
+                    let lc: u64 = oracle_line_count(oracle)
+                    let line: u64 = t.uint_span(0u64, lc - 1u64)
+                    let want_br: bloodnote.types.ByteRange = oracle_line_byte_range(oracle, line)
+                    if r.line_to_byte(line)? != want_br.start
+                        || r.byte_to_line(want_br.start)? != line
+                        || r.line_text(line)? != oracle_line_text(oracle, line)
+                    {
+                        step_ok = false
+                    }
+                } else {
+                    // Undo if available, else redo.
+                    if t.pick(2u64) == 0u64 {
+                        let got_sel: Option<bloodnote.types.Selection> = h.undo(mut r)?
+                        match pop_str(mut undo_stack) {
+                            .Some(prev) => {
+                                if !(got_sel is .Some) {
+                                    step_ok = false
+                                } else {
+                                    redo_stack.push(oracle.clone())
+                                    oracle = prev
+                                }
+                            },
+                            .None => {
+                                if !(got_sel is .None) { step_ok = false }
+                            },
+                        }
+                    } else {
+                        let got_sel: Option<bloodnote.types.Selection> = h.redo(mut r)?
+                        match pop_str(mut redo_stack) {
+                            .Some(next) => {
+                                if !(got_sel is .Some) {
+                                    step_ok = false
+                                } else {
+                                    undo_stack.push(oracle.clone())
+                                    oracle = next
+                                }
+                            },
+                            .None => {
+                                if !(got_sel is .None) { step_ok = false }
+                            },
+                        }
+                    }
+                }
+                step_ok && verify_matches_oracle(r, oracle)
+            }
+            match step_res {
+                .Ok(ok) => {
+                    if !ok {
+                        passed = false
+                        break
+                    }
+                },
+                .Err(_) => {
+                    passed = false
+                    break
+                },
+            }
+        }
+        passed
+    }
+}
+
+test "property: coalesced edit history undo-all and redo-all round-trip" {
+    verify.property(name: "rope_coalesced_history", seed: 0xB100_D407_E003u64, trials: 80u64, shrink_replays: 64u64) { mut t =>
+        let initial: str = "start\ncittà 日本語\n"
+        let r: Rope = Rope.from_str(initial)
+        let oracle: str = initial.clone()
+        let h: EditHistory = EditHistory.with_coalesce_ms(500i64)
+        let ops: u64 = t.uint_span(1u64, 30u64)
+        let cursor: u64 = oracle.len()
+        let ts: i64 = 1000i64
+
+        let res: Result<bool, bloodnote.types.NoteError> = try {
+            let ok: bool = true
+            for _i: u64 in 0u64..ops {
+                let dt: i64 = if t.pick(3u64) == 0u64 { 1000i64 } else { 80i64 }
+                ts = ts + dt
+                if t.pick(4u64) == 0u64 && oracle.len() > 0u64 {
+                    // Delete backwards from a valid boundary.
+                    let raw_end: u64 = if t.pick(2u64) == 0u64 { cursor } else { t.uint_span(0u64, oracle.len()) }
+                    let end_b: u64 = std.text.floor_char_boundary(oracle, raw_end)
+                    let max_back: u64 = if end_b < 8u64 { end_b } else { 8u64 }
+                    let start_raw: u64 = end_b - t.uint_span(0u64, max_back)
+                    let start_b: u64 = std.text.floor_char_boundary(oracle, start_raw)
+                    if end_b > start_b {
+                        let (next_oracle, del) = oracle_delete(oracle, start_b, end_b)
+                        let got_del: str = Rope.delete(mut r, start_b, end_b)?
+                        if got_del != del {
+                            ok = false
+                            break
+                        }
+                        h.record_delete(
+                            start_b,
+                            del,
+                            bloodnote.types.Selection { anchor: start_b, caret: end_b },
+                            bloodnote.types.Selection.caret_only(start_b),
+                            ts,
+                        )
+                        oracle = next_oracle
+                        cursor = start_b
+                    }
+                } else {
+                    // Insert at cursor (coalescing opportunity) or random boundary.
+                    let raw_pos: u64 = if t.pick(2u64) == 0u64 { cursor } else { t.uint_span(0u64, oracle.len()) }
+                    let pos: u64 = std.text.floor_char_boundary(oracle, raw_pos)
+                    let tok: str = sample_utf8_token(t.pick(12u64))
+                    if tok.len() > 0u64 {
+                        Rope.insert(mut r, pos, tok)?
+                        h.record_insert(
+                            pos,
+                            tok,
+                            bloodnote.types.Selection.caret_only(pos),
+                            bloodnote.types.Selection.caret_only(pos + tok.len()),
+                            ts,
+                        )
+                        oracle = oracle_insert(oracle, pos, tok)
+                        cursor = pos + tok.len()
+                    }
+                }
+                if !r.check_invariants() {
+                    ok = false
+                    break
+                }
+            }
+
+            let final_text: str = oracle.clone()
+            if ok && r.to_string() != final_text {
+                ok = false
+            }
+
+            let steps_undone: u64 = 0u64
+            while ok && h.can_undo() {
+                let _s: Option<bloodnote.types.Selection> = h.undo(mut r)?
+                if !r.check_invariants() {
+                    ok = false
+                    break
+                }
+                steps_undone = steps_undone + 1u64
+            }
+            if ok && r.to_string() != initial {
+                ok = false
+            }
+
+            let steps_redone: u64 = 0u64
+            while ok && h.can_redo() {
+                let _s: Option<bloodnote.types.Selection> = h.redo(mut r)?
+                if !r.check_invariants() {
+                    ok = false
+                    break
+                }
+                steps_redone = steps_redone + 1u64
+            }
+            ok && steps_redone == steps_undone && r.to_string() == final_text
+        }
+        match res {
+            .Ok(ok) => ok,
+            .Err(_) => false,
+        }
+    }
+}

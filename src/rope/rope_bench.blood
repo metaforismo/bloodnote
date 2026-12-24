@@ -1,0 +1,275 @@
+namespace bloodnote.rope
+
+// ---------------------------------------------------------------------------
+// Realistic Markdown workload generator (~70 bytes/line, ~10.5 MB at 150k lines)
+// ---------------------------------------------------------------------------
+
+/// Generates a realistic UTF-8 Markdown note containing headings, paragraphs
+/// with Italian accents, bullet lists, and fenced code blocks.
+/// Targets ~68-72 bytes per line (~10.5 MB for 150,000 lines).
+pub fn generate_large_note(lines: u64) -> str {
+    let out: str = std.text.with_capacity(lines * 74u64)
+    for i: u64 in 0u64..lines {
+        let slot: u64 = i & 15u64
+        if slot == 0u64 {
+            out.push("# Capitolo ")
+            std.text.push_u64(mut out, i / 16u64)
+            out.push(" - note e attività quotidiane, analisi del testo locale\n")
+        } else if slot == 1u64 {
+            out.push("Nel documento verifichiamo velocità, qualità e capacità di editing reale.\n")
+        } else if slot == 2u64 {
+            out.push("Ogni modifica su file molto grandi resta rapida grazie alla struttura B-tree.\n")
+        } else if slot == 3u64 {
+            out.push("- Punto elenco: gestire righe lunghe con caratteri accentati è molto semplice.\n")
+        } else if slot == 4u64 {
+            out.push("- Secondo punto: riepilogo incrementale di byte, char e conteggio delle righe.\n")
+        } else if slot == 5u64 {
+            out.push("- Terzo punto: navigazione precisa tra righe e offset UTF-8 sempre verificati.\n")
+        } else if slot == 6u64 {
+            out.push("## Dettagli tecnici di implementazione e benchmark completi di prestazioni\n")
+        } else if slot == 7u64 {
+            out.push("La struttura mantiene foglie bilanciate tra 1024 e 4096 byte sempre allineati.\n")
+        } else if slot == 8u64 {
+            out.push("Quando una foglia supera la soglia massima viene divisa senza copiare tutto.\n")
+        } else if slot == 9u64 {
+            out.push("Le parole italiane come perché, così, più, città e caffè restano integre.\n")
+        } else if slot == 10u64 {
+            out.push("Questo paragrafo simula la scrittura continua di un autore su note complesse.\n")
+        } else if slot == 11u64 {
+            out.push("Ogni inserimento aggiorna soltanto il cammino dalla radice fino al nodo foglia.\n")
+        } else if slot == 12u64 {
+            out.push("```blood\n")
+        } else if slot == 13u64 {
+            out.push("pub fn calcola_offset_riga(linea: u64, base: u64) -> u64 { base + linea }\n")
+        } else if slot == 14u64 {
+            out.push("```\n")
+        } else {
+            out.push("Riepilogo finale: stato coerente, cronologia undo/redo e ricerca veloce OK.\n")
+        }
+    }
+    out
+}
+
+priv fn format_ns_as_ms(ns: u64) -> str {
+    let whole: u64 = ns / 1_000_000u64
+    let frac: u64 = (ns % 1_000_000u64) / 1_000u64
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 100u64 { out.push("0") }
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out.push(" ms")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `blood bench` micro-benchmarks (no needs / fails / requires)
+// ---------------------------------------------------------------------------
+
+pub fn bench_rope_open_10mb(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = generate_large_note(150_000u64)
+    b.set_bytes_per_iter(doc.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: Rope = Rope.from_str(doc)
+        acc = acc.wrapping_add(std.u64.black_box(r.byte_len()))
+    }
+    acc
+}
+
+pub fn bench_rope_keystroke_mid_100k(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = generate_large_note(100_000u64)
+    let r: Rope = Rope.from_str(doc)
+    let mid_res: Result<u64, bloodnote.types.NoteError> = try { r.line_to_byte(50_000u64)? }
+    let mid: u64 = match mid_res {
+        .Ok(off) => off,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let iter_res: Result<u64, bloodnote.types.NoteError> = try {
+            Rope.insert(mut r, mid, "x")?
+            let _d: str = Rope.delete(mut r, mid, mid + 1u64)?
+            r.byte_len()
+        }
+        match iter_res {
+            .Ok(v) => acc = acc.wrapping_add(std.u64.black_box(v)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}
+
+pub fn bench_rope_line_lookup_150k(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = generate_large_note(150_000u64)
+    let r: Rope = Rope.from_str(doc)
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let target: u64 = (i.wrapping_mul(997u64)) % 150_000u64
+        let iter_res: Result<u64, bloodnote.types.NoteError> = try {
+            let off: u64 = r.line_to_byte(target)?
+            let back: u64 = r.byte_to_line(off)?
+            off ^ back
+        }
+        match iter_res {
+            .Ok(v) => acc = acc.wrapping_add(std.u64.black_box(v)),
+            .Err(_) => assert false,
+        }
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+pub fn bench_rope_undo_redo_100k(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = generate_large_note(100_000u64)
+    let r: Rope = Rope.from_str(doc)
+    let h: EditHistory = EditHistory.new()
+    let mid_res: Result<u64, bloodnote.types.NoteError> = try { r.line_to_byte(50_000u64)? }
+    let mid: u64 = match mid_res {
+        .Ok(off) => off,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+    let before: bloodnote.types.Selection = bloodnote.types.Selection.caret_only(mid)
+    let after: bloodnote.types.Selection = bloodnote.types.Selection.caret_only(mid + 1u64)
+    let acc: u64 = 0u64
+    let ts: i64 = 1000i64
+    while b.step() {
+        let iter_res: Result<u64, bloodnote.types.NoteError> = try {
+            h.break_coalescing()
+            Rope.insert(mut r, mid, "z")?
+            h.record_insert(mid, "z", before, after, ts)
+            let _u1: Option<bloodnote.types.Selection> = h.undo(mut r)?
+            let _r1: Option<bloodnote.types.Selection> = h.redo(mut r)?
+            let _u2: Option<bloodnote.types.Selection> = h.undo(mut r)?
+            r.byte_len()
+        }
+        match iter_res {
+            .Ok(v) => acc = acc.wrapping_add(std.u64.black_box(v)),
+            .Err(_) => assert false,
+        }
+        ts = ts + 1000i64
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Wall-clock report for CLI `--bench` and release-mode budget verification
+// ---------------------------------------------------------------------------
+
+/// Runs the Milestone 2 Rope performance measurements using `std.sys.Clock`
+/// and returns a formatted report with exact wall-clock timings and budget checks
+/// (`< 10 ms` open for 10 MB / 150,000 lines, `< 4 ms` keystroke mid-100,000 lines).
+pub fn run_rope_perf_report() -> str needs { std.sys.Clock } {
+    let doc_150k: str = generate_large_note(150_000u64)
+    let doc_bytes: u64 = doc_150k.len()
+
+    let t0: u64 = std.sys.Clock.now()
+    let r150: Rope = Rope.from_str(doc_150k)
+    let t1: u64 = std.sys.Clock.now()
+    let open_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let _open_sink: u64 = std.u64.black_box(r150.byte_len())
+
+    // Line lookup at line 75,000 of the 150,000-line rope.
+    let l2b_ns: u64 = 0u64
+    let b2l_ns: u64 = 0u64
+    let mid_line_off: u64 = 0u64
+    let mid_line_back: u64 = 0u64
+    let lookup_res: Result<bool, bloodnote.types.NoteError> = try {
+        let tl0: u64 = std.sys.Clock.now()
+        let off: u64 = r150.line_to_byte(75_000u64)?
+        let tl1: u64 = std.sys.Clock.now()
+        let back: u64 = r150.byte_to_line(off)?
+        let tl2: u64 = std.sys.Clock.now()
+        mid_line_off = std.u64.black_box(off)
+        mid_line_back = std.u64.black_box(back)
+        l2b_ns = if tl1 >= tl0 { tl1 - tl0 } else { 0u64 }
+        b2l_ns = if tl2 >= tl1 { tl2 - tl1 } else { 0u64 }
+        true
+    }
+
+    // Mid-100,000-line keystroke insert + delete.
+    let doc_100k: str = generate_large_note(100_000u64)
+    let r100: Rope = Rope.from_str(doc_100k)
+    let keystroke_ns: u64 = 0u64
+    let ks_res: Result<bool, bloodnote.types.NoteError> = try {
+        let mid: u64 = r100.line_to_byte(50_000u64)?
+        let tk0: u64 = std.sys.Clock.now()
+        Rope.insert(mut r100, mid, "x")?
+        let _del: str = Rope.delete(mut r100, mid, mid + 1u64)?
+        let tk1: u64 = std.sys.Clock.now()
+        keystroke_ns = if tk1 >= tk0 { tk1 - tk0 } else { 0u64 }
+        let _ks_sink: u64 = std.u64.black_box(r100.byte_len())
+        true
+    }
+
+    let open_ok: bool = open_ns < 10_000_000u64
+    let ks_ok: bool = keystroke_ns < 4_000_000u64
+    let lookup_ok: bool = match lookup_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let keystroke_ran: bool = match ks_res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+
+    let report: str = "=== BloodNote Rope Performance Report ===\n"
+    report.push("150k note bytes: ")
+    std.text.push_u64(mut report, doc_bytes)
+    report.push(" (lines=")
+    std.text.push_u64(mut report, r150.line_count())
+    report.push(", height=")
+    std.text.push_u64(mut report, r150.height())
+    report.push(", leaves=")
+    std.text.push_u64(mut report, r150.leaf_count())
+    report.push(")\n")
+
+    report.push("open 10MB/150k: ")
+    report.push(format_ns_as_ms(open_ns))
+    report.push(" (")
+    std.text.push_u64(mut report, open_ns)
+    report.push(" ns) [budget < 10 ms: ")
+    report.push(if open_ok { "PASS" } else { "FAIL" })
+    report.push("]\n")
+
+    report.push("keystroke mid-100k (insert+delete): ")
+    if keystroke_ran {
+        report.push(format_ns_as_ms(keystroke_ns))
+        report.push(" (")
+        std.text.push_u64(mut report, keystroke_ns)
+        report.push(" ns) [budget < 4 ms: ")
+        report.push(if ks_ok { "PASS" } else { "FAIL" })
+        report.push("]\n")
+    } else {
+        report.push("ERROR\n")
+    }
+
+    if lookup_ok {
+        report.push("line_to_byte(75000): ")
+        report.push(format_ns_as_ms(l2b_ns))
+        report.push(" (")
+        std.text.push_u64(mut report, l2b_ns)
+        report.push(" ns, off=")
+        std.text.push_u64(mut report, mid_line_off)
+        report.push(")\n")
+        report.push("byte_to_line(off): ")
+        report.push(format_ns_as_ms(b2l_ns))
+        report.push(" (")
+        std.text.push_u64(mut report, b2l_ns)
+        report.push(" ns, line=")
+        std.text.push_u64(mut report, mid_line_back)
+        report.push(")\n")
+    } else {
+        report.push("line_lookup(75000): ERROR\n")
+    }
+
+    report
+}

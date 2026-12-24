@@ -1,0 +1,931 @@
+namespace bloodnote.search
+
+priv fn st_make_meta(
+    id: str,
+    title: str,
+    folder: str,
+    tags: Vec<str>,
+    pinned: bool,
+    updated_at: i64,
+    path: str,
+) -> bloodnote.types.NoteMeta {
+    bloodnote.types.NoteMeta {
+        id: id.clone(),
+        title: title.clone(),
+        folder: folder.clone(),
+        tags: tags.clone(),
+        created_at: updated_at,
+        updated_at,
+        pinned,
+        byte_len: 0u64,
+        line_count: 0u64,
+        excerpt: "",
+        path: path.clone(),
+    }
+}
+
+priv fn st_seed_note(
+    vault: str,
+    id: str,
+    title: str,
+    folder: str,
+    tags: Vec<str>,
+    pinned: bool,
+    body: str,
+) -> bloodnote.types.NoteMeta needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { bloodnote.types.NoteError } {
+    let meta = st_make_meta(id, title, folder, tags, pinned, 0i64, "")
+    let saved = bloodnote.storage.save_note(vault, meta, body)?
+    let headings = bloodnote.storage.extract_headings_text(body)
+    bloodnote.storage.upsert_note_index(saved, headings, body)?
+    saved
+}
+
+// ============================================================================
+// 1. Query Parser Tests
+// ============================================================================
+
+test "search query parser: terms, phrases, boolean ops, filters, dates, and regex" {
+    // 2026-12-24T12:00:00Z = 1798113600000 ms (approx via civil date helper)
+    let base_day = parse_query("updated:2026-12-24", 0i64)
+    assert base_day.updated_filters.len() == 1u64
+    let dec24_start = base_day.updated_filters[0u64].timestamp_ms
+    let now_ms = dec24_start + 12i64 * MS_PER_HOUR
+
+    let empty = parse_query("   ", now_ms)
+    assert empty.is_empty()
+    assert !empty.has_content_criteria()
+    assert empty.to_fts_query() == ""
+
+    // Filters + quoted phrase + boolean negation
+    let q = parse_query(
+        "tag:systems folder:Engineering/Core title:\"Rope Spec\" \"leaf node\" rust AND -java NOT python",
+        now_ms,
+    )
+    assert !q.is_empty()
+    assert q.has_content_criteria()
+    assert q.has_negation
+    assert !q.has_or
+    assert !q.has_regex
+    assert q.tag_filters.len() == 1u64
+    assert q.tag_filters[0u64] == "systems"
+    assert q.folder_filters.len() == 1u64
+    assert q.folder_filters[0u64] == "Engineering/Core"
+    assert q.title_filters.len() == 1u64
+    assert q.title_filters[0u64] == "Rope Spec"
+    assert q.terms.len() == 4u64
+    assert q.terms[0u64].kind == TermKind.Phrase
+    assert q.terms[0u64].text == "leaf node"
+    assert !q.terms[0u64].negated
+    assert q.terms[1u64].text == "rust"
+    assert !q.terms[1u64].negated
+    assert q.terms[2u64].text == "java"
+    assert q.terms[2u64].negated
+    assert q.terms[3u64].text == "python"
+    assert q.terms[3u64].negated
+    assert q.to_fts_query() == "leaf node rust"
+
+    // OR query
+    let q_or = parse_query("alpha OR beta", now_ms)
+    assert q_or.has_or
+    assert q_or.terms.len() == 2u64
+    assert !q_or.terms[0u64].is_or
+    assert q_or.terms[1u64].is_or
+    assert q_or.to_fts_query() == ""
+
+    // Regex literal with /i flag and escaped slash
+    let q_rx = parse_query("/foo\\/bar\\d+/i", now_ms)
+    assert q_rx.has_regex
+    assert q_rx.terms.len() == 1u64
+    assert q_rx.terms[0u64].kind == TermKind.Regex { case_insensitive: true }
+    assert q_rx.terms[0u64].text == "foo/bar\\d+"
+    assert q_rx.to_fts_query() == ""
+
+    // Date filters: >, >=, <, <=, relative 7d, today
+    let q_dates = parse_query(
+        "updated:>2026-12-20 updated:>=2026-12-20 updated:<2026-12-30 updated:>7d updated:today",
+        now_ms,
+    )
+    assert !q_dates.has_content_criteria()
+    assert q_dates.updated_filters.len() == 5u64
+    assert q_dates.updated_filters[0u64].op == DateOp.Gt
+    assert q_dates.updated_filters[1u64].op == DateOp.Gte
+    assert q_dates.updated_filters[2u64].op == DateOp.Lt
+    assert q_dates.updated_filters[3u64].op == DateOp.Gt
+    assert q_dates.updated_filters[3u64].timestamp_ms == now_ms - 7i64 * MS_PER_DAY
+    assert q_dates.updated_filters[4u64].op == DateOp.Eq
+    assert q_dates.updated_filters[4u64].timestamp_ms == dec24_start
+    assert q_dates.updated_filters[3u64].matches(now_ms - 1i64 * MS_PER_DAY)
+    assert !q_dates.updated_filters[3u64].matches(now_ms - 10i64 * MS_PER_DAY)
+    assert q_dates.updated_filters[4u64].matches(dec24_start + 3600i64 * 1000i64)
+    assert !q_dates.updated_filters[4u64].matches(dec24_start - 1i64)
+}
+
+// ============================================================================
+// 2. In-Note Search Tests (Chunk Boundaries, Unicode, Regex, O(log m) Nav)
+// ============================================================================
+
+test "in-note search: chunk boundary spanning, unicode offsets, and case modes" {
+    // Build a document > 8 KB so it spans multiple Rope leaf chunks (<= 4096 B each).
+    let doc = std.text.with_capacity(12_000u64)
+    let filler_idx: u64 = 0u64
+    while doc.len() < 3830u64 {
+        doc.push("padding line ")
+        std.text.push_u64(mut doc, filler_idx)
+        doc.push(" café 🚀\n")
+        filler_idx += 1u64
+    }
+    // Deliberately place a target near the ~3840-byte BULK_LEAF_BYTES boundary.
+    let marker_offset = doc.len()
+    doc.push("CROSS_BOUNDARY_TOKEN")
+    let pad2: u64 = 0u64
+    while pad2 < 120u64 {
+        doc.push("more filler text with naïve unicode data here.\n")
+        pad2 += 1u64
+    }
+    // Place another occurrence on a line with leading emoji/accented UTF-8 chars.
+    let uni_line_start = doc.len()
+    doc.push("🚀 café ")
+    let uni_col = doc.len() - uni_line_start
+    let uni_offset = doc.len()
+    doc.push("cross_boundary_token end\n")
+
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 2u64
+
+    // Case-insensitive search finds both occurrences with exact byte/line/col.
+    let res_ci = search_in_note(rope, "cross_boundary_token", InNoteOptions.default())?
+    assert res_ci.matches.len() == 2u64
+    assert !res_ci.truncated
+    assert res_ci.matches[0u64].byte_start == marker_offset
+    assert res_ci.matches[0u64].byte_end == marker_offset + 20u64
+    assert res_ci.matches[0u64].line == rope.byte_to_line(marker_offset)?
+    assert res_ci.matches[1u64].byte_start == uni_offset
+    assert res_ci.matches[1u64].col == uni_col
+    assert res_ci.matches[1u64].line == rope.byte_to_line(uni_offset)?
+
+    // Case-sensitive search finds only the lowercase one.
+    let res_cs = search_in_note(
+        rope,
+        "cross_boundary_token",
+        InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 100u64 },
+    )?
+    assert res_cs.matches.len() == 1u64
+    assert res_cs.matches[0u64].byte_start == uni_offset
+
+    // Non-ASCII case-insensitive search (Unicode fold).
+    let res_uni = search_in_note(rope, "CAFÉ", InNoteOptions.default())?
+    assert res_uni.matches.len() > 5u64
+}
+
+test "in-note search: regex mode, invalid regex error, and match #4000 jump" {
+    // Construct 4,500 lines each containing a unique token `item_NNNN`.
+    let doc = std.text.with_capacity(4500u64 * 24u64)
+    let i: u64 = 0u64
+    while i < 4500u64 {
+        doc.push("line ")
+        std.text.push_u64(mut doc, i)
+        doc.push(" marker_needle\n")
+        i += 1u64
+    }
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 10u64
+
+    let res = search_in_note(rope, "marker_needle", InNoteOptions.default())?
+    assert res.matches.len() == 4500u64
+    assert !res.truncated
+
+    // Direct jump to match #4000 (0-based index 3999)
+    let m4000 = res.matches[3999u64]
+    assert m4000.line == 3999u64
+    let line_off = rope.line_to_byte(m4000.line)?
+    assert m4000.byte_start >= line_off
+
+    // Viewport slice binary search
+    let (vlo, vhi) = viewport_match_slice(res.matches.view_of(), 3995u64, 4004u64)
+    assert vlo == 3995u64
+    assert vhi == 4005u64
+
+    // Next / prev wrap-around navigation
+    assert next_match_after(res.matches.view_of(), m4000.byte_start) == .Some(4000u64)
+    assert prev_match_before(res.matches.view_of(), m4000.byte_start) == .Some(3998u64)
+    assert next_match_after(res.matches.view_of(), res.matches[4499u64].byte_start) == .Some(0u64)
+    assert prev_match_before(res.matches.view_of(), 0u64) == .Some(4499u64)
+
+    // Regex search mode
+    let rx_res = search_in_note(
+        rope,
+        "line 400[0-4] marker",
+        InNoteOptions { case_sensitive: true, use_regex: true, max_matches: 100u64 },
+    )?
+    assert rx_res.matches.len() == 5u64
+    assert rx_res.matches[0u64].line == 4000u64
+    assert rx_res.matches[4u64].line == 4004u64
+
+    // Invalid regex fails with NoteError.RegexFailed
+    let bad = try {
+        search_in_note(
+            rope,
+            "[unclosed",
+            InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 10u64 },
+        )?
+    }
+    assert bad is .Err(bloodnote.types.NoteError.RegexFailed { .. })
+}
+
+test "in-note search edge case: high-frequency query on 10 MB note caps cleanly" {
+    // Construct a ~10 MB document with >800,000 occurrences of 'e' (10 'e's per 100 B line).
+    let line = "eeeeeeeeee abcdfghij abcdfghij abcdfghij abcdfghij abcdfghij abcdfghij abcdfghij abcdfghij abcdfghi\n"
+    let block = std.text.with_capacity(line.len() * 100u64)
+    let r: u64 = 0u64
+    while r < 100u64 {
+        block.push(line)
+        r += 1u64
+    }
+    let doc = std.text.with_capacity(block.len() * 1000u64)
+    let b: u64 = 0u64
+    while b < 1000u64 {
+        doc.push(block)
+        b += 1u64
+    }
+    assert doc.len() >= 10_000_000u64
+    let rope = bloodnote.rope.Rope.from_str(doc)
+
+    // Default cap (100,000) stops early and reports truncated=true without blowing memory.
+    let res = search_in_note(rope, "e", InNoteOptions.default())?
+    assert res.matches.len() == 100_000u64
+    assert res.truncated
+    assert res.matches[0u64].byte_start == 0u64
+    assert res.matches[0u64].byte_end == 1u64
+    assert res.matches[0u64].line == 0u64
+    assert res.matches[0u64].col == 0u64
+
+    // Tight cap (250) also caps cleanly with exact offsets.
+    let res_small = search_in_note(
+        rope,
+        "e",
+        InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 250u64 },
+    )?
+    assert res_small.matches.len() == 250u64
+    assert res_small.truncated
+    let last = res_small.matches[249u64]
+    assert last.byte_end == last.byte_start + 1u64
+    assert doc[last.byte_start..last.byte_end] == "e"
+    assert last.line == 24u64
+    assert last.col == 9u64
+}
+
+test "in-note search edge case: giant 200 KB single-line note O(1) col tracking" {
+    // 200 KB note with NO newline characters at all, containing 1,000 repeated tokens.
+    let seg = "abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij012345 tokX "
+    let doc = std.text.with_capacity(seg.len() * 1024u64)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        doc.push(seg)
+        i += 1u64
+    }
+    assert doc.len() >= 200_000u64
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.line_count() == 1u64
+    assert rope.leaf_count() > 20u64
+
+    // Literal case-insensitive scan: every match has line == 0 and col == byte_start.
+    let res_lit = search_in_note(rope, "tokx", InNoteOptions.default())?
+    assert res_lit.matches.len() == 1024u64
+    assert !res_lit.truncated
+    let k: u64 = 0u64
+    while k < res_lit.matches.len() {
+        let m = res_lit.matches[k]
+        assert m.line == 0u64
+        assert m.col == m.byte_start
+        assert m.byte_end == m.byte_start + 4u64
+        assert doc[m.byte_start..m.byte_end] == "tokX"
+        k += 1u64
+    }
+
+    // Regex scan on the same 200 KB single line.
+    let res_rx = search_in_note(
+        rope,
+        "tok[A-Z]",
+        InNoteOptions { case_sensitive: true, use_regex: true, max_matches: 2000u64 },
+    )?
+    assert res_rx.matches.len() == 1024u64
+    assert res_rx.matches[0u64].line == 0u64
+    assert res_rx.matches[0u64].col == res_rx.matches[0u64].byte_start
+    assert res_rx.matches[1023u64].line == 0u64
+    assert res_rx.matches[1023u64].col == res_rx.matches[1023u64].byte_start
+    assert res_rx.matches[1023u64].byte_start == res_lit.matches[1023u64].byte_start
+}
+
+test "in-note search edge case: multi-chunk spanning literal, regex, and UTF-8 boundary" {
+    // Build a >12 KB document so the rope has at least 3 leaves (<= 4096 B each, ~3840 B bulk).
+    // Place a 4,200-byte token starting near the end of chunk 0, spanning ALL of chunk 1,
+    // and ending inside chunk 2, plus a UTF-8 multi-byte marker right at a chunk seam.
+    let doc = std.text.with_capacity(14_000u64)
+    while doc.len() < 3700u64 {
+        doc.push("fill0123456789\n")
+    }
+    let span_line_start = doc.len()
+    doc.push("café🚀 ")
+    let span_offset = doc.len()
+    let long_needle = std.text.with_capacity(4220u64)
+    long_needle.push("SPAN_START_")
+    while long_needle.len() < 4200u64 {
+        long_needle.push("x")
+    }
+    long_needle.push("_SPAN_END")
+    doc.push(long_needle)
+    doc.push(" café🚀\n")
+    // Ensure a 3rd chunk exists with additional lines.
+    while doc.len() < 13_000u64 {
+        doc.push("trailing line with naïve UTF-8 text.\n")
+    }
+
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 3u64
+    let expected_line = rope.byte_to_line(span_offset)?
+    let expected_col = span_offset - span_line_start
+
+    // Case-sensitive literal spanning 3 chunks (chunk k -> k+1 -> k+2).
+    let res_lit = search_in_note(
+        rope,
+        long_needle,
+        InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 10u64 },
+    )?
+    assert res_lit.matches.len() == 1u64
+    assert res_lit.matches[0u64].byte_start == span_offset
+    assert res_lit.matches[0u64].byte_end == span_offset + long_needle.len()
+    assert res_lit.matches[0u64].line == expected_line
+    assert res_lit.matches[0u64].col == expected_col
+
+    // Regex spanning the same 3 chunks (starts in chunk 0, spans all of chunk 1, ends in chunk 2).
+    let res_rx = search_in_note(
+        rope,
+        "SPAN_START_x+_SPAN_END",
+        InNoteOptions { case_sensitive: true, use_regex: true, max_matches: 10u64 },
+    )?
+    assert res_rx.matches.len() == 1u64
+    assert res_rx.matches[0u64].byte_start == span_offset
+    assert res_rx.matches[0u64].byte_end == span_offset + long_needle.len()
+    assert res_rx.matches[0u64].line == expected_line
+    assert res_rx.matches[0u64].col == expected_col
+
+    // Literal spanning right across UTF-8 multi-byte prefix into ASCII token.
+    let utf8_needle = "café🚀 SPAN_START_"
+    let res_u8 = search_in_note(
+        rope,
+        utf8_needle,
+        InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 10u64 },
+    )?
+    assert res_u8.matches.len() == 1u64
+    assert res_u8.matches[0u64].byte_start == span_line_start
+    assert res_u8.matches[0u64].line == expected_line
+    assert res_u8.matches[0u64].col == 0u64
+}
+
+// ============================================================================
+// 3. Global Search & Quick Switcher Tests (MemFs + sqlite.Memory + Clock.Test)
+// ============================================================================
+
+test "global search: ranking (Title > Heading > Body), filters, snippets, and quick switcher" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let m_body = st_seed_note(
+            vault,
+            "n_body",
+            "Daily Notes",
+            "Personal",
+            ["journal"],
+            false,
+            "Line before\nMentioning nebula in body text.\nLine after\n",
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let m_heading = st_seed_note(
+            vault,
+            "n_heading",
+            "Architecture Overview",
+            "Engineering",
+            ["systems", "search"],
+            false,
+            "Intro line\n## Nebula Subsystem\nDetails about the search index.\n",
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let m_title = st_seed_note(
+            vault,
+            "n_title",
+            "Nebula Core Design",
+            "Engineering",
+            ["systems", "design"],
+            true,
+            "# Nebula Core Design\n\nComplete specification.\n",
+        )?
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let _m_excluded = st_seed_note(
+            vault,
+            "n_excl",
+            "Legacy Nebula",
+            "Archive",
+            ["old"],
+            false,
+            "# Legacy Nebula\n\nDeprecated implementation.\n",
+        )?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+        let opts = GlobalSearchOptions.default()
+
+        // Title > Heading > Body ranking
+        let hits = search_global_indexed("nebula -deprecated", now_ms, opts, tok)?
+        assert hits.len() == 3u64
+        assert hits[0u64].note_id == m_title.id
+        assert hits[1u64].note_id == m_heading.id
+        assert hits[2u64].note_id == m_body.id
+        assert hits[0u64].score > hits[1u64].score
+        assert hits[1u64].score > hits[2u64].score
+
+        // Multi-line context snippet with exact highlight span
+        assert hits[2u64].snippets.len() >= 1u64
+        let snip = hits[2u64].snippets[0u64]
+        assert snip.source == bloodnote.types.MatchSource.Body
+        assert snip.text.contains("Line before")
+        assert snip.text.contains("Line after")
+        assert snip.highlights.len() >= 1u64
+        let hl = snip.highlights[0u64]
+        assert snip.text[hl.start..hl.end] == "nebula"
+
+        // Filter combination: tag + folder
+        let filtered = search_global_indexed("tag:systems folder:Engineering nebula", now_ms, opts, tok)?
+        assert filtered.len() == 2u64
+        assert filtered[0u64].note_id == "n_title"
+        assert filtered[1u64].note_id == "n_heading"
+
+        // Regex search
+        let rx_hits = search_global_indexed("/sub\\w+/i", now_ms, opts, tok)?
+        assert rx_hits.len() == 1u64
+        assert rx_hits[0u64].note_id == "n_heading"
+
+        // Quick Switcher fuzzy search
+        let all_meta = bloodnote.storage.list_notes_meta(.None, .None)?
+        let qs = quick_switch("ncd", all_meta.view_of(), 5u64)
+        assert qs.len() >= 1u64
+        assert qs[0u64].note_id == "n_title"
+        assert qs[0u64].title_highlights.len() >= 1u64
+    }
+}
+
+test "global search: deterministic async cancellation and superseding generation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+        let _ = st_seed_note(vault, "n1", "Alpha Spec", "Work", ["spec"], false, "Alpha details here.\n")?
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+
+        let coord = SearchCoordinator.new()
+        let gen1 = coord.submit("alpha")
+        let src1 = std.tasks.CancelSource.new()
+        let tok1 = src1.token()
+        src1.cancel()
+
+        // Cancelled search MUST fail with NoteError.Cancelled
+        let res1 = search_global_async("alpha", now_ms, opts, tok1)
+        assert res1 is .Err(bloodnote.types.NoteError.Cancelled)
+        coord.cancel_current()
+
+        // Newer generation supersedes gen1; stale gen1 results are dropped
+        let gen2 = coord.submit("alpha")
+        assert gen2 > gen1
+        assert !coord.accept_results(gen1, "alpha")
+        assert coord.results_gen == 0u64
+
+        let src2 = std.tasks.CancelSource.new()
+        let tok2 = src2.token()
+        let res2 = search_global_async("alpha", now_ms, opts, tok2)
+        assert res2 is .Ok(_)
+        assert coord.accept_results(gen2, "alpha")
+        assert coord.is_up_to_date()
+        assert coord.results_gen == gen2
+
+        std.tasks.CancelSource.close(move src1)
+        std.tasks.CancelSource.close(move src2)
+    }
+}
+
+priv fn st_build_22kb_body(is_hit: bool) -> str {
+    let target_bytes: u64 = 22_200u64
+    let out: str = std.text.with_capacity(target_bytes + 256u64)
+    out.push("# Synthetic Note\n\n")
+    if is_hit {
+        out.push("## Hyperion Index Notes\n\n")
+        out.push("Context line before match.\n")
+        out.push("The hyperion search benchmark matches only a selective subset of notes.\n")
+        out.push("Context line after match.\n\n")
+    }
+    let chunk = "Plain Markdown paragraph describing local-first workflows, balanced trees, atomic saves, and fast incremental rendering across desktop platforms.\n"
+    while out.len() < target_bytes {
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn st_build_1_5mb_body() -> str {
+    let target_bytes: u64 = 1_500_000u64
+    let out: str = std.text.with_capacity(target_bytes + 512u64)
+    out.push("# Massive Archive Note\n\n")
+    let block = "Plain Markdown paragraph describing local-first workflows, balanced trees, atomic saves, and fast incremental rendering across desktop platforms.\n"
+    let repeat_line = std.text.with_capacity(block.len() * 16u64)
+    let r: u64 = 0u64
+    while r < 16u64 {
+        repeat_line.push(block)
+        r += 1u64
+    }
+    while out.len() + repeat_line.len() < target_bytes {
+        out.push(repeat_line)
+    }
+    out.push("\n## Deep Hyperion Tail Section\n")
+    out.push("Context before deep match.\n")
+    out.push("The hyperion search benchmark also scans massive 1.5 MB notes cleanly.\n")
+    out.push("Context after deep match.\n")
+    out
+}
+
+test "global search perf: 50 MB / 2,000 notes end-to-end FTS5 + MemFs median < 25 ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+        let filler_body = st_build_22kb_body(false)
+        let hit_body = st_build_22kb_body(true)
+        let huge_hit_body = st_build_1_5mb_body()
+        let hit_headings = bloodnote.storage.extract_headings_text(hit_body)
+        let filler_headings = bloodnote.storage.extract_headings_text(filler_body)
+        let huge_headings = bloodnote.storage.extract_headings_text(huge_hit_body)
+
+        let total_bytes: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            let is_huge = i == 0u64 || i == 400u64 || i == 800u64 || i == 1200u64
+            let is_hit = (i % 80u64) == 0u64
+            let body = if is_huge {
+                huge_hit_body
+            } else if is_hit {
+                hit_body
+            } else {
+                filler_body
+            }
+            let headings = if is_huge {
+                huge_headings
+            } else if is_hit {
+                hit_headings
+            } else {
+                filler_headings
+            }
+            let meta = bloodnote.types.NoteMeta {
+                id: "n_$i",
+                title: if i == 0u64 { "Hyperion Core Spec" } else { "Synthetic Note $i" },
+                folder: "Engineering",
+                tags: ["bench"],
+                created_at: 1_700_000_000_000i64,
+                updated_at: 1_700_000_000_000i64 + i.to_i64() * 1000i64,
+                pinned: i == 0u64,
+                byte_len: body.len(),
+                line_count: if is_huge { 10_500u64 } else { 310u64 },
+                excerpt: "Synthetic note excerpt.",
+                path: bloodnote.storage.note_path_for(vault, "n_$i"),
+            }
+            let content = bloodnote.storage.format_note_file(meta, body)
+            let fd: std.os.Fd = try {
+                std.sys.Fs.open(meta.path, std.sys.OpenHow.Truncate)?
+            } catch {
+                e => fail bloodnote.effects.io_err(e),
+            }
+            let write_res: Option<std.sys.IoError> = try {
+                let raw_bytes: [u8] = content
+                std.sys.Fs.write_all(fd, raw_bytes)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if write_res is .Some(e) {
+                fail bloodnote.effects.io_err(e)
+            }
+            bloodnote.storage.upsert_note_index(meta, headings, body)?
+            total_bytes += body.len()
+            i += 1u64
+        }
+        assert total_bytes >= 50_000_000u64
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // Warmup
+        let warm = search_global_indexed("hyperion", now_ms, opts, tok)?
+        assert warm.len() == 25u64
+        assert warm[0u64].note_id == "n_0"
+        assert warm[0u64].snippets.len() >= 1u64
+
+        let samples_ns: Vec<u64> = []
+        let s: u64 = 0u64
+        while s < 10u64 {
+            let t0 = std.perf.now_ns()
+            let hits = search_global_indexed("hyperion", now_ms, opts, tok)?
+            let t1 = std.perf.now_ns()
+            assert hits.len() == 25u64
+            samples_ns.push(t1 - t0)
+            s += 1u64
+        }
+        // Sort samples ascending
+        let a: u64 = 1u64
+        while a < samples_ns.len() {
+            let key = samples_ns[a]
+            let j = a
+            while j > 0u64 && samples_ns[j - 1u64] > key {
+                samples_ns[j] = samples_ns[j - 1u64]
+                j -= 1u64
+            }
+            samples_ns[j] = key
+            a += 1u64
+        }
+        let min_ns = samples_ns[0u64]
+        let med_ns = (samples_ns[4u64] + samples_ns[5u64]) / 2u64
+        let max_ns = samples_ns[9u64]
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("perf global_search_50mb_2000_notes_fts5: bytes=${total_bytes} min_ns=${min_ns} median_ns=${med_ns} max_ns=${max_ns}")
+        }
+        assert med_ns < 25_000_000u64
+    }
+}
+
+// ============================================================================
+// 4. Formal Verification (pkg/verify) — Search Cancellation Lifecycle
+// ============================================================================
+
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub enum SearchModelPhase {
+    @verify.Statechart(initial: true, label: "Idle")
+    Idle,
+    @verify.Statechart(label: "Searching")
+    Searching,
+    @verify.Statechart(label: "Cancelled")
+    Cancelled,
+    @verify.Statechart(label: "Accepted")
+    Accepted,
+}
+
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub struct SearchModelState {
+    pub phase: SearchModelPhase,
+    pub active_gen: u8,
+    pub in_flight_gen: u8,
+    pub stale_pending_gen: u8,
+    pub results_gen: u8,
+    pub stale_accepted: bool,
+    pub max_gen: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum SearchModelAct {
+    TypeNewQuery,
+    WorkerCompleteCurrent,
+    WorkerCompleteStale,
+    WorkerCancelled,
+    FinishCycle,
+}
+
+@derive(Eq, Copy)
+pub enum SearchFault {
+    None,
+    /// Deliberately omits the `gen == active_gen` check when accepting worker results.
+    SkipGenerationGuard,
+}
+
+@derive(Copy)
+pub struct SearchLifecycleSpec {
+    pub max_gen: u8,
+    pub fault: SearchFault,
+}
+
+impl verify.Model<SearchModelState, SearchModelAct> for SearchLifecycleSpec {
+    fn init(m: Self, mut out: Vec<SearchModelState>) {
+        out.push(SearchModelState {
+            phase: SearchModelPhase.Idle,
+            active_gen: 0u8,
+            in_flight_gen: 0u8,
+            stale_pending_gen: 0u8,
+            results_gen: 0u8,
+            stale_accepted: false,
+            max_gen: m.max_gen,
+        })
+    }
+
+    fn actions(_m: Self, s: SearchModelState, mut out: Vec<SearchModelAct>) {
+        match s.phase {
+            SearchModelPhase.Idle => {
+                if s.active_gen < s.max_gen {
+                    out.push(SearchModelAct.TypeNewQuery)
+                }
+                if s.stale_pending_gen > 0u8 {
+                    out.push(SearchModelAct.WorkerCompleteStale)
+                }
+            }
+            SearchModelPhase.Searching => {
+                if s.active_gen < s.max_gen {
+                    out.push(SearchModelAct.TypeNewQuery)
+                }
+                out.push(SearchModelAct.WorkerCompleteCurrent)
+                out.push(SearchModelAct.WorkerCancelled)
+                if s.stale_pending_gen > 0u8 {
+                    out.push(SearchModelAct.WorkerCompleteStale)
+                }
+            }
+            SearchModelPhase.Cancelled => {
+                out.push(SearchModelAct.FinishCycle)
+            }
+            SearchModelPhase.Accepted => {
+                out.push(SearchModelAct.FinishCycle)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SearchModelState, a: SearchModelAct) -> Option<SearchModelState> {
+        match a {
+            SearchModelAct.TypeNewQuery => {
+                if s.active_gen >= s.max_gen {
+                    return .None
+                }
+                let next_gen = s.active_gen + 1u8
+                // Superseding an in-flight worker leaves a potential delayed stale delivery.
+                let new_stale = if s.in_flight_gen > 0u8 { s.in_flight_gen } else { s.stale_pending_gen }
+                .Some(SearchModelState {
+                    phase: SearchModelPhase.Searching,
+                    active_gen: next_gen,
+                    in_flight_gen: next_gen,
+                    stale_pending_gen: new_stale,
+                    ..s
+                })
+            }
+            SearchModelAct.WorkerCompleteCurrent => {
+                if !(s.phase is SearchModelPhase.Searching) || s.in_flight_gen == 0u8 {
+                    return .None
+                }
+                .Some(SearchModelState {
+                    phase: SearchModelPhase.Accepted,
+                    results_gen: s.in_flight_gen,
+                    in_flight_gen: 0u8,
+                    ..s
+                })
+            }
+            SearchModelAct.WorkerCompleteStale => {
+                if s.stale_pending_gen == 0u8 {
+                    return .None
+                }
+                let stale_gen = s.stale_pending_gen
+                if m.fault is SearchFault.SkipGenerationGuard {
+                    // BUGGY mutant: overwrites UI state with superseded generation results!
+                    .Some(SearchModelState {
+                        results_gen: stale_gen,
+                        stale_pending_gen: 0u8,
+                        stale_accepted: true,
+                        ..s
+                    })
+                } else {
+                    // Sound coordinator: drops stale result (`stale_gen != active_gen`).
+                    .Some(SearchModelState {
+                        stale_pending_gen: 0u8,
+                        ..s
+                    })
+                }
+            }
+            SearchModelAct.WorkerCancelled => {
+                if !(s.phase is SearchModelPhase.Searching) {
+                    return .None
+                }
+                .Some(SearchModelState {
+                    phase: SearchModelPhase.Cancelled,
+                    in_flight_gen: 0u8,
+                    ..s
+                })
+            }
+            SearchModelAct.FinishCycle => {
+                match s.phase {
+                    SearchModelPhase.Cancelled | SearchModelPhase.Accepted => {
+                        .Some(SearchModelState {
+                            phase: SearchModelPhase.Idle,
+                            ..s
+                        })
+                    }
+                    _ => .None,
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SearchModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. Superseded results must NEVER be accepted into UI state.
+        if s.stale_accepted || s.results_gen > s.active_gen {
+            broken.push(verify.FailureId.invariant("generation_guard", verify.FailureKind.Custom("no_stale_results")))
+        }
+        // 2. At most one active in-flight generation, never ahead of active_gen.
+        if s.in_flight_gen > s.active_gen {
+            broken.push(verify.FailureId.invariant("generation_guard", verify.FailureKind.Custom("monotonic_gen")))
+        }
+        // 3. Idle state never leaves a dangling in-flight worker.
+        if s.phase is SearchModelPhase.Idle && s.in_flight_gen != 0u8 {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("idle_no_in_flight")))
+        }
+    }
+}
+
+impl verify.Named<SearchModelAct> for SearchLifecycleSpec {
+    fn action_name(_m: Self, a: SearchModelAct) -> str {
+        match a {
+            SearchModelAct.TypeNewQuery => "type_new_query",
+            SearchModelAct.WorkerCompleteCurrent => "worker_complete_current",
+            SearchModelAct.WorkerCompleteStale => "worker_complete_stale",
+            SearchModelAct.WorkerCancelled => "worker_cancelled",
+            SearchModelAct.FinishCycle => "finish_cycle",
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum SearchPred { IsIdle, NotIdle }
+
+@derive(Eq, Hash, Copy)
+pub enum SearchLaw { WorkerFinish, CycleFinish }
+
+impl verify.Temporal<SearchModelState, SearchModelAct, SearchPred, SearchLaw> for SearchLifecycleSpec {
+    fn holds(_m: Self, p: SearchPred, s: SearchModelState) -> bool {
+        match p {
+            SearchPred.IsIdle => s.phase is SearchModelPhase.Idle,
+            SearchPred.NotIdle => !(s.phase is SearchModelPhase.Idle),
+        }
+    }
+
+    fn law(_m: Self, a: SearchModelAct) -> Option<SearchLaw> {
+        match a {
+            SearchModelAct.WorkerCompleteCurrent | SearchModelAct.WorkerCancelled => .Some(SearchLaw.WorkerFinish),
+            SearchModelAct.FinishCycle => .Some(SearchLaw.CycleFinish),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: SearchLaw) -> u8 {
+        match law {
+            SearchLaw.WorkerFinish => 0u8,
+            SearchLaw.CycleFinish => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<SearchPred>>, mut fair: Vec<verify.Fairness<SearchLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: SearchPred.NotIdle, response: SearchPred.IsIdle })
+        props.push(verify.Property.AlwaysEventually { pred: SearchPred.IsIdle })
+        fair.push(verify.Fairness.Weak { law: SearchLaw.WorkerFinish })
+        fair.push(verify.Fairness.Weak { law: SearchLaw.CycleFinish })
+    }
+}
+
+test "search cancellation lifecycle: pkg/verify safety, liveness, and mutation gate" {
+    let model = SearchLifecycleSpec { max_gen: 3u8, fault: SearchFault.None }
+    let sp = verify.spec<SearchLifecycleSpec, SearchModelState, SearchModelAct>(model)
+    let found = sp.try_explore(.{ name: "bloodnote_search_lifecycle", deadlock: false })
+
+    let ok_safety: bool = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("verify search_lifecycle: states=${states} edges=${edges} depth=${depth}")
+            }
+            states >= 10u64 && edges >= 15u64 && depth >= 3u32
+        }
+        _ => false,
+    }
+    assert ok_safety
+
+    let live = sp.try_liveness(found.space, .{ name: "bloodnote_search_lifecycle_live" })
+    assert live is verify.Proof.Proved { .. }
+
+    // Mutation gate: removing the generation guard MUST break `no_stale_results`.
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "skip_generation_guard",
+            verify.spec<SearchLifecycleSpec, SearchModelState, SearchModelAct>(
+                SearchLifecycleSpec { max_gen: 3u8, fault: SearchFault.SkipGenerationGuard },
+            )
+                .try_explore(.{ name: "bloodnote_search_lifecycle", deadlock: false })
+                .verdict,
+            op: Option.Some("generation_guard"),
+            kind: Option.Some(verify.FailureKind.Custom("no_stale_results")),
+        ),
+    ]
+    assert verify.all_break(checks) == Result.Ok(1u64)
+}

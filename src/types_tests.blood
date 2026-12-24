@@ -1,0 +1,25 @@
+namespace bloodnote.types
+
+test "core types and contracts" {
+    let r = byte_range(4u64, 12u64)
+    assert r.len() == 8u64
+    assert !r.is_empty()
+
+    let sel = Selection { anchor: 20u64, caret: 5u64 }
+    let ord = sel.ordered()
+    assert ord.start == 5u64
+    assert ord.end == 20u64
+    assert !sel.is_collapsed()
+
+    let c = Selection.caret_only(7u64)
+    assert c.is_collapsed()
+
+    assert HeadingLevel.check(1u8).is_some()
+    assert HeadingLevel.check(6u8).is_some()
+    assert HeadingLevel.check(0u8).is_none()
+    assert HeadingLevel.check(7u8).is_none()
+
+    let f = fold_range(10u64, 42u64)
+    assert f.start_line == 11u64
+    assert f.end_line == 42u64
+}

@@ -1,0 +1,1864 @@
+namespace bloodnote.layout
+
+// Virtualized viewport layout, lazy Fenwick-tree row height cache,
+// incremental single-line Markdown styler, UTF-8 safe word wrapper,
+// and virtualized sidebar list windowing for BloodNote.
+//
+// Strictly pure (`needs {}`) and decoupled from `bloodnote.outline`:
+// callers map `visible_row -> logical_line` and supply folded-line counts
+// via callbacks so `bloodnote.layout` composes cleanly in `bloodnote.ui`.
+
+pub const OVERSCAN_LINES: u64 = 25u64
+pub const SIDEBAR_OVERSCAN: u64 = 8u64
+pub const SPARSE_PROMOTE_LIMIT: u64 = 1024u64
+pub const MAX_STYLED_LINE_BYTES: u64 = 16384u64
+pub const MAX_WRAP_SEGMENTS_PER_LINE: u64 = 256u64
+
+// ============================================================================
+// Pure bit & numeric helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn lowbit(x: u64) -> u64 {
+    x & (0u64 - x)
+}
+
+priv fn highest_pow2_le(n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    loop (p: u64 = 1u64) {
+        let next = p << 1u64
+        if next == 0u64 || next > n {
+            break p
+        }
+        continue(next)
+    }
+}
+
+priv fn ceil_nonneg_u64(x: f64) -> u64 {
+    if x <= 0.0 {
+        return 0u64
+    }
+    let truncated = x.to_u64()
+    if truncated.to_f64() < x {
+        truncated + 1u64
+    } else {
+        truncated
+    }
+}
+
+priv fn fenwick_add(mut bit: Vec<f64>, n: u64, row_zero_based: u64, delta: f64) {
+    loop (idx: u64 = row_zero_based + 1u64) {
+        if idx > n {
+            break ()
+        }
+        bit[idx] = bit[idx] + delta
+        continue(idx + lowbit(idx))
+    }
+}
+
+priv fn fenwick_prefix(bit: [f64], count: u64) -> f64 {
+    loop (idx: u64 = count, sum: f64 = 0.0) {
+        if idx == 0u64 {
+            break sum
+        }
+        let next_sum = sum + bit[idx]
+        continue(idx - lowbit(idx), next_sum)
+    }
+}
+
+priv fn zero_f64_vec(len: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        v.push(0.0)
+    }
+    v
+}
+
+priv fn zero_u8_vec(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn fenwick_build_linear(deltas: [f64], n: u64) -> Vec<f64> {
+    let bit = zero_f64_vec(n + 1u64)
+    for i in 0u64..n {
+        let idx = i + 1u64
+        let next_val = bit[idx] + deltas[i]
+        bit[idx] = next_val
+        let parent = idx + lowbit(idx)
+        if parent <= n {
+            bit[parent] = bit[parent] + next_val
+        }
+    }
+    bit
+}
+
+// ============================================================================
+// Lazy Row Height Cache (Hybrid Sparse -> Dense Fenwick Tree / BIT)
+// ============================================================================
+
+@derive(Copy)
+priv struct SparseEntry {
+    priv row: u64,
+    priv delta: f64,
+}
+
+priv fn sparse_lower_bound(entries: [SparseEntry], row: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if entries[mid].row < row {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn sparse_prefix_before(entries: [SparseEntry], prefix: [f64], row: u64) -> f64 {
+    if entries.len == 0u64 {
+        return 0.0
+    }
+    let idx = sparse_lower_bound(entries, row)
+    if idx == 0u64 {
+        0.0
+    } else {
+        prefix[idx - 1u64]
+    }
+}
+
+priv fn sparse_rebuild_prefix_from(entries: [SparseEntry], mut prefix: Vec<f64>, from_idx: u64) {
+    let m = entries.len
+    while prefix.len() > m {
+        let _ = prefix.pop() catch { NotFound => break () }
+    }
+    while prefix.len() < m {
+        prefix.push(0.0)
+    }
+    let start = if from_idx > m { m } else { from_idx }
+    let acc: f64 = if start > 0u64 { prefix[start - 1u64] } else { 0.0 }
+    for i in start..m {
+        acc = acc + entries[i].delta
+        prefix[i] = acc
+    }
+}
+
+priv fn pop_sparse_entry(mut v: Vec<SparseEntry>) {
+    let _ = v.pop() catch { NotFound => return }
+}
+
+priv fn promote_to_dense(mut c: LineHeightCache) {
+    let n = c.row_count_val
+    let deltas = zero_f64_vec(n)
+    let measured = zero_u8_vec(n)
+    let count = c.sparse.len()
+    for i in 0u64..count {
+        let e = c.sparse[i]
+        if e.row < n {
+            deltas[e.row] = e.delta
+            measured[e.row] = 1u8
+        }
+    }
+    let bit_delta = fenwick_build_linear(deltas.view_of(), n)
+    c.deltas = deltas
+    c.measured = measured
+    c.bit_delta = bit_delta
+    c.sparse = Vec.new()
+    c.sparse_prefix = Vec.new()
+    c.dense = true
+}
+
+priv fn abs_del_u64(delta_rows: i64) -> u64 {
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if delta_rows == i64_min {
+        9223372036854775808u64
+    } else {
+        (0i64 - delta_rows).to_u64()
+    }
+}
+
+priv fn apply_sparse_delta(
+    old_n: u64,
+    sparse: [SparseEntry],
+    edit_row: u64,
+    delta_rows: i64,
+) -> (u64, Vec<SparseEntry>) {
+    let m = sparse.len
+    if delta_rows > 0i64 {
+        let add = delta_rows.to_u64()
+        let new_n = old_n + add
+        let next: Vec<SparseEntry> = Vec.with_capacity(m)
+        for i in 0u64..m {
+            let e = sparse[i]
+            let new_row = if e.row >= edit_row { e.row + add } else { e.row }
+            if new_row != edit_row && new_row < new_n {
+                next.push(SparseEntry { row: new_row, delta: e.delta })
+            }
+        }
+        return (new_n, next)
+    }
+    let del = abs_del_u64(delta_rows)
+    let new_n = if del >= old_n { 0u64 } else { old_n - del }
+    let del_end = edit_row + del
+    let next: Vec<SparseEntry> = Vec.with_capacity(m)
+    for i in 0u64..m {
+        let e = sparse[i]
+        if e.row < edit_row {
+            if e.row < new_n {
+                next.push(e)
+            }
+        } else if e.row >= del_end {
+            let new_row = e.row - del
+            if new_row != edit_row && new_row < new_n {
+                next.push(SparseEntry { row: new_row, delta: e.delta })
+            }
+        }
+    }
+    (new_n, next)
+}
+
+/// Lazy row height cache storing per-row deltas relative to `default_height`.
+///
+/// Starts in zero-allocation Sparse mode (`O(1)` initialization even for 1M+
+/// lines, `O(log m)` lookups, and `O(m)` incremental `apply_line_delta` edits).
+/// Automatically promotes to a dense Fenwick tree (BIT) once more than
+/// `SPARSE_PROMOTE_LIMIT` rows are measured.
+pub struct LineHeightCache {
+    priv row_count_val: u64,
+    priv default_height_val: f64,
+    priv dense: bool,
+    priv sparse: Vec<SparseEntry>,
+    priv sparse_prefix: Vec<f64>,
+    priv deltas: Vec<f64>,
+    priv measured: Vec<u8>,
+    priv bit_delta: Vec<f64>,
+    priv measured_total: u64,
+}
+
+/// Creates a lazy cache for `row_count` rows, each initially `default_height` pixels tall.
+/// Allocates 0 bytes and runs in `O(1)`.
+pub fn LineHeightCache.new(row_count: u64, default_height: f64) -> LineHeightCache
+    requires default_height > 0.0
+{
+    LineHeightCache {
+        row_count_val: row_count,
+        default_height_val: default_height,
+        dense: false,
+        sparse: Vec.new(),
+        sparse_prefix: Vec.new(),
+        deltas: Vec.new(),
+        measured: Vec.new(),
+        bit_delta: Vec.new(),
+        measured_total: 0u64,
+    }
+}
+
+/// Number of rows tracked by this cache (`O(1)`).
+pub fn LineHeightCache.row_count(c: LineHeightCache) -> u64 {
+    c.row_count_val
+}
+
+/// Default unmeasured row height (`O(1)`).
+pub fn LineHeightCache.default_height(c: LineHeightCache) -> f64 {
+    c.default_height_val
+}
+
+/// Exact number of rows whose actual wrapped height has been measured (`O(1)`).
+pub fn LineHeightCache.measured_count(c: LineHeightCache) -> u64 {
+    c.measured_total
+}
+
+/// Returns whether `row` currently holds a measured height (`O(log m)` sparse, `O(1)` dense).
+pub fn LineHeightCache.is_measured(c: LineHeightCache, row: u64) -> bool
+    requires row < c.row_count_val
+{
+    if c.dense {
+        return c.measured[row] != 0u8
+    }
+    let idx = sparse_lower_bound(c.sparse.view_of(), row)
+    idx < c.sparse.len() && c.sparse[idx].row == row
+}
+
+/// Current height of `row` (`O(log m)` sparse, `O(1)` dense).
+pub fn LineHeightCache.row_height(c: LineHeightCache, row: u64) -> f64
+    requires row < c.row_count_val
+{
+    if c.dense {
+        return c.default_height_val + c.deltas[row]
+    }
+    let idx = sparse_lower_bound(c.sparse.view_of(), row)
+    if idx < c.sparse.len() && c.sparse[idx].row == row {
+        c.default_height_val + c.sparse[idx].delta
+    } else {
+        c.default_height_val
+    }
+}
+
+/// Exact top Y coordinate of `row` (`O(log m)` sparse, `O(log n)` dense).
+/// Supports `row == row_count()` for total height.
+pub fn LineHeightCache.y_offset_for_row(c: LineHeightCache, row: u64) -> f64
+    requires row <= c.row_count_val
+{
+    if c.dense {
+        return row.to_f64() * c.default_height_val + fenwick_prefix(c.bit_delta.view_of(), row)
+    }
+    row.to_f64() * c.default_height_val + sparse_prefix_before(c.sparse.view_of(), c.sparse_prefix.view_of(), row)
+}
+
+/// Total virtual document height in pixels (`O(1)` sparse, `O(log n)` dense).
+pub fn LineHeightCache.total_height(c: LineHeightCache) -> f64 {
+    if c.dense {
+        return c.row_count_val.to_f64() * c.default_height_val + fenwick_prefix(c.bit_delta.view_of(), c.row_count_val)
+    }
+    let m = c.sparse.len()
+    let total_delta = if m == 0u64 { 0.0 } else { c.sparse_prefix[m - 1u64] }
+    c.row_count_val.to_f64() * c.default_height_val + total_delta
+}
+
+/// Maps a Y pixel coordinate to `(row_idx, y_within_row)` in `O(log m)` sparse / `O(log n)` dense.
+pub fn LineHeightCache.row_at_y(c: LineHeightCache, y: f64) -> (u64, f64) {
+    let n = c.row_count_val
+    if n == 0u64 || y <= 0.0 {
+        return (0u64, 0.0)
+    }
+    let total = c.total_height()
+    if y >= total {
+        let last = n - 1u64
+        return (last, c.row_height(last))
+    }
+
+    let cand = if c.dense {
+        let start_mask = highest_pow2_le(n)
+        let lifted_pos = loop (mask: u64 = start_mask, pos: u64 = 0u64, acc: f64 = 0.0) {
+            if mask == 0u64 {
+                break pos
+            }
+            let next = pos + mask
+            if next <= n {
+                let block_sum = mask.to_f64() * c.default_height_val + c.bit_delta[next]
+                if acc + block_sum <= y {
+                    continue(mask >> 1u64, next, acc + block_sum)
+                }
+            }
+            continue(mask >> 1u64, pos, acc)
+        }
+        if lifted_pos >= n { n - 1u64 } else { lifted_pos }
+    } else {
+        let m = c.sparse.len()
+        let d = c.default_height_val
+        if m == 0u64 {
+            let raw = (y / d).to_u64()
+            if raw >= n { n - 1u64 } else { raw }
+        } else {
+            let lo: u64 = 0u64
+            let hi: u64 = m
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1u64)
+                let e = c.sparse[mid]
+                let bot = (e.row + 1u64).to_f64() * d + c.sparse_prefix[mid]
+                if bot <= y {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < m {
+                let e = c.sparse[lo]
+                let prev_prefix = if lo > 0u64 { c.sparse_prefix[lo - 1u64] } else { 0.0 }
+                let top_k = e.row.to_f64() * d + prev_prefix
+                if y >= top_k {
+                    e.row
+                } else {
+                    let gap_start = if lo > 0u64 { c.sparse[lo - 1u64].row + 1u64 } else { 0u64 }
+                    let gap_start_y = gap_start.to_f64() * d + prev_prefix
+                    let rel = if y > gap_start_y { y - gap_start_y } else { 0.0 }
+                    let off = (rel / d).to_u64()
+                    let raw = gap_start + off
+                    if raw >= e.row { e.row - 1u64 } else { raw }
+                }
+            } else {
+                let last_e = c.sparse[m - 1u64]
+                let gap_start = last_e.row + 1u64
+                let prev_prefix = c.sparse_prefix[m - 1u64]
+                let gap_start_y = gap_start.to_f64() * d + prev_prefix
+                let rel = if y > gap_start_y { y - gap_start_y } else { 0.0 }
+                let off = (rel / d).to_u64()
+                let raw = gap_start + off
+                if raw >= n { n - 1u64 } else { raw }
+            }
+        }
+    }
+
+    // Reconcile any floating-point rounding drift against exact prefix sum.
+    let final_row = loop (row: u64 = cand) {
+        let top = c.y_offset_for_row(row)
+        if y < top && row > 0u64 {
+            continue(row - 1u64)
+        }
+        let h = c.row_height(row)
+        if y >= top + h && row + 1u64 < n {
+            continue(row + 1u64)
+        }
+        break row
+    }
+    let row_top = c.y_offset_for_row(final_row)
+    let within = if y > row_top { y - row_top } else { 0.0 }
+    (final_row, within)
+}
+
+/// Records a measured wrapped height for `row`.
+/// Promotes automatically from Sparse mode to dense Fenwick mode once
+/// `measured_count() > SPARSE_PROMOTE_LIMIT`.
+/// Returns `new_height - old_height` so callers can keep scroll anchors steady.
+pub fn LineHeightCache.set_measured_height(mut c: LineHeightCache, row: u64, height: f64) -> f64
+    requires row < c.row_count_val && height > 0.0
+{
+    if c.dense {
+        let old_delta = c.deltas[row]
+        let old_height = c.default_height_val + old_delta
+        let new_delta = height - c.default_height_val
+        let delta_change = new_delta - old_delta
+        if c.measured[row] == 0u8 {
+            c.measured[row] = 1u8
+            c.measured_total = c.measured_total + 1u64
+        }
+        if delta_change != 0.0 {
+            c.deltas[row] = new_delta
+            fenwick_add(mut c.bit_delta, c.row_count_val, row, delta_change)
+        }
+        return height - old_height
+    }
+
+    let m = c.sparse.len()
+    let idx = sparse_lower_bound(c.sparse.view_of(), row)
+    if idx < m && c.sparse[idx].row == row {
+        let old_delta = c.sparse[idx].delta
+        let old_height = c.default_height_val + old_delta
+        let new_delta = height - c.default_height_val
+        let delta_change = new_delta - old_delta
+        if delta_change != 0.0 {
+            c.sparse[idx] = SparseEntry { row, delta: new_delta }
+            sparse_rebuild_prefix_from(c.sparse.view_of(), mut c.sparse_prefix, idx)
+        }
+        return height - old_height
+    }
+
+    let new_delta = height - c.default_height_val
+    c.sparse.push(SparseEntry { row, delta: new_delta })
+    c.sparse_prefix.push(0.0)
+    let shift_idx = m
+    while shift_idx > idx {
+        c.sparse[shift_idx] = c.sparse[shift_idx - 1u64]
+        shift_idx = shift_idx - 1u64
+    }
+    c.sparse[idx] = SparseEntry { row, delta: new_delta }
+    c.measured_total = c.measured_total + 1u64
+    sparse_rebuild_prefix_from(c.sparse.view_of(), mut c.sparse_prefix, idx)
+    if c.sparse.len() > SPARSE_PROMOTE_LIMIT {
+        promote_to_dense(mut c)
+    }
+    new_delta
+}
+
+/// Resets `row` back to `default_height` and marks it unmeasured.
+pub fn LineHeightCache.invalidate_row(mut c: LineHeightCache, row: u64)
+    requires row < c.row_count_val
+{
+    if c.dense {
+        if c.measured[row] != 0u8 {
+            c.measured[row] = 0u8
+            c.measured_total = c.measured_total - 1u64
+        }
+        let old_delta = c.deltas[row]
+        if old_delta != 0.0 {
+            c.deltas[row] = 0.0
+            fenwick_add(mut c.bit_delta, c.row_count_val, row, 0.0 - old_delta)
+        }
+        return
+    }
+    let m = c.sparse.len()
+    let idx = sparse_lower_bound(c.sparse.view_of(), row)
+    if idx < m && c.sparse[idx].row == row {
+        let last = m - 1u64
+        let shift = idx
+        while shift < last {
+            c.sparse[shift] = c.sparse[shift + 1u64]
+            shift = shift + 1u64
+        }
+        pop_sparse_entry(mut c.sparse)
+        c.measured_total = c.measured_total - 1u64
+        sparse_rebuild_prefix_from(c.sparse.view_of(), mut c.sparse_prefix, idx)
+    }
+}
+
+/// Incrementally updates the cache when `delta_rows` logical lines are inserted
+/// (`delta_rows > 0`) or deleted (`delta_rows < 0`) at `edit_row`, invalidating
+/// `edit_row` so it will be re-measured on the next frame.
+///
+/// In Sparse mode this runs in `O(m)` with zero large allocations even on a
+/// 150,000-line note. In Dense mode it falls back to Sparse when
+/// `measured_count() <= SPARSE_PROMOTE_LIMIT`, otherwise shifts and rebuilds
+/// the Fenwick tree in `O(n)`.
+pub fn LineHeightCache.apply_line_delta(mut c: LineHeightCache, edit_row: u64, delta_rows: i64) {
+    if delta_rows == 0i64 {
+        if edit_row < c.row_count_val {
+            c.invalidate_row(edit_row)
+        }
+        return
+    }
+
+    if !c.dense {
+        let (new_n, next_sparse) = apply_sparse_delta(c.row_count_val, c.sparse.view_of(), edit_row, delta_rows)
+        let next_prefix = zero_f64_vec(next_sparse.len())
+        sparse_rebuild_prefix_from(next_sparse.view_of(), mut next_prefix, 0u64)
+        c.row_count_val = new_n
+        c.sparse = next_sparse
+        c.sparse_prefix = next_prefix
+        c.measured_total = c.sparse.len()
+        return
+    }
+
+    let old_n = c.row_count_val
+    if c.measured_total <= SPARSE_PROMOTE_LIMIT {
+        let extracted: Vec<SparseEntry> = Vec.with_capacity(c.measured_total)
+        for r in 0u64..old_n {
+            if c.measured[r] != 0u8 {
+                extracted.push(SparseEntry { row: r, delta: c.deltas[r] })
+            }
+        }
+        let (new_n, next_sparse) = apply_sparse_delta(old_n, extracted.view_of(), edit_row, delta_rows)
+        let next_prefix = zero_f64_vec(next_sparse.len())
+        sparse_rebuild_prefix_from(next_sparse.view_of(), mut next_prefix, 0u64)
+        c.row_count_val = new_n
+        c.sparse = next_sparse
+        c.sparse_prefix = next_prefix
+        c.deltas = Vec.new()
+        c.measured = Vec.new()
+        c.bit_delta = Vec.new()
+        c.measured_total = c.sparse.len()
+        c.dense = false
+        return
+    }
+
+    let new_n = if delta_rows > 0i64 {
+        old_n + delta_rows.to_u64()
+    } else {
+        let del = abs_del_u64(delta_rows)
+        if del >= old_n { 0u64 } else { old_n - del }
+    }
+    let new_deltas = zero_f64_vec(new_n)
+    let new_measured = zero_u8_vec(new_n)
+    let new_measured_total: u64 = 0u64
+
+    if delta_rows > 0i64 {
+        let add = delta_rows.to_u64()
+        let split = if edit_row < old_n { edit_row } else { old_n }
+        for r in 0u64..split {
+            new_deltas[r] = c.deltas[r]
+            new_measured[r] = c.measured[r]
+            if new_measured[r] != 0u8 {
+                new_measured_total = new_measured_total + 1u64
+            }
+        }
+        for r in split..old_n {
+            let dst = r + add
+            if dst < new_n {
+                new_deltas[dst] = c.deltas[r]
+                new_measured[dst] = c.measured[r]
+                if new_measured[dst] != 0u8 {
+                    new_measured_total = new_measured_total + 1u64
+                }
+            }
+        }
+    } else {
+        let del = abs_del_u64(delta_rows)
+        let prefix_end = if edit_row < old_n { edit_row } else { old_n }
+        let safe_prefix = if prefix_end < new_n { prefix_end } else { new_n }
+        for r in 0u64..safe_prefix {
+            new_deltas[r] = c.deltas[r]
+            new_measured[r] = c.measured[r]
+            if new_measured[r] != 0u8 {
+                new_measured_total = new_measured_total + 1u64
+            }
+        }
+        let tail_start = edit_row + del
+        if tail_start < old_n {
+            for r in tail_start..old_n {
+                let dst = r - del
+                if dst < new_n {
+                    new_deltas[dst] = c.deltas[r]
+                    new_measured[dst] = c.measured[r]
+                    if new_measured[dst] != 0u8 {
+                        new_measured_total = new_measured_total + 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if edit_row < new_n {
+        if new_measured[edit_row] != 0u8 {
+            new_measured[edit_row] = 0u8
+            new_measured_total = new_measured_total - 1u64
+        }
+        new_deltas[edit_row] = 0.0
+    }
+
+    c.row_count_val = new_n
+    c.deltas = new_deltas
+    c.measured = new_measured
+    c.bit_delta = fenwick_build_linear(c.deltas.view_of(), new_n)
+    c.measured_total = new_measured_total
+}
+
+/// Resets the entire cache to a new row count and default height in zero-allocation Sparse mode.
+pub fn LineHeightCache.invalidate_all(mut c: LineHeightCache, new_row_count: u64, default_height: f64)
+    requires default_height > 0.0
+{
+    c.row_count_val = new_row_count
+    c.default_height_val = default_height
+    c.dense = false
+    c.sparse = Vec.new()
+    c.sparse_prefix = Vec.new()
+    c.deltas = Vec.new()
+    c.measured = Vec.new()
+    c.bit_delta = Vec.new()
+    c.measured_total = 0u64
+}
+
+/// Adjusts `scroll_y` when a row above the viewport changes height during lazy
+/// measurement so visible text never jumps while scrolling upward.
+pub fn scroll_y_after_height_delta(scroll_y: f64, row_top_y: f64, height_delta: f64) -> f64 {
+    let base = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    if row_top_y < base && height_delta != 0.0 {
+        let adjusted = base + height_delta
+        if adjusted < 0.0 { 0.0 } else { adjusted }
+    } else {
+        base
+    }
+}
+
+// ============================================================================
+// Viewport Window Computation
+// ============================================================================
+
+/// Visible and overscanned row ranges `[first_visible, last_visible)` and
+/// `[render_start, render_end)` for the editor viewport.
+@derive(Copy, Show)
+pub struct ViewportRange {
+    pub first_visible: u64,
+    pub last_visible: u64,
+    pub render_start: u64,
+    pub render_end: u64,
+    pub total_height: f64,
+    pub top_y: f64,
+}
+
+/// Computes the exact row range intersecting `[scroll_y, scroll_y + viewport_height]`
+/// plus `overscan` buffer rows on each side.
+pub fn compute_viewport_range(
+    cache: LineHeightCache,
+    scroll_y: f64,
+    viewport_height: f64,
+    overscan: u64,
+) -> ViewportRange
+    requires viewport_height >= 0.0
+    ensures { r => r.render_start <= r.first_visible && r.first_visible <= r.last_visible && r.last_visible <= r.render_end && r.render_end <= cache.row_count() }
+{
+    let n = cache.row_count()
+    if n == 0u64 {
+        return ViewportRange {
+            first_visible: 0u64,
+            last_visible: 0u64,
+            render_start: 0u64,
+            render_end: 0u64,
+            total_height: 0.0,
+            top_y: 0.0,
+        }
+    }
+    let total = cache.total_height()
+    let clamped_scroll = if scroll_y < 0.0 {
+        0.0
+    } else if scroll_y > total {
+        total
+    } else {
+        scroll_y
+    }
+    let (first_hit, _first_off) = cache.row_at_y(clamped_scroll)
+    let first_visible = if first_hit >= n { n - 1u64 } else { first_hit }
+    let bottom_y = clamped_scroll + viewport_height
+    let (last_hit, last_off) = cache.row_at_y(bottom_y)
+    let raw_last = if last_hit < n && (last_off > 0.0 || last_hit == first_visible) {
+        last_hit + 1u64
+    } else {
+        last_hit
+    }
+    let last_visible = if raw_last > n {
+        n
+    } else if raw_last < first_visible {
+        first_visible
+    } else {
+        raw_last
+    }
+    let render_start = if first_visible > overscan { first_visible - overscan } else { 0u64 }
+    let render_end = if (n - last_visible) > overscan { last_visible + overscan } else { n }
+    let top_y = cache.y_offset_for_row(render_start)
+    ViewportRange {
+        first_visible,
+        last_visible,
+        render_start,
+        render_end,
+        total_height: total,
+        top_y,
+    }
+}
+
+// ============================================================================
+// Inline Markdown Styling & UTF-8 Safe Word Wrapping
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RunStyle {
+    Plain,
+    Heading { level: u8 },
+    Bold,
+    Italic,
+    BoldItalic,
+    InlineCode,
+    CodeBlock,
+    Blockquote,
+    ListMarker,
+    Checkbox { checked: bool },
+    Link,
+    ImageTag,
+    HorizontalRule,
+    SyntaxDim,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StyledRun {
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub style: RunStyle,
+    pub is_search_match: bool,
+    pub is_active_match: bool,
+}
+
+@derive(Eq, Show)
+pub struct WrappedSegment {
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub runs: Vec<StyledRun>,
+}
+
+@derive(Eq, Show)
+pub struct InlineImageRef {
+    pub alt: str,
+    pub rel_path: str,
+}
+
+pub struct ViewportRow {
+    pub visible_row: u64,
+    pub logical_line: u64,
+    pub line_byte_start: u64,
+    pub line_byte_end: u64,
+    pub y: f64,
+    pub height: f64,
+    pub text: str,
+    pub segments: Vec<WrappedSegment>,
+    pub heading_level: u8,
+    pub is_code_block: bool,
+    pub image_ref: Option<InlineImageRef>,
+    pub folded_hidden_count: u64,
+}
+
+priv fn push_run(mut runs: Vec<StyledRun>, start: u64, end: u64, style: RunStyle) {
+    if end <= start {
+        return
+    }
+    let len = runs.len()
+    if len > 0u64 {
+        let last_idx = len - 1u64
+        let prev = runs[last_idx]
+        if prev.byte_end == start && prev.style == style && !prev.is_search_match && !prev.is_active_match {
+            runs[last_idx] = StyledRun {
+                byte_start: prev.byte_start,
+                byte_end: end,
+                style,
+                is_search_match: false,
+                is_active_match: false,
+            }
+            return
+        }
+    }
+    runs.push(StyledRun {
+        byte_start: start,
+        byte_end: end,
+        style,
+        is_search_match: false,
+        is_active_match: false,
+    })
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+priv fn is_fence_prefix(bytes: [u8]) -> bool {
+    let n = bytes.len
+    let pos = loop (i: u64 = 0u64) {
+        if i >= n || i >= 3u64 || bytes[i] != 32u8 {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    if pos + 3u64 > n {
+        return false
+    }
+    let ch = bytes[pos]
+    if ch != 96u8 && ch != 126u8 {
+        return false
+    }
+    bytes[pos + 1u64] == ch && bytes[pos + 2u64] == ch
+}
+
+priv fn is_horizontal_rule(bytes: [u8], start: u64) -> bool {
+    let n = bytes.len
+    if start >= n {
+        return false
+    }
+    let marker = bytes[start]
+    if marker != 45u8 && marker != 42u8 && marker != 95u8 {
+        return false
+    }
+    loop (i: u64 = start, count: u64 = 0u64) {
+        if i >= n {
+            break count >= 3u64
+        }
+        let b = bytes[i]
+        if b == marker {
+            continue(i + 1u64, count + 1u64)
+        }
+        if is_ascii_space(b) {
+            continue(i + 1u64, count)
+        }
+        break false
+    }
+}
+
+priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
+    let n = bytes.len
+    loop (i: u64 = start) {
+        if i >= n {
+            break .None
+        }
+        if bytes[i] == needle {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn find_repeated_byte(bytes: [u8], start: u64, needle: u8, count: u64) -> Option<u64> {
+    let n = bytes.len
+    if count == 0u64 || start + count > n {
+        return .None
+    }
+    let limit = n - count + 1u64
+    loop (i: u64 = start) {
+        if i >= limit {
+            break .None
+        }
+        if bytes[i] == needle {
+            let matched = loop (k: u64 = 1u64) {
+                if k >= count {
+                    break true
+                }
+                if bytes[i + k] != needle {
+                    break false
+                }
+                continue(k + 1u64)
+            }
+            if matched {
+                break .Some(i)
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Counts leading spaces (up to `max_spaces`).
+priv fn skip_leading_spaces(bytes: [u8], start: u64, max_spaces: u64) -> u64 {
+    let n = bytes.len
+    loop (i: u64 = start, seen: u64 = 0u64) {
+        if i >= n || seen >= max_spaces || bytes[i] != 32u8 {
+            break i
+        }
+        continue(i + 1u64, seen + 1u64)
+    }
+}
+
+/// Parses inline Markdown spans inside `line_text[start..end]` with `base_style`.
+priv fn style_inline_spans(
+    line_text: str,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    base_style: RunStyle,
+    mut runs: Vec<StyledRun>,
+) -> Option<InlineImageRef> {
+    let first_img: Option<InlineImageRef> = .None
+    let no_close_tick: bool = false
+    let no_close_star: bool = false
+    let no_close_double_star: bool = false
+    let no_close_triple_star: bool = false
+    let no_close_under: bool = false
+    let no_close_double_under: bool = false
+    let no_close_bracket: bool = false
+    let no_close_paren: bool = false
+
+    loop (i: u64 = start, plain_start: u64 = start) {
+        if i >= end {
+            push_run(mut runs, plain_start, end, base_style)
+            break ()
+        }
+        let b = bytes[i]
+
+        // Backslash escape for ASCII punctuation.
+        if b == 92u8 && i + 1u64 < end {
+            continue(i + 2u64, plain_start)
+        }
+
+        // Inline code: `...`
+        if b == 96u8 && !no_close_tick {
+            match find_byte(bytes, i + 1u64, 96u8) {
+                .Some(close) => {
+                    if close < end && close > i + 1u64 {
+                        push_run(mut runs, plain_start, i, base_style)
+                        push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
+                        push_run(mut runs, i + 1u64, close, RunStyle.InlineCode)
+                        push_run(mut runs, close, close + 1u64, RunStyle.SyntaxDim)
+                        continue(close + 1u64, close + 1u64)
+                    }
+                    continue(i + 1u64, plain_start)
+                },
+                .None => {
+                    no_close_tick = true
+                    continue(i + 1u64, plain_start)
+                },
+            }
+        }
+
+        // Image tag: ![alt](path)
+        if b == 33u8 && i + 1u64 < end && bytes[i + 1u64] == 91u8 && !no_close_bracket && !no_close_paren {
+            let alt_start = i + 2u64
+            match find_byte(bytes, alt_start, 93u8) {
+                .Some(alt_end) => {
+                    if alt_end + 1u64 < end && bytes[alt_end + 1u64] == 40u8 {
+                        let path_start = alt_end + 2u64
+                        match find_byte(bytes, path_start, 41u8) {
+                            .Some(path_end) => {
+                                if path_end < end {
+                                    push_run(mut runs, plain_start, i, base_style)
+                                    push_run(mut runs, i, path_end + 1u64, RunStyle.ImageTag)
+                                    if first_img.is_none() {
+                                        let alt_s = line_text[alt_start..alt_end].clone()
+                                        let path_s = line_text[path_start..path_end].clone()
+                                        first_img = .Some(InlineImageRef { alt: alt_s, rel_path: path_s })
+                                    }
+                                    continue(path_end + 1u64, path_end + 1u64)
+                                }
+                            },
+                            .None => {
+                                no_close_paren = true
+                            },
+                        }
+                    }
+                },
+                .None => {
+                    no_close_bracket = true
+                },
+            }
+            continue(i + 1u64, plain_start)
+        }
+
+        // Link: [label](url)
+        if b == 91u8 && !no_close_bracket && !no_close_paren {
+            let label_start = i + 1u64
+            match find_byte(bytes, label_start, 93u8) {
+                .Some(label_end) => {
+                    if label_end + 1u64 < end && bytes[label_end + 1u64] == 40u8 {
+                        let url_start = label_end + 2u64
+                        match find_byte(bytes, url_start, 41u8) {
+                            .Some(url_end) => {
+                                if url_end < end {
+                                    push_run(mut runs, plain_start, i, base_style)
+                                    push_run(mut runs, i, label_start, RunStyle.SyntaxDim)
+                                    push_run(mut runs, label_start, label_end, RunStyle.Link)
+                                    push_run(mut runs, label_end, url_end + 1u64, RunStyle.SyntaxDim)
+                                    continue(url_end + 1u64, url_end + 1u64)
+                                }
+                            },
+                            .None => {
+                                no_close_paren = true
+                            },
+                        }
+                    }
+                },
+                .None => {
+                    no_close_bracket = true
+                },
+            }
+            continue(i + 1u64, plain_start)
+        }
+
+        // Asterisk emphasis: ***bold-italic***, **bold**, *italic*
+        if b == 42u8 && !no_close_star {
+            if i + 2u64 < end && bytes[i + 1u64] == 42u8 && bytes[i + 2u64] == 42u8 && !no_close_triple_star {
+                match find_repeated_byte(bytes, i + 3u64, 42u8, 3u64) {
+                    .Some(close) => {
+                        if close < end && close > i + 3u64 {
+                            push_run(mut runs, plain_start, i, base_style)
+                            push_run(mut runs, i, i + 3u64, RunStyle.SyntaxDim)
+                            push_run(mut runs, i + 3u64, close, RunStyle.BoldItalic)
+                            push_run(mut runs, close, close + 3u64, RunStyle.SyntaxDim)
+                            continue(close + 3u64, close + 3u64)
+                        }
+                    },
+                    .None => {
+                        no_close_triple_star = true
+                    },
+                }
+            }
+            if i + 1u64 < end && bytes[i + 1u64] == 42u8 {
+                if !no_close_double_star {
+                    match find_repeated_byte(bytes, i + 2u64, 42u8, 2u64) {
+                        .Some(close) => {
+                            if close < end && close > i + 2u64 {
+                                push_run(mut runs, plain_start, i, base_style)
+                                push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
+                                push_run(mut runs, i + 2u64, close, RunStyle.Bold)
+                                push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
+                                continue(close + 2u64, close + 2u64)
+                            }
+                        },
+                        .None => {
+                            no_close_double_star = true
+                        },
+                    }
+                }
+                continue(i + 2u64, plain_start)
+            }
+            match find_byte(bytes, i + 1u64, 42u8) {
+                .Some(close) => {
+                    if close < end && close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) {
+                        push_run(mut runs, plain_start, i, base_style)
+                        push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
+                        push_run(mut runs, i + 1u64, close, RunStyle.Italic)
+                        push_run(mut runs, close, close + 1u64, RunStyle.SyntaxDim)
+                        continue(close + 1u64, close + 1u64)
+                    }
+                    continue(i + 1u64, plain_start)
+                },
+                .None => {
+                    no_close_star = true
+                    continue(i + 1u64, plain_start)
+                },
+            }
+        }
+
+        // Underscore emphasis: __bold__, _italic_ (avoid intraword snake_case)
+        if b == 95u8 && !no_close_under {
+            let prev_is_word = if i > start { is_word_byte(bytes[i - 1u64]) } else { false }
+            if !prev_is_word {
+                if i + 1u64 < end && bytes[i + 1u64] == 95u8 {
+                    if !no_close_double_under {
+                        match find_repeated_byte(bytes, i + 2u64, 95u8, 2u64) {
+                            .Some(close) => {
+                                if close < end && close > i + 2u64 {
+                                    push_run(mut runs, plain_start, i, base_style)
+                                    push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
+                                    push_run(mut runs, i + 2u64, close, RunStyle.Bold)
+                                    push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
+                                    continue(close + 2u64, close + 2u64)
+                                }
+                            },
+                            .None => {
+                                no_close_double_under = true
+                            },
+                        }
+                    }
+                    continue(i + 2u64, plain_start)
+                }
+                match find_byte(bytes, i + 1u64, 95u8) {
+                    .Some(close) => {
+                        let after_is_word = if close + 1u64 < end { is_word_byte(bytes[close + 1u64]) } else { false }
+                        if close < end && close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) && !after_is_word {
+                            push_run(mut runs, plain_start, i, base_style)
+                            push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
+                            push_run(mut runs, i + 1u64, close, RunStyle.Italic)
+                            push_run(mut runs, close, close + 1u64, RunStyle.SyntaxDim)
+                            continue(close + 1u64, close + 1u64)
+                        }
+                        continue(i + 1u64, plain_start)
+                    },
+                    .None => {
+                        no_close_under = true
+                        continue(i + 1u64, plain_start)
+                    },
+                }
+            }
+        }
+
+        continue(i + 1u64, plain_start)
+    }
+
+    first_img
+}
+
+/// Styles a single logical Markdown line in a single linear pass.
+/// Returns `(runs, heading_level, image_ref)` where `heading_level == 0` for non-headings.
+pub fn style_markdown_line(
+    line_text: str,
+    in_code_fence: bool,
+) -> (Vec<StyledRun>, u8, Option<InlineImageRef>) {
+    let bytes: [u8] = line_text
+    let n = bytes.len
+    let runs: Vec<StyledRun> = Vec.with_capacity(8u64)
+    if n == 0u64 {
+        return (runs, 0u8, .None)
+    }
+
+    // Fast-path giant single lines (e.g. minified JSON) in O(1) to prevent frame drops.
+    if n > MAX_STYLED_LINE_BYTES {
+        let style = if in_code_fence { RunStyle.CodeBlock } else { RunStyle.Plain }
+        push_run(mut runs, 0u64, n, style)
+        return (runs, 0u8, .None)
+    }
+
+    // Inside or closing/opening a fenced code block.
+    if is_fence_prefix(bytes) {
+        push_run(mut runs, 0u64, n, RunStyle.SyntaxDim)
+        return (runs, 0u8, .None)
+    }
+    if in_code_fence {
+        push_run(mut runs, 0u64, n, RunStyle.CodeBlock)
+        return (runs, 0u8, .None)
+    }
+
+    let lead = skip_leading_spaces(bytes, 0u64, 3u64)
+
+    // ATX heading: `#`..`######` followed by whitespace or end of line.
+    if lead < n && bytes[lead] == 35u8 {
+        let hashes_end = loop (i: u64 = lead) {
+            if i >= n || bytes[i] != 35u8 {
+                break i
+            }
+            continue(i + 1u64)
+        }
+        let hash_count = hashes_end - lead
+        if hash_count >= 1u64 && hash_count <= 6u64 {
+            let valid = hashes_end == n || is_ascii_space(bytes[hashes_end])
+            if valid {
+                let level = hash_count.to_u8()
+                let content_start = if hashes_end < n && is_ascii_space(bytes[hashes_end]) {
+                    hashes_end + 1u64
+                } else {
+                    hashes_end
+                }
+                push_run(mut runs, 0u64, content_start, RunStyle.SyntaxDim)
+                let img = style_inline_spans(
+                    line_text,
+                    bytes,
+                    content_start,
+                    n,
+                    RunStyle.Heading { level },
+                    mut runs,
+                )
+                return (runs, level, img)
+            }
+        }
+    }
+
+    // Horizontal rule: `---`, `***`, `___`.
+    if is_horizontal_rule(bytes, lead) {
+        push_run(mut runs, 0u64, n, RunStyle.HorizontalRule)
+        return (runs, 0u8, .None)
+    }
+
+    // Blockquote: `> ...`
+    if lead < n && bytes[lead] == 62u8 {
+        let after_gt = if lead + 1u64 < n && is_ascii_space(bytes[lead + 1u64]) {
+            lead + 2u64
+        } else {
+            lead + 1u64
+        }
+        push_run(mut runs, 0u64, after_gt, RunStyle.SyntaxDim)
+        let img = style_inline_spans(line_text, bytes, after_gt, n, RunStyle.Blockquote, mut runs)
+        return (runs, 0u8, img)
+    }
+
+    // Arbitrary leading indentation for list items / checkboxes.
+    let indent_end = loop (i: u64 = 0u64) {
+        if i >= n || !is_ascii_space(bytes[i]) {
+            break i
+        }
+        continue(i + 1u64)
+    }
+
+    // Unordered list marker: `- `, `* `, `+ ` (+ optional checkbox `- [ ]` / `- [x]`)
+    if indent_end + 1u64 < n {
+        let m = bytes[indent_end]
+        if (m == 45u8 || m == 42u8 || m == 43u8) && is_ascii_space(bytes[indent_end + 1u64]) {
+            let after_marker = indent_end + 2u64
+            push_run(mut runs, 0u64, indent_end, RunStyle.Plain)
+            push_run(mut runs, indent_end, after_marker, RunStyle.ListMarker)
+            // Optional checkbox: `[ ]`, `[x]`, `[X]`
+            if after_marker + 2u64 < n
+                && bytes[after_marker] == 91u8
+                && bytes[after_marker + 2u64] == 93u8
+            {
+                let mark = bytes[after_marker + 1u64]
+                if mark == 32u8 || mark == 120u8 || mark == 88u8 {
+                    let after_cb = after_marker + 3u64
+                    if after_cb == n || is_ascii_space(bytes[after_cb]) {
+                        let checked = mark == 120u8 || mark == 88u8
+                        push_run(mut runs, after_marker, after_cb, RunStyle.Checkbox { checked })
+                        let rest_start = if after_cb < n { after_cb + 1u64 } else { after_cb }
+                        push_run(mut runs, after_cb, rest_start, RunStyle.Plain)
+                        let img = style_inline_spans(line_text, bytes, rest_start, n, RunStyle.Plain, mut runs)
+                        return (runs, 0u8, img)
+                    }
+                }
+            }
+            let img = style_inline_spans(line_text, bytes, after_marker, n, RunStyle.Plain, mut runs)
+            return (runs, 0u8, img)
+        }
+    }
+
+    // Ordered list marker: `1. ` or `1) `
+    if indent_end < n && is_ascii_digit(bytes[indent_end]) {
+        let digits_end = loop (i: u64 = indent_end) {
+            if i >= n || (i - indent_end) >= 9u64 || !is_ascii_digit(bytes[i]) {
+                break i
+            }
+            continue(i + 1u64)
+        }
+        if digits_end > indent_end && digits_end + 1u64 < n {
+            let delim = bytes[digits_end]
+            if (delim == 46u8 || delim == 41u8) && is_ascii_space(bytes[digits_end + 1u64]) {
+                let after_marker = digits_end + 2u64
+                push_run(mut runs, 0u64, indent_end, RunStyle.Plain)
+                push_run(mut runs, indent_end, after_marker, RunStyle.ListMarker)
+                let img = style_inline_spans(line_text, bytes, after_marker, n, RunStyle.Plain, mut runs)
+                return (runs, 0u8, img)
+            }
+        }
+    }
+
+    let img = style_inline_spans(line_text, bytes, 0u64, n, RunStyle.Plain, mut runs)
+    (runs, 0u8, img)
+}
+
+/// Returns the UTF-8 byte length of the character starting at `bytes[pos]`.
+priv fn utf8_char_byte_len(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len
+    let lead = bytes[pos]
+    let width = if lead < 0x80u8 {
+        1u64
+    } else if (lead & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if pos + width <= n { width } else { n - pos }
+}
+
+/// Counts UTF-8 scalar values in `bytes[start..end]`.
+priv fn count_utf8_cols(bytes: [u8], start: u64, end: u64) -> u64 {
+    loop (pos: u64 = start, cols: u64 = 0u64) {
+        if pos >= end {
+            break cols
+        }
+        let step = utf8_char_byte_len(bytes, pos)
+        continue(pos + step, cols + 1u64)
+    }
+}
+
+/// Word-boundary, UTF-8 safe line wrapper.
+/// Always emits at least one segment (even for empty lines) and never splits
+/// inside a multi-byte UTF-8 sequence. Concatenated ranges cover `[0, line_text.len())`.
+pub fn wrap_line_utf8(line_text: str, max_cols: u64) -> Vec<bloodnote.types.ByteRange> {
+    let bytes: [u8] = line_text
+    let n = bytes.len
+    let limit = if max_cols == 0u64 { 1u64 } else { max_cols }
+    let out: Vec<bloodnote.types.ByteRange> = Vec.with_capacity(2u64)
+    if n == 0u64 {
+        out.push(bloodnote.types.ByteRange { start: 0u64, end: 0u64 })
+        return out
+    }
+
+    let seg_start: u64 = 0u64
+    let col: u64 = 0u64
+    let cols_since_break: u64 = 0u64
+    let last_break: u64 = 0u64
+    let has_break: bool = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let step = utf8_char_byte_len(bytes, pos)
+        let is_ws = step == 1u64 && is_ascii_space(bytes[pos])
+
+        if col >= limit && pos > seg_start {
+            if out.len() + 1u64 >= MAX_WRAP_SEGMENTS_PER_LINE {
+                out.push(bloodnote.types.ByteRange { start: seg_start, end: n })
+                return out
+            }
+            if has_break && last_break > seg_start {
+                out.push(bloodnote.types.ByteRange { start: seg_start, end: last_break })
+                seg_start = last_break
+                col = cols_since_break
+                has_break = false
+            } else {
+                out.push(bloodnote.types.ByteRange { start: seg_start, end: pos })
+                seg_start = pos
+                col = 0u64
+                cols_since_break = 0u64
+                has_break = false
+            }
+        }
+
+        let next_pos = pos + step
+        if is_ws {
+            last_break = next_pos
+            has_break = true
+            cols_since_break = 0u64
+        } else {
+            cols_since_break = cols_since_break + 1u64
+        }
+        col = col + 1u64
+        pos = next_pos
+    }
+
+    if seg_start < n || out.is_empty() {
+        out.push(bloodnote.types.ByteRange { start: seg_start, end: n })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct LocalMatch {
+    priv start: u64,
+    priv end: u64,
+    priv active: bool,
+}
+
+/// Splits `runs` at search match boundaries for matches intersecting this line only.
+pub fn overlay_search_matches(
+    runs: [StyledRun],
+    line_byte_start: u64,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> Vec<StyledRun> {
+    if runs.len == 0u64 {
+        return Vec.new()
+    }
+    if matches.len == 0u64 {
+        let copy: Vec<StyledRun> = Vec.with_capacity(runs.len)
+        for i in 0u64..runs.len {
+            copy.push(runs[i])
+        }
+        return copy
+    }
+
+    let line_len = runs[runs.len - 1u64].byte_end
+    let line_byte_end = line_byte_start + line_len
+    let local: Vec<LocalMatch> = Vec.new()
+    for i in 0u64..matches.len {
+        let m = matches[i]
+        if m.byte_end > line_byte_start && m.byte_start < line_byte_end {
+            let ls = if m.byte_start > line_byte_start { m.byte_start - line_byte_start } else { 0u64 }
+            let raw_le = if m.byte_end < line_byte_end { m.byte_end - line_byte_start } else { line_len }
+            if raw_le > ls {
+                let is_active = match active_match_byte {
+                    .Some(ab) => ab == m.byte_start,
+                    .None => false,
+                }
+                local.push(LocalMatch { start: ls, end: raw_le, active: is_active })
+            }
+        }
+    }
+
+    if local.is_empty() {
+        let copy: Vec<StyledRun> = Vec.with_capacity(runs.len)
+        for i in 0u64..runs.len {
+            copy.push(runs[i])
+        }
+        return copy
+    }
+
+    let out: Vec<StyledRun> = Vec.with_capacity(runs.len + local.len() * 2u64)
+    let m_idx: u64 = 0u64
+    let m_len = local.len()
+
+    for i in 0u64..runs.len {
+        let r = runs[i]
+        let cursor: u64 = r.byte_start
+        while cursor < r.byte_end {
+            while m_idx < m_len && local[m_idx].end <= cursor {
+                m_idx = m_idx + 1u64
+            }
+            if m_idx >= m_len || local[m_idx].start >= r.byte_end {
+                out.push(StyledRun {
+                    byte_start: cursor,
+                    byte_end: r.byte_end,
+                    style: r.style,
+                    is_search_match: r.is_search_match,
+                    is_active_match: r.is_active_match,
+                })
+                break ()
+            }
+            let lm = local[m_idx]
+            if cursor < lm.start {
+                out.push(StyledRun {
+                    byte_start: cursor,
+                    byte_end: lm.start,
+                    style: r.style,
+                    is_search_match: r.is_search_match,
+                    is_active_match: r.is_active_match,
+                })
+                cursor = lm.start
+            }
+            let hit_end = if lm.end < r.byte_end { lm.end } else { r.byte_end }
+            out.push(StyledRun {
+                byte_start: cursor,
+                byte_end: hit_end,
+                style: r.style,
+                is_search_match: true,
+                is_active_match: lm.active,
+            })
+            cursor = hit_end
+        }
+    }
+    out
+}
+
+/// Clips `runs` to the byte range `[seg_start, seg_end)`.
+priv fn slice_runs_for_segment(runs: [StyledRun], seg_start: u64, seg_end: u64) -> Vec<StyledRun> {
+    let out: Vec<StyledRun> = Vec.with_capacity(4u64)
+    for i in 0u64..runs.len {
+        let r = runs[i]
+        if r.byte_end <= seg_start {
+            continue
+        }
+        if r.byte_start >= seg_end {
+            break ()
+        }
+        let s = if r.byte_start > seg_start { r.byte_start } else { seg_start }
+        let e = if r.byte_end < seg_end { r.byte_end } else { seg_end }
+        if e > s {
+            out.push(StyledRun {
+                byte_start: s,
+                byte_end: e,
+                style: r.style,
+                is_search_match: r.is_search_match,
+                is_active_match: r.is_active_match,
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Viewport-Only Layout Orchestrator
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct LayoutConfig {
+    pub viewport_height: f64,
+    pub max_cols: u64,
+    pub line_height_px: f64,
+    pub overscan: u64,
+    pub image_placeholder_height: f64,
+    pub heading_extra_px: f64,
+}
+
+pub fn LayoutConfig.default_config() -> LayoutConfig {
+    LayoutConfig {
+        viewport_height: 800.0,
+        max_cols: 80u64,
+        line_height_px: 22.0,
+        overscan: OVERSCAN_LINES,
+        image_placeholder_height: 180.0,
+        heading_extra_px: 6.0,
+    }
+}
+
+priv fn rope_floor_char_boundary(rope: bloodnote.rope.Rope, start: u64, target: u64) -> u64 {
+    let pos = target
+    while pos > start && !rope.is_char_boundary(pos) {
+        pos = pos - 1u64
+    }
+    pos
+}
+
+/// Computes the visible viewport window with an explicit starting code-fence
+/// state, lays out ONLY rows inside `[range.render_start, range.render_end)`,
+/// and returns `(final_range, rows, scroll_y_delta)` where `scroll_y_delta` is
+/// the cumulative height adjustment for overscan rows above `scroll_y`.
+pub fn layout_viewport_rows_anchored(
+    rope: bloodnote.rope.Rope,
+    mut cache: LineHeightCache,
+    scroll_y: f64,
+    cfg: LayoutConfig,
+    map_vis_to_logical: (u64) -> u64,
+    folded_hidden_fn: (u64) -> u64,
+    initial_in_code_fence: bool,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> (ViewportRange, Vec<ViewportRow>, f64)
+    requires cfg.viewport_height >= 0.0 && cfg.line_height_px > 0.0
+{
+    let range = compute_viewport_range(cache, scroll_y, cfg.viewport_height, cfg.overscan)
+    let count = range.render_end - range.render_start
+    let rows: Vec<ViewportRow> = Vec.with_capacity(count)
+    let in_code_fence: bool = initial_in_code_fence
+    let cur_scroll_y: f64 = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let scroll_y_delta: f64 = 0.0
+
+    for vis_row in range.render_start..range.render_end {
+        let logical_line = map_vis_to_logical(vis_row)
+        let folded_hidden = folded_hidden_fn(vis_row)
+
+        let line_range_res: Result<bloodnote.types.ByteRange, bloodnote.types.NoteError> = try {
+            rope.line_byte_range(logical_line)?
+        }
+        let line_range = match line_range_res {
+            .Ok(br) => br,
+            .Err(_) => bloodnote.types.ByteRange { start: 0u64, end: 0u64 },
+        }
+
+        let line_len = if line_range.end >= line_range.start {
+            line_range.end - line_range.start
+        } else {
+            0u64
+        }
+        let is_giant_line = line_len > MAX_STYLED_LINE_BYTES
+        let fetch_end = if is_giant_line {
+            rope_floor_char_boundary(rope, line_range.start, line_range.start + MAX_STYLED_LINE_BYTES)
+        } else {
+            line_range.end
+        }
+
+        let text_res: Result<str, bloodnote.types.NoteError> = try {
+            rope.slice(line_range.start, fetch_end)?
+        }
+        let text = match text_res {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+
+        let (base_runs, heading_level, image_ref, is_code_block) = if is_giant_line {
+            let gruns: Vec<StyledRun> = Vec.with_capacity(1u64)
+            let gstyle = if in_code_fence { RunStyle.CodeBlock } else { RunStyle.Plain }
+            push_run(mut gruns, 0u64, text.len(), gstyle)
+            let no_img: Option<InlineImageRef> = .None
+            (gruns, 0u8, no_img, in_code_fence)
+        } else {
+            let line_is_fence = is_fence_prefix(text)
+            let code_blk = in_code_fence && !line_is_fence
+            let (br, hl, ir) = style_markdown_line(text, in_code_fence)
+            if line_is_fence {
+                in_code_fence = !in_code_fence
+            }
+            (br, hl, ir, code_blk)
+        }
+
+        let styled_runs = overlay_search_matches(
+            base_runs.view_of(),
+            line_range.start,
+            matches,
+            active_match_byte,
+        )
+
+        let wrap_ranges = wrap_line_utf8(text, cfg.max_cols)
+        let seg_count = wrap_ranges.len()
+        let segments: Vec<WrappedSegment> = Vec.with_capacity(seg_count)
+        for s_idx in 0u64..seg_count {
+            let wr = wrap_ranges[s_idx]
+            let seg_runs = slice_runs_for_segment(styled_runs.view_of(), wr.start, wr.end)
+            segments.push(WrappedSegment {
+                byte_start: wr.start,
+                byte_end: wr.end,
+                runs: seg_runs,
+            })
+        }
+
+        let base_h = (if seg_count > 0u64 { seg_count } else { 1u64 }).to_f64() * cfg.line_height_px
+        let head_extra = if heading_level > 0u8 && heading_level <= 6u8 {
+            let factor = (7u8 - heading_level).to_u64().to_f64() / 3.0
+            cfg.heading_extra_px * factor
+        } else {
+            0.0
+        }
+        let img_extra = match image_ref {
+            .Some(_) => cfg.image_placeholder_height,
+            .None => 0.0,
+        }
+        let row_h = base_h + head_extra + img_extra
+        let y = cache.y_offset_for_row(vis_row)
+        let delta = cache.set_measured_height(vis_row, row_h)
+        let next_scroll_y = scroll_y_after_height_delta(cur_scroll_y, y, delta)
+        scroll_y_delta = scroll_y_delta + (next_scroll_y - cur_scroll_y)
+        cur_scroll_y = next_scroll_y
+
+        rows.push(ViewportRow {
+            visible_row: vis_row,
+            logical_line,
+            line_byte_start: line_range.start,
+            line_byte_end: line_range.end,
+            y,
+            height: row_h,
+            text,
+            segments,
+            heading_level,
+            is_code_block,
+            image_ref,
+            folded_hidden_count: folded_hidden,
+        })
+    }
+
+    let updated_total = cache.total_height()
+    let final_range = ViewportRange {
+        first_visible: range.first_visible,
+        last_visible: range.last_visible,
+        render_start: range.render_start,
+        render_end: range.render_end,
+        total_height: updated_total,
+        top_y: cache.y_offset_for_row(range.render_start),
+    }
+    (final_range, rows, scroll_y_delta)
+}
+
+/// Computes the visible viewport window with an explicit starting code-fence
+/// state and lays out ONLY rows inside `[range.render_start, range.render_end)`.
+pub fn layout_viewport_rows_with_fence(
+    rope: bloodnote.rope.Rope,
+    mut cache: LineHeightCache,
+    scroll_y: f64,
+    cfg: LayoutConfig,
+    map_vis_to_logical: (u64) -> u64,
+    folded_hidden_fn: (u64) -> u64,
+    initial_in_code_fence: bool,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> (ViewportRange, Vec<ViewportRow>)
+    requires cfg.viewport_height >= 0.0 && cfg.line_height_px > 0.0
+{
+    let (range, rows, _scroll_delta) = layout_viewport_rows_anchored(
+        rope,
+        mut cache,
+        scroll_y,
+        cfg,
+        map_vis_to_logical,
+        folded_hidden_fn,
+        initial_in_code_fence,
+        matches,
+        active_match_byte,
+    )
+    (range, rows)
+}
+
+/// Computes the visible viewport window and lays out ONLY rows inside
+/// `[range.render_start, range.render_end)`. Off-screen lines are never
+/// fetched from the Rope, wrapped, styled, or measured.
+pub fn layout_viewport_rows(
+    rope: bloodnote.rope.Rope,
+    mut cache: LineHeightCache,
+    scroll_y: f64,
+    cfg: LayoutConfig,
+    map_vis_to_logical: (u64) -> u64,
+    folded_hidden_fn: (u64) -> u64,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> (ViewportRange, Vec<ViewportRow>)
+    requires cfg.viewport_height >= 0.0 && cfg.line_height_px > 0.0
+{
+    layout_viewport_rows_with_fence(
+        rope,
+        mut cache,
+        scroll_y,
+        cfg,
+        map_vis_to_logical,
+        folded_hidden_fn,
+        false,
+        matches,
+        active_match_byte,
+    )
+}
+
+/// Styles a single visible row (`vis_row` -> `logical_line`) from `rope` WITHOUT
+/// mutating `LineHeightCache` and WITHOUT performing column-based word wrapping.
+/// Intended for GUI frontends (like `bloodnote.ui`) that perform real CoreText
+/// glyph wrapping and maintain an incremental sliding window of `PlacedRow`s.
+/// Returns `(row, next_in_code_fence)`.
+pub fn style_single_viewport_row(
+    rope: bloodnote.rope.Rope,
+    vis_row: u64,
+    logical_line: u64,
+    folded_hidden: u64,
+    y: f64,
+    in_code_fence: bool,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> (ViewportRow, bool) {
+    let line_range_res: Result<bloodnote.types.ByteRange, bloodnote.types.NoteError> = try {
+        rope.line_byte_range(logical_line)?
+    }
+    let line_range = match line_range_res {
+        .Ok(br) => br,
+        .Err(_) => bloodnote.types.ByteRange { start: 0u64, end: 0u64 },
+    }
+    let line_len = if line_range.end >= line_range.start {
+        line_range.end - line_range.start
+    } else {
+        0u64
+    }
+    let is_giant_line = line_len > MAX_STYLED_LINE_BYTES
+    let fetch_end = if is_giant_line {
+        rope_floor_char_boundary(rope, line_range.start, line_range.start + MAX_STYLED_LINE_BYTES)
+    } else {
+        line_range.end
+    }
+    let text_res: Result<str, bloodnote.types.NoteError> = try {
+        rope.slice(line_range.start, fetch_end)?
+    }
+    let text = match text_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let next_fence = in_code_fence
+    let (base_runs, heading_level, image_ref, is_code_block) = if is_giant_line {
+        let gruns: Vec<StyledRun> = Vec.with_capacity(1u64)
+        let gstyle = if in_code_fence { RunStyle.CodeBlock } else { RunStyle.Plain }
+        push_run(mut gruns, 0u64, text.len(), gstyle)
+        let no_img: Option<InlineImageRef> = .None
+        (gruns, 0u8, no_img, in_code_fence)
+    } else {
+        let line_is_fence = is_fence_prefix(text)
+        let code_blk = in_code_fence && !line_is_fence
+        let (br, hl, ir) = style_markdown_line(text, in_code_fence)
+        if line_is_fence {
+            next_fence = !in_code_fence
+        }
+        (br, hl, ir, code_blk)
+    }
+    let styled_runs = overlay_search_matches(
+        base_runs.view_of(),
+        line_range.start,
+        matches,
+        active_match_byte,
+    )
+    let segments: Vec<WrappedSegment> = Vec.with_capacity(1u64)
+    segments.push(WrappedSegment {
+        byte_start: 0u64,
+        byte_end: text.len(),
+        runs: styled_runs,
+    })
+    let row = ViewportRow {
+        visible_row: vis_row,
+        logical_line,
+        line_byte_start: line_range.start,
+        line_byte_end: line_range.end,
+        y,
+        height: 0.0,
+        text,
+        segments,
+        heading_level,
+        is_code_block,
+        image_ref,
+        folded_hidden_count: folded_hidden,
+    }
+    (row, next_fence)
+}
+
+// ============================================================================
+// Virtualized Sidebar List Window
+// ============================================================================
+
+/// Visible slice `[start_idx, end_idx)` for fixed-height virtualized sidebar lists.
+@derive(Copy, Show)
+pub struct VirtualListWindow {
+    pub start_idx: u64,
+    pub end_idx: u64,
+    pub total_height: f64,
+    pub offset_y: f64,
+}
+
+/// Computes the overscanned visible index window for a uniform-height virtual list.
+pub fn compute_virtual_list(
+    item_count: u64,
+    row_height: f64,
+    scroll_y: f64,
+    viewport_height: f64,
+    overscan: u64,
+) -> VirtualListWindow
+    requires row_height > 0.0 && viewport_height >= 0.0
+    ensures { w => w.start_idx <= w.end_idx && w.end_idx <= item_count && w.total_height >= 0.0 && w.offset_y >= 0.0 }
+{
+    if item_count == 0u64 {
+        return VirtualListWindow {
+            start_idx: 0u64,
+            end_idx: 0u64,
+            total_height: 0.0,
+            offset_y: 0.0,
+        }
+    }
+    let total = item_count.to_f64() * row_height
+    let clamped_scroll = if scroll_y < 0.0 {
+        0.0
+    } else if scroll_y > total {
+        total
+    } else {
+        scroll_y
+    }
+    let first_raw = (clamped_scroll / row_height).to_u64()
+    let first_vis = if first_raw > item_count { item_count } else { first_raw }
+    let bottom_y = clamped_scroll + viewport_height
+    let last_raw = ceil_nonneg_u64(bottom_y / row_height)
+    let last_vis = if last_raw > item_count {
+        item_count
+    } else if last_raw < first_vis {
+        first_vis
+    } else {
+        last_raw
+    }
+    let start_idx = if first_vis > overscan { first_vis - overscan } else { 0u64 }
+    let end_idx = if (item_count - last_vis) > overscan { last_vis + overscan } else { item_count }
+    let offset_y = start_idx.to_f64() * row_height
+    VirtualListWindow {
+        start_idx,
+        end_idx,
+        total_height: total,
+        offset_y,
+    }
+}

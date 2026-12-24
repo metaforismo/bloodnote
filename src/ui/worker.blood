@@ -1,0 +1,452 @@
+/// The background thread: every disk, index, search and image decode call BloodNote makes.
+///
+/// Commands arrive in order over a channel. Before each one the worker drains the channel and
+/// drops searches and note loads that a newer command has replaced, so holding a key down never
+/// builds a backlog. Saves are never dropped: a save that fails is kept and tried again.
+namespace bloodnote.ui
+
+/// Pixels wider than this are scaled down: twice the prose measure, for Retina.
+priv const IMAGE_MAX_W: u32 = 1400u32
+priv const IMAGE_CACHE_BYTES: u64 = 96_000_000u64
+priv const MAX_FIND_MATCHES: u64 = 50_000u64
+priv const RETRY_NS: u64 = 2_000_000_000u64
+priv const IDLE_NS: u64 = 60_000_000u64
+
+pub struct Worker {
+    dir: str,
+    queue: Vec<WorkerCmd>,
+    /// Saves that failed and are waiting for another try.
+    unsaved: Vec<WorkerCmd>,
+    images: bloodnote.storage.ImageCache,
+    /// Reconcile the index with the files once there is nothing else to do.
+    reconcile: bool,
+    done: bool,
+}
+
+pub fn Worker.new(dir: str) -> Worker {
+    Worker {
+        dir: dir.clone(), queue: Vec.new(), unsaved: Vec.new(),
+        images: bloodnote.storage.ImageCache.new(IMAGE_CACHE_BYTES, 64u64), reconcile: false, done: false,
+    }
+}
+
+/// Adds a command, dropping queued ones it makes pointless.
+pub fn Worker.push(mut w: Worker, move cmd: WorkerCmd) {
+    let keep: Vec<WorkerCmd> = Vec.new()
+    while w.queue.len() > 0u64 {
+        let old = try { w.queue.remove(0u64)? } catch { _ => break }
+        if !replaces(cmd, old) { keep.push(move old) }
+    }
+    keep.push(move cmd)
+    w.queue = move keep
+}
+
+/// Whether `new` makes `old` pointless.
+pub fn replaces(new: WorkerCmd, old: WorkerCmd) -> bool {
+    match new {
+        .Search { .. } => old is .Search { .. },
+        .FindInNote { .. } => old is .FindInNote { .. },
+        .OpenNote { .. } | .StressNote { .. } => old is .OpenNote { .. },
+        .SaveNote { meta, refresh, .. } => {
+            let id: view str = meta.id
+            match old { .SaveNote { meta: m, refresh: r, .. } => m.id == id && (refresh || !r), _ => false }
+        },
+        .RebuildIndex => old is .RebuildIndex,
+        _ => false,
+    }
+}
+
+/// Runs until `Shutdown`. Each result goes to `out`, followed by a wake-up for the window.
+pub fn worker_loop(dir: str, host: u64, cmds: std.sync.Channel<WorkerCmd>, out: std.sync.Channel<WorkerEvent>, slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>)
+    needs { std.tasks.Tasks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, HostPost }
+{
+    let w = Worker.new(dir)
+    while !w.done {
+        if w.queue.len() == 0u64 {
+            let wait = if w.reconcile { IDLE_NS } else if w.unsaved.len() > 0u64 { RETRY_NS } else { RETRY_NS * 30u64 }
+            match move cmds.recv_timeout(wait) {
+                .Ok(c) => w.push(move c),
+                .Err(e) => {
+                    if e is .Closed { w.done = true }
+                    let results = w.idle()
+                    deliver(host, out, move results)
+                    continue
+                },
+            }
+        }
+        w.take_waiting(cmds)
+        let results = w.serve(slot)
+        deliver(host, out, move results)
+    }
+}
+
+/// Moves everything already in the channel into the queue.
+pub fn Worker.take_waiting(mut w: Worker, cmds: std.sync.Channel<WorkerCmd>) {
+    loop {
+        match move cmds.try_recv() {
+            .Ok(c) => w.push(move c),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn deliver(host: u64, out: std.sync.Channel<WorkerEvent>, move results: Vec<WorkerEvent>) needs { HostPost } {
+    if results.len() == 0u64 { return }
+    while results.len() > 0u64 {
+        let ev = try { results.remove(0u64)? } catch { _ => break }
+        let _ = out.send(move ev)
+    }
+    let _ = HostPost.post_event(host, 1u64, 0u64, 0i64, 0i64)
+}
+
+/// Work for when no command is waiting: retry saves, then reconcile the index.
+pub fn Worker.idle(mut w: Worker) -> Vec<WorkerEvent> needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<WorkerEvent> = Vec.new()
+    if w.unsaved.len() > 0u64 {
+        w.queue = move w.unsaved
+        w.unsaved = Vec.new()
+        return out
+    }
+    if w.reconcile {
+        w.reconcile = false
+        rebuild(w.dir, mut out)
+    }
+    out
+}
+
+/// Runs the oldest queued command.
+pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) -> Vec<WorkerEvent>
+    needs { std.tasks.Tasks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let out: Vec<WorkerEvent> = Vec.new()
+    let cmd = try { w.queue.remove(0u64)? } catch { _ => return out }
+    match move cmd {
+        .Start => start(mut w, mut out),
+        .OpenNote { id, path } => open_from_disk(w.dir, id, path, mut out),
+        .SaveNote { meta, rope, revision, refresh } => save_to_disk(mut w, move meta, move rope, revision, refresh, mut out),
+        .DeleteNote { id } => delete_from_disk(mut w, id, mut out),
+        .UpdateNoteMeta { id, path, folder, pinned, tags } => update_meta(mut w, path, MetaEdit { id, folder, pinned, tags }, mut out),
+        .Search { gen, query, now_ms } => run_search(slot, gen, query, now_ms, mut out),
+        .FindInNote { gen, rope, query, case_sensitive, use_regex } => {
+            let opts = bloodnote.search.InNoteOptions { case_sensitive, use_regex, max_matches: MAX_FIND_MATCHES }
+            try {
+                let r = bloodnote.search.search_in_note(rope, query, opts)?
+                out.push(WorkerEvent.FindDone { gen, matches: r.matches, truncated: r.truncated })
+            } catch { e => out.push(WorkerEvent.FindFailed { gen, detail: explain(e) }) }
+        },
+        .DecodeImage { hash, rel_path } => decode(mut w, hash, rel_path, mut out),
+        .ImportFiles { paths } => {
+            for i in 0u64..paths.len() {
+                try {
+                    let bytes = std.sys.Fs.read(paths[i])?
+                    import(w.dir, bytes, base_name(paths[i]), mut out)
+                } catch { _ => out.push(WorkerEvent.Notice { text: "Could not read ${base_name(paths[i])}" }) }
+            }
+        },
+        .ImportPng { bytes } => import(w.dir, bytes, "pasted.png", mut out),
+        .RebuildIndex => { w.reconcile = false; rebuild(w.dir, mut out) },
+        .StressNote { id, lines, now_ms } => {
+            let meta = blank_meta(id, now_ms)
+            let rope = bloodnote.rope.Rope.from_str(stress_text(lines))
+            save_to_disk(mut w, move meta, move rope, 0u64, true, mut out)
+            open_from_disk(w.dir, id, bloodnote.storage.note_path_for(w.dir, id), mut out)
+        },
+        .Shutdown => {
+            // One last try for anything still unsaved; after this there is no later.
+            let last = move w.unsaved
+            w.unsaved = Vec.new()
+            while last.len() > 0u64 {
+                let c = try { last.remove(0u64)? } catch { _ => break }
+                if move c is .SaveNote { meta, rope, .. } {
+                    try { let _ = bloodnote.storage.save_note_rope(w.dir, meta, rope)? }
+                    catch { e => std.sys.Stdio.eprintln("bloodnote: could not save \"${meta.title}\": ${explain(e)}") }
+                }
+            }
+            w.done = true
+        },
+    }
+    out
+}
+
+/// Recovers interrupted writes, shows what the index already knows, and leaves a full
+/// reconciliation with the files for the first quiet moment.
+priv fn start(mut w: Worker, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    try {
+        bloodnote.storage.ensure_vault_layout(w.dir)?
+        let events = bloodnote.storage.recover_vault_dir(w.dir)?
+        if events.len() > 0u64 { out.push(WorkerEvent.Notice { text: "Restored notes from an interrupted save" }) }
+    } catch { e => out.push(WorkerEvent.Notice { text: "Could not check the vault. ${explain(e)}" }) }
+    let known: u64 = try {
+        bloodnote.storage.init_index_schema()?
+        bloodnote.storage.indexed_note_count()?
+    } catch { _ => 0u64 }
+    if known == 0u64 {
+        rebuild(w.dir, mut out)
+        return
+    }
+    library(mut out)
+    w.reconcile = true
+}
+
+priv fn rebuild(dir: str, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs } {
+    try {
+        bloodnote.storage.init_index_schema()?
+        let _ = bloodnote.storage.rebuild_index_from_disk(dir)?
+        library(mut out)
+    } catch { e => {
+        out.push(WorkerEvent.Index { state: .Error })
+        out.push(WorkerEvent.Notice { text: "Could not build the search index. ${explain(e)}" })
+    } }
+}
+
+/// Everything the rail and the list show, and how much of it there is.
+priv fn library(mut out: Vec<WorkerEvent>) needs { sql.Db } {
+    try {
+        let notes = bloodnote.storage.list_notes_meta(.None, .None)?
+        let folders = bloodnote.storage.list_folders()?
+        let tags = bloodnote.storage.list_tags()?
+        let count = notes.len()
+        out.push(WorkerEvent.Library { notes, folders, tags })
+        out.push(WorkerEvent.Index { state: .Ready { note_count: count } })
+    } catch { e => {
+        out.push(WorkerEvent.Index { state: .Error })
+        out.push(WorkerEvent.Notice { text: "Could not list notes. ${explain(e)}" })
+    } }
+}
+
+priv fn open_from_disk(dir: str, id: str, path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
+    let from = if path.len() > 0u64 { path.clone() } else { bloodnote.storage.note_path_for(dir, id) }
+    try {
+        let (meta, rope) = bloodnote.storage.load_note_rope(from)?
+        // The list and the index know this note by `id`, whatever its header says.
+        meta.id = id.clone()
+        let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+        let words = count_words(rope)
+        out.push(WorkerEvent.NoteOpened { meta: move meta, rope: move rope, outline: move outline, words })
+    } catch { e => out.push(WorkerEvent.OpenFailed { id: id.clone(), detail: explain(e) }) }
+}
+
+priv fn save_to_disk(mut w: Worker, move meta: bloodnote.types.NoteMeta, move rope: bloodnote.rope.Rope, revision: u64, refresh: bool, mut out: Vec<WorkerEvent>)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+{
+    // A newer save replaces any older one still waiting for a retry.
+    drop_unsaved(mut w, meta.id)
+    let saved: Option<bloodnote.types.NoteMeta> = try { .Some(bloodnote.storage.save_note_rope(w.dir, meta, rope)?) }
+        catch { e => { out.push(WorkerEvent.SaveFailed { id: meta.id.clone(), detail: explain(e) }); .None } }
+    let .Some(m) = move saved else {
+        w.unsaved.push(WorkerCmd.SaveNote { meta: move meta, rope: move rope, revision, refresh })
+        return
+    }
+    try {
+        let headings = bloodnote.storage.extract_headings_text_from_rope(rope)
+        bloodnote.storage.upsert_note_index(m, headings, rope.to_string())?
+        if refresh { library(mut out) }
+    } catch { _ => {
+        // The note itself is safe; only the disposable index is behind.
+        w.reconcile = true
+    } }
+    out.push(WorkerEvent.NoteSaved { meta: m, revision, words: count_words(rope) })
+}
+
+/// Rewrites a note's header around the text it has on disk. The write is as atomic as any save and
+/// is kept for another try if it fails.
+priv fn update_meta(mut w: Worker, path: str, edit: MetaEdit, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    // A save still waiting for a retry holds newer text than the file does.
+    for i in 0u64..w.unsaved.len() {
+        let mine = match w.unsaved[i] { .SaveNote { meta, .. } => meta.id == edit.id, _ => false }
+        if !mine { continue }
+        let held = try { w.unsaved.remove(i)? } catch { _ => break }
+        if move held is .SaveNote { meta, rope, revision, .. } {
+            edit.apply(mut meta)
+            save_to_disk(mut w, move meta, move rope, revision, true, mut out)
+        }
+        out.push(WorkerEvent.NoteMetaUpdated { id: edit.id.clone(), problem: .None })
+        return
+    }
+    let from = if path.len() > 0u64 { path.clone() } else { bloodnote.storage.note_path_for(w.dir, edit.id) }
+    try {
+        let (meta, rope) = bloodnote.storage.load_note_rope(from)?
+        // The list and the index know this note by its id, whatever its header says.
+        meta.id = edit.id.clone()
+        edit.apply(mut meta)
+        save_to_disk(mut w, move meta, move rope, 0u64, true, mut out)
+        out.push(WorkerEvent.NoteMetaUpdated { id: edit.id.clone(), problem: .None })
+    } catch { e => {
+        out.push(WorkerEvent.NoteMetaUpdated { id: edit.id.clone(), problem: .Some(explain(e)) })
+        // The list already shows the change; put back what is true.
+        library(mut out)
+    } }
+}
+
+priv fn drop_unsaved(mut w: Worker, id: str) {
+    let keep: Vec<WorkerCmd> = Vec.new()
+    while w.unsaved.len() > 0u64 {
+        let c = try { w.unsaved.remove(0u64)? } catch { _ => break }
+        let same = match c { .SaveNote { meta, .. } => meta.id == id, _ => false }
+        if !same { keep.push(move c) }
+    }
+    w.unsaved = move keep
+}
+
+priv fn delete_from_disk(mut w: Worker, id: str, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs } {
+    drop_unsaved(mut w, id)
+    try {
+        // Files dropped into the vault by hand need not sit at the path their id implies.
+        let path = match bloodnote.storage.get_note_meta(id)? { .Some(m) => m.path, .None => "" }
+        bloodnote.storage.delete_note_file(w.dir, id)?
+        if path.len() > 0u64 && path != bloodnote.storage.note_path_for(w.dir, id) {
+            try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { e => fail bloodnote.effects.io_err(e) }
+        }
+        bloodnote.storage.delete_note_index(id)?
+    } catch { e => out.push(WorkerEvent.Notice { text: "Could not delete the note. ${explain(e)}" }) }
+    library(mut out)
+}
+
+priv fn run_search(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>, gen: u64, query: str, now_ms: i64, mut out: Vec<WorkerEvent>) needs { std.tasks.Tasks, sql.Db, std.sys.Fs } {
+    let source = std.tasks.CancelSource.new()
+    fill_slot(slot, .Some(source.share()))
+    try {
+        let hits = bloodnote.search.search_global_indexed(query, now_ms, bloodnote.search.GlobalSearchOptions.default(), source.token())?
+        out.push(WorkerEvent.SearchDone { gen, query: query.clone(), hits })
+    } catch {
+        e => if !(e is .Cancelled) { out.push(WorkerEvent.SearchFailed { gen, query: query.clone(), detail: explain(e) }) },
+    }
+    fill_slot(slot, .None)
+    std.tasks.CancelSource.close(move source)
+}
+
+priv fn fill_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>, move next: Option<std.tasks.CancelSource>) {
+    let old = slot.with_mutex(|mut s| std.mem.replace(mut s, move next))
+    if move old is .Some(c) { std.tasks.CancelSource.close(move c) }
+}
+
+/// Stops the running search, if there is one. The slot holds the running search's cancel handle,
+/// so the window can cancel it the moment a newer query goes out.
+pub fn cancel_search(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    slot.with_mutex(|mut s| { if s is .Some(c) { c.cancel() } })
+}
+
+priv fn decode(mut w: Worker, hash: str, rel_path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
+    try {
+        let img: view bloodnote.storage.DecodedImage = bloodnote.storage.load_or_decode_asset(mut w.images, w.dir, rel_path, hash, IMAGE_MAX_W)?
+        out.push(WorkerEvent.ImageDecoded { hash: hash.clone(), width: img.width, height: img.height, rgba: img.rgba.clone() })
+    } catch { _ => out.push(WorkerEvent.ImageFailed { hash: hash.clone() }) }
+}
+
+priv fn import(dir: str, bytes: Vec<u8>, name: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
+    try {
+        let a = bloodnote.storage.store_asset(dir, bytes.view_of(), name)?
+        out.push(WorkerEvent.AssetStored { markdown: a.markdown_link })
+    } catch { e => out.push(WorkerEvent.Notice { text: "Could not add $name. ${explain(e)}" }) }
+}
+
+pub fn base_name(path: str) -> str {
+    let from: u64 = 0u64
+    for i in 0u64..path.len() { if path.byte(i) == 47u8 && i + 1u64 < path.len() { from = i + 1u64 } }
+    path[from..path.len()].clone()
+}
+
+pub fn count_words(rope: bloodnote.rope.Rope) -> u64 {
+    let n: u64 = 0u64
+    let inside = false
+    rope.for_each_chunk(|_a, _b, chunk| {
+        for i in 0u64..chunk.len() {
+            let b = chunk.byte(i)
+            // Letters, digits and anything beyond ASCII make words; marks and spaces do not.
+            let wordy = b >= 128u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (inside && (b == 39u8 || b == 45u8))
+            if wordy && !inside { n += 1u64 }
+            inside = wordy
+        }
+        true
+    })
+    n
+}
+
+/// What went wrong, in words a person can use.
+pub fn explain(e: bloodnote.types.NoteError) -> str {
+    match e {
+        .NotFound { .. } => "The file is missing.",
+        .InvalidUtf8 { .. } => "The file is not plain text.",
+        .InvalidRange { .. } => "That part of the note no longer exists.",
+        .CorruptFrontmatter { .. } => "The note's header is damaged.",
+        .IoFailed { path, .. } => "Check that ${base_name(path)} can be read and written.",
+        .IndexFailed { .. } => "Try Rebuild search index.",
+        .RegexFailed { detail } => "The pattern is not valid. $detail",
+        .ImageFailed { .. } => "The image could not be read.",
+        .Cancelled => "Stopped.",
+    }
+}
+
+/// A long, realistic note for trying BloodNote at scale. The word "needle" appears every 20 lines.
+pub fn stress_text(lines: u64) -> str {
+    let s = std.text.with_capacity(lines * 48u64)
+    s.push("# 100,000 lines\n\n")
+    for i in 2u64..lines {
+        let k = i % 20u64
+        if k == 0u64 {
+            s.push(if i % 200u64 == 0u64 { "## Section " } else { "### Part " })
+            std.text.push_u64(mut s, i / 20u64)
+        } else if k == 7u64 {
+            s.push("- [ ] Check line ")
+            std.text.push_u64(mut s, i)
+            s.push(" for the **needle**")
+        } else if k == 12u64 {
+            s.push("Some `inline code` and a [link](https://example.com) on line ")
+            std.text.push_u64(mut s, i)
+        } else if k % 5u64 != 1u64 {
+            s.push("Line ")
+            std.text.push_u64(mut s, i)
+            s.push(" of a note long enough to test scrolling, folding and search.")
+        }
+        s.push("\n")
+    }
+    s
+}
+
+/// The first note in an empty vault. Returns whether it was written.
+pub fn seed_vault(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bloodnote.types.NoteError } {
+    bloodnote.storage.ensure_vault_layout(dir)?
+    if bloodnote.storage.scan_vault_markdown_files(dir)?.len() > 0u64 { return false }
+    let now = bloodnote.effects.wall_ms()
+    let meta = blank_meta("welcome", now)
+    meta.folder = "Guides"
+    meta.tags = ["start"]
+    let _ = bloodnote.storage.save_note(dir, meta, WELCOME)?
+    true
+}
+
+pub const WELCOME: str = """
+# Welcome to BloodNote
+
+Every note is a plain Markdown file in a folder you own. Open them in any other app, back them up, or put them in Git.
+
+## Write
+
+Type Markdown and it takes shape as you go: **bold**, *italic*, `code` and [links](https://daringfireball.net/projects/markdown/). The marks stay out of sight until your cursor is on their line.
+
+- Return continues a list, and Tab indents it
+- Paste or drop in a picture and it is stored next to your notes
+
+> Nothing to save. BloodNote writes to disk moments after you stop typing.
+
+## Find your way
+
+- [x] Open this note
+- [ ] Press ⌘K to see every command
+- [ ] Press ⌘P to jump to a note by name
+- [ ] Press ⇧⌘F to search everything, or ⌘F to search here
+
+Global search takes filters. This finds recent notes about ink in one folder:
+
+```
+folder:Guides updated:>7d ink
+```
+
+## Long notes
+
+Click the arrow beside a heading to fold its section. Press ⌘3 for the outline, which follows you as you scroll.
+
+### Try it at scale
+
+Press ⌘K and choose Generate 100k-line stress note.
+"""

@@ -1,0 +1,479 @@
+/// Floating sheets: command palette, quick switcher, global search, the find bar, menus and the toast.
+namespace bloodnote.ui
+
+/// Draws whichever sheet is open over the whole window.
+pub fn draw_overlay(st: AppState, mut v: ui.View<Msg>) {
+    let p = palette(st.mode)
+    match st.overlay {
+        .None => {},
+        .InNoteFind => draw_find(st, mut v, p),
+        _ => draw_sheet(st, mut v, p),
+    }
+    if st.sort_menu { draw_sort_menu(st, mut v, p) }
+    if menu_rect(st) is .Some(at) { draw_card_menu(st, mut v, p, at) }
+    if st.toast.len() > 0u64 { draw_toast(st, mut v, p) }
+    if st.card_drag is .Some(d) && d.active { draw_badge(st, mut v, p, d) }
+}
+
+/// An input drawn from a `LineInput`: value, selection, caret and placeholder.
+priv fn draw_field(mut v: ui.View<Msg>, key: str, f: LineInput, placeholder: str, size: f32, focused: bool, caret_on: bool, p: Palette, h: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { style: clip, w: .Fill, h: .fixed(h), align: .Center }, |mut v| {
+        v.describe(0u8, if f.text.len() > 0u64 { f.text } else { placeholder })
+        let bar = v.style(fill_style(if focused && caret_on { p.accent } else { ui.Color.clear() }, 1.0))
+        let bar_box = ui.Box { style: bar, w: .fixed(2.0), h: .fixed(size * 1.3) }
+        if f.text.len() == 0u64 && f.preedit.len() == 0u64 {
+            v.rect("caret", bar_box)
+            line(mut v, "placeholder", placeholder, size, ui.FACE_REGULAR, p.ink_faint, h)
+            return
+        }
+        let (a, b) = f.range()
+        if a > 0u64 { word(mut v, "before", f.text[0u64..a], size, ui.FACE_REGULAR, p.ink) }
+        if f.caret == a { v.rect("caret a", bar_box) }
+        if f.preedit.len() > 0u64 { word(mut v, "preedit", f.preedit, size, ui.FACE_REGULAR, p.accent) }
+        if b > a {
+            let sel = v.style(fill_style(if focused { p.selection } else { p.hover }, 3.0))
+            v.row("selected", ui.Box { style: sel, w: .Hug, h: .fixed(size * 1.45), align: .Center }, |mut v| word(mut v, "text", f.text[a..b], size, ui.FACE_REGULAR, p.ink))
+            if f.caret == b { v.rect("caret b", bar_box) }
+        }
+        if b < f.text.len() { word(mut v, "after", f.text[b..f.text.len()], size, ui.FACE_REGULAR, p.ink) }
+    })
+}
+
+/// Text with matched spans emphasized, as one row of runs.
+priv fn draw_marked(mut v: ui.View<Msg>, key: str, text: str, spans: [bloodnote.types.HighlightSpan], size: f32, face: u8, ink: ui.Color, p: Palette, h: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { style: clip, w: .Fill, h: .fixed(h), align: .Center }, |mut v| {
+        let at: u64 = 0u64
+        for i in 0u64..spans.len {
+            let (a, b) = (spans[i].start, spans[i].end)
+            if a < at || b > text.len() || b <= a || !text.is_char_boundary(a) || !text.is_char_boundary(b) { continue }
+            if a > at { v.row_at("plain", i, ui.Box { w: .Hug, h: .Hug }, |mut v| word(mut v, "t", text[at..a], size, face, ink)) }
+            let hit = v.style(fill_style(p.found, 3.0))
+            v.row_at("hit", i, ui.Box { style: hit, w: .Hug, h: .Hug }, |mut v| word(mut v, "t", text[a..b], size, ui.FACE_SEMIBOLD, p.ink))
+            at = b
+        }
+        if at < text.len() { line(mut v, "rest", text[at..text.len()], size, face, ink, h) }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sheets
+// ---------------------------------------------------------------------------
+
+priv fn draw_sheet(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let scrim = v.style(ui.Style { bg: .Some(p.scrim), overlay: true, blocks_input: false, fade_enter: true })
+    let wide: f32 = if st.overlay is .GlobalSearch { 720.0 } else { 580.0 }
+    let w = std.num.min<f32>(wide, st.win_w - 48.0)
+    let top = std.num.max<f32>(std.num.min<f32>(st.win_h * 0.13, 120.0), 24.0)
+    v.stack("scrim", ui.Box { style: scrim, w: .Fill, h: .Fill }, |mut v| {
+        v.on_click(Msg.CloseOverlay)
+        v.describe(0u8, "Close")
+    })
+    v.on_input(|move e| match e.kind {
+        .Wheel { .. } => .Take,
+        _ => .Pass,
+    })
+    v.stack("place", ui.Box { w: .fixed(w + (st.win_w - w) / 2.0), h: .Hug, pad: ui.Insets { left: (st.win_w - w) / 2.0, top } }, |mut v| {
+        let sheet = v.style(ui.Style { fade_enter: true, enter_dy: 0.0 - 6.0, ..sheet_style(p) })
+        v.col("sheet", ui.Box { style: sheet, w: .fixed(w), h: .Hug }, |mut v| {
+            draw_query(st, mut v, p)
+            let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+            v.rect("rule", ui.Box { style: edge, w: .Fill, h: .fixed(1.0) })
+            draw_results(st, mut v, p)
+            draw_foot(st, mut v, p)
+        })
+        v.describe_dialog()
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Take,
+            .Wheel { dy, precise, .. } => .Send(Msg.ScrollOverlay { dy: if precise { dy } else { dy * 3.0 } }),
+            _ => .Pass,
+        })
+    })
+}
+
+priv fn draw_query(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let (kind, hint): (IconKind, str) = match st.overlay {
+        .QuickSwitcher => (.Notes, "Go to note"),
+        .GlobalSearch => (.Search, "Search all notes"),
+        _ => match st.palette_mode {
+            .Commands => (.Command, "Type a command"),
+            .MoveToFolder => (.Folder, "Folder name"),
+            .EditTags => (.Tag, "Tags, separated by spaces"),
+        },
+    }
+    v.row("query", ui.Box { w: .Fill, h: .fixed(54.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }, |mut v| {
+        icon(mut v, "icon", kind, 19.0, p.ink_soft)
+        draw_field(mut v, "field", st.input, hint, 17.0, true, st.caret_on, p, 30.0)
+        if st.overlay is .GlobalSearch && !st.search.is_up_to_date() && std.text.trim(st.input.text).len() > 0u64 {
+            word(mut v, "busy", "Searching", 12.0, ui.FACE_REGULAR, p.ink_faint)
+        }
+    })
+}
+
+priv fn draw_results(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let content = overlay_content_h(st)
+    let n = st.result_count()
+    if st.overlay is .GlobalSearch && (std.text.trim(st.input.text).len() == 0u64 || st.search_error.len() > 0u64) {
+        draw_syntax(st, mut v, p)
+        return
+    }
+    if n == 0u64 {
+        let text = match st.overlay {
+            .CommandPalette => match st.palette_mode {
+                .Commands => "No command by that name",
+                .MoveToFolder => "Type a folder name, or press Return for Notes",
+                .EditTags => "Press Return to save these tags",
+            },
+            .QuickSwitcher => "No note by that name",
+            _ => if st.search.is_up_to_date() { "No notes match. Try fewer words." } else { "Searching" },
+        }
+        v.row("none", ui.Box { w: .Fill, h: .fixed(64.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0) }, |mut v| line(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.ink_faint, 20.0))
+        return
+    }
+    let room = std.num.min<f64>(content, overlay_room(st))
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("results", ui.Box { style: clip, w: .Fill, h: .fixed(room.to_f32()) }, |mut v| {
+        match st.overlay {
+            .CommandPalette => if st.palette_mode is .Commands { draw_commands(st, mut v, p, room) } else { draw_folders(st, mut v, p, room) },
+            .QuickSwitcher => draw_switcher(st, mut v, p, room),
+            _ => draw_hits(st, mut v, p, room),
+        }
+    })
+}
+
+/// Places one result row at `y` inside the results, with hover and picked states.
+priv fn draw_row(mut v: ui.View<Msg>, p: Palette, ix: u64, y: f64, h: f64, picked: bool, label: str, body: |mut ui.View<Msg>| -> ()) {
+    let top = y.to_f32() + 6.0
+    if top < 0.0 { return }
+    v.stack_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top, right: 8.0 } }, |mut v| {
+        let base = ghost_style(p, 8.0)
+        let st = v.style(if picked { ui.Style { bg: .Some(p.accent_wash), hover_bg: .Some(p.accent_wash), ..base } } else { base })
+        v.row("row", ui.Box { style: st, w: .Fill, h: .fixed(h.to_f32()), gap: 11.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+            v.on_click(Msg.Pick { index: ix })
+            v.describe(0u8, label)
+            body(mut v)
+        })
+    })
+}
+
+priv fn draw_commands(st: AppState, mut v: ui.View<Msg>, p: Palette, room: f64) {
+    let w = bloodnote.layout.compute_virtual_list(st.commands.len(), COMMAND_ROW_H, st.overlay_scroll, room, 2u64)
+    for i in w.start_idx..w.end_idx {
+        let c = st.commands[i].command
+        let on = st.picked == i
+        draw_row(mut v, p, i, i.to_f64() * COMMAND_ROW_H - st.overlay_scroll, COMMAND_ROW_H, on, c.label(), |mut v| {
+            icon(mut v, "icon", c.icon(), 17.0, if on { p.accent } else { p.ink_soft })
+            draw_marked(mut v, "label", c.label(), st.commands[i].spans.view_of(), 14.0, ui.FACE_REGULAR, p.ink, p, 22.0)
+            keycaps(mut v, "keys", c.keys(), p)
+        })
+    }
+}
+
+priv fn draw_folders(st: AppState, mut v: ui.View<Msg>, p: Palette, room: f64) {
+    let names = folder_choices(st)
+    let w = bloodnote.layout.compute_virtual_list(names.len(), COMMAND_ROW_H, st.overlay_scroll, room, 2u64)
+    for i in w.start_idx..w.end_idx {
+        let fresh = !has_folder(st, names[i])
+        draw_row(mut v, p, i, i.to_f64() * COMMAND_ROW_H - st.overlay_scroll, COMMAND_ROW_H, st.picked == i, names[i], |mut v| {
+            icon(mut v, "icon", if fresh { .Plus } else { .Folder }, 17.0, p.ink_soft)
+            line(mut v, "label", if fresh { "Create \"${names[i]}\"" } else { names[i] }, 14.0, ui.FACE_REGULAR, p.ink, 22.0)
+        })
+    }
+}
+
+priv fn has_folder(st: AppState, name: str) -> bool {
+    for i in 0u64..st.folders.len() { if st.folders[i].name == name { return true } }
+    false
+}
+
+priv fn draw_switcher(st: AppState, mut v: ui.View<Msg>, p: Palette, room: f64) {
+    let w = bloodnote.layout.compute_virtual_list(st.switcher.len(), SWITCH_ROW_H, st.overlay_scroll, room, 2u64)
+    for i in w.start_idx..w.end_idx {
+        let h: view bloodnote.search.QuickSwitchHit = st.switcher[i]
+        let title: view str = if h.title.len() > 0u64 { h.title } else { "New note" }
+        draw_row(mut v, p, i, i.to_f64() * SWITCH_ROW_H - st.overlay_scroll, SWITCH_ROW_H, st.picked == i, title, |mut v| {
+            icon(mut v, "icon", .Notes, 17.0, if st.picked == i { p.accent } else { p.ink_soft })
+            draw_marked(mut v, "title", title, h.title_highlights.view_of(), 14.0, ui.FACE_MEDIUM, p.ink, p, 22.0)
+            if h.folder.len() > 0u64 { pill(mut v, "folder", h.folder, .Some(.Folder), p.ink_soft, p.hover) }
+            word(mut v, "when", when_text(h.updated_at, st.now_ms), 11.5, ui.FACE_REGULAR, p.ink_faint)
+        })
+    }
+}
+
+/// Hits grouped by note, each with its snippets. Rows off screen are skipped.
+priv fn draw_hits(st: AppState, mut v: ui.View<Msg>, p: Palette, room: f64) {
+    let y = 0.0 - st.overlay_scroll
+    let ix: u64 = 0u64
+    for i in 0u64..st.hits.len() {
+        let h: view bloodnote.types.SearchHit = st.hits[i]
+        let lone = h.snippets.len() == 0u64
+        if y + 6.0 >= 0.0 && y < room {
+            v.stack_at("group", i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y.to_f32() + 6.0, right: 8.0 } }, |mut v| {
+                let base = ghost_style(p, 8.0)
+                let style = v.style(if lone && st.picked == ix { ui.Style { bg: .Some(p.accent_wash), ..base } } else { base })
+                v.row("head", ui.Box { style, w: .Fill, h: .fixed(HIT_HEAD_H.to_f32()), gap: 9.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                    v.on_click(Msg.Pick { index: ix })
+                    icon(mut v, "icon", .Notes, 16.0, p.accent)
+                    line(mut v, "title", if h.title.len() > 0u64 { h.title } else { "New note" }, 14.0, ui.FACE_SEMIBOLD, p.ink, 20.0)
+                    if h.folder.len() > 0u64 { pill(mut v, "folder", h.folder, .Some(.Folder), p.ink_soft, p.hover) }
+                    word(mut v, "count", if h.match_count == 1u64 { "1 match" } else { "${group_digits(h.match_count)} matches" }, 11.5, ui.FACE_REGULAR, p.ink_faint)
+                })
+            })
+        }
+        y = y + HIT_HEAD_H
+        if lone { ix += 1u64 }
+        for k in 0u64..h.snippets.len() {
+            let s: view bloodnote.types.SearchSnippet = h.snippets[k]
+            let sh = snippet_h(s.text)
+            if y + 6.0 >= 0.0 && y < room { draw_snippet(st, mut v, p, ix, y, sh, s) }
+            y = y + sh
+            ix += 1u64
+        }
+    }
+}
+
+priv fn draw_snippet(st: AppState, mut v: ui.View<Msg>, p: Palette, ix: u64, y: f64, h: f64, s: bloodnote.types.SearchSnippet) {
+    v.stack_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 34.0, top: y.to_f32() + 6.0, right: 8.0 } }, |mut v| {
+        let base = ghost_style(p, 8.0)
+        let style = v.style(if st.picked == ix { ui.Style { bg: .Some(p.accent_wash), hover_bg: .Some(p.accent_wash), ..base } } else { base })
+        v.row("snippet", ui.Box { style, w: .Fill, h: .fixed((h - 2.0).to_f32()), gap: 12.0, pad: ui.Insets.xy(10.0, 6.0) }, |mut v| {
+            v.on_click(Msg.Pick { index: ix })
+            v.describe(0u8, s.text)
+            v.col("lines", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                let rows = snippet_rows(s.text)
+                let in_title = s.source is .Title
+                let num = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Right), color: .Some(p.ink_faint) })
+                for n in 0u64..rows.len() {
+                    let (start, end, index) = rows[n]
+                    // Highlights are offsets into the whole snippet.
+                    let spans: Vec<bloodnote.types.HighlightSpan> = Vec.new()
+                    for g in 0u64..s.highlights.len() {
+                        let q = s.highlights[g]
+                        if q.start >= start && q.end <= end { spans.push(bloodnote.types.HighlightSpan { start: q.start - start, end: q.end - start }) }
+                    }
+                    let hot = spans.len() > 0u64
+                    let text = s.text[start..end].clone()
+                    v.row_ix(n, ui.Box { w: .Fill, h: .fixed(SNIPPET_LINE_H.to_f32()), gap: 12.0, align: .Center }, |mut v| {
+                        // The line that matched carries the number; its neighbours are context.
+                        let label = if in_title { "Title" } else if hot { group_digits(s.line + index + 1u64) } else { "" }
+                        v.text_box("line", label, .fixed(48.0), .fixed(16.0), num)
+                        draw_marked(mut v, "text", text, spans.view_of(), 13.0, ui.FACE_REGULAR, if hot { p.ink } else { p.ink_faint }, p, SNIPPET_LINE_H.to_f32())
+                    })
+                }
+            })
+        })
+    })
+}
+
+/// What global search understands. Clicking an example types it.
+priv fn draw_syntax(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    v.col("syntax", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 18.0 } }, |mut v| {
+        if st.search_error.len() > 0u64 { line(mut v, "error", st.search_error, 13.0, ui.FACE_REGULAR, p.accent, 19.0) }
+        else { line(mut v, "lead", "Search words, or narrow with these filters.", 13.0, ui.FACE_REGULAR, p.ink_soft, 19.0) }
+        v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+            for s in ["tag:", "folder:", "title:", "updated:>7d", "\"exact phrase\"", "/regex/"] {
+                let chip = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.accent_wash), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) })
+                v.row(s, ui.Box { style: chip, w: .Hug, h: .fixed(26.0), align: .Center }, |mut v| {
+                    v.on_click(Msg.PasteQuery { text: s.clone() })
+                    v.describe(0u8, s)
+                    word(mut v, "text", s, 12.5, ui.FACE_MONO, p.code_ink)
+                })
+            }
+        })
+    })
+}
+
+priv fn draw_foot(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect("foot rule", ui.Box { style: edge, w: .Fill, h: .fixed(1.0) })
+    let action: str = match st.overlay {
+        .QuickSwitcher => "Open",
+        .GlobalSearch => "Go to match",
+        _ => match st.palette_mode { .Commands => "Run", .MoveToFolder => "Move", .EditTags => "Save tags" },
+    }
+    v.row("foot", ui.Box { w: .Fill, h: .fixed(38.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+        keycaps(mut v, "move", "↑ ↓", p)
+        word(mut v, "move text", "Choose", 11.5, ui.FACE_REGULAR, p.ink_faint)
+        v.spacer("a", .fixed(8.0), .fixed(1.0))
+        keycaps(mut v, "go", "↩", p)
+        word(mut v, "go text", action, 11.5, ui.FACE_REGULAR, p.ink_faint)
+        v.spacer("fill", .Fill, .fixed(1.0))
+        keycaps(mut v, "esc", "esc", p)
+        word(mut v, "esc text", "Close", 11.5, ui.FACE_REGULAR, p.ink_faint)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Find in note
+// ---------------------------------------------------------------------------
+
+pub const FIND_W: f32 = 408.0
+
+/// Sits over the toolbar's right end, so it never hides the match it just found.
+priv fn draw_find(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    let right: f32 = (if st.show_outline && st.is_open { OUTLINE_W } else { 0.0 }) + 8.0
+    let x = std.num.max<f32>(st.win_w - right - FIND_W, 8.0)
+    v.stack("find place", ui.Box { w: .fixed(x + FIND_W), h: .Hug, pad: ui.Insets { left: x, top: 5.0 } }, |mut v| {
+        let bar = v.style(ui.Style { shadow_blur: 22.0, shadow_dy: 6.0, radius: 11.0, ..sheet_style(p) })
+        v.row("find", ui.Box { style: bar, w: .fixed(FIND_W), h: .fixed(42.0), gap: 3.0, align: .Center, pad: ui.Insets { left: 12.0, right: 7.0 } }, |mut v| {
+            icon(mut v, "icon", .Search, 15.0, p.ink_soft)
+            v.spacer("gap", .fixed(4.0), .fixed(1.0))
+            draw_field(mut v, "field", st.find, "Find in note", 14.0, st.focus is .FindInput, st.caret_on, p, 26.0)
+            let (text, bad) = find_status(st)
+            word(mut v, "count", text, 11.5, ui.FACE_TABULAR_MONO, if bad { p.accent } else { p.ink_faint })
+            v.spacer("gap2", .fixed(5.0), .fixed(1.0))
+            find_toggle(mut v, "case", "Match case", "Aa", st.find_case, p, Msg.FindCase)
+            find_toggle(mut v, "regex", "Regular expression", ".*", st.find_regex, p, Msg.FindRegex)
+            icon_button(mut v, "prev", "Previous match", .ChevronUp, false, p, Msg.FindStep { back: true })
+            icon_button(mut v, "next", "Next match", .ChevronDown, false, p, Msg.FindStep { back: false })
+            icon_button(mut v, "close", "Close find", .Close, false, p, Msg.CloseOverlay)
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Take,
+            _ => .Pass,
+        })
+    })
+}
+
+/// "12 of 4,000", and whether it reports a problem.
+pub fn find_status(st: AppState) -> (str, bool) {
+    if st.find.text.len() == 0u64 { return ("", false) }
+    if st.find_error.len() > 0u64 { return (if st.find_regex { "Check pattern" } else { "Failed" }, true) }
+    let n = st.matches.len()
+    if n == 0u64 { return if st.find_busy { ("", false) } else { ("No matches", true) } }
+    let more = if st.find_truncated { "+" } else { "" }
+    match st.match_index {
+        .Some(i) => ("${group_digits(i + 1u64)} of ${group_digits(n)}$more", false),
+        .None => ("${group_digits(n)}$more", false),
+    }
+}
+
+priv fn find_toggle(mut v: ui.View<Msg>, key: str, label: str, text: str, on: bool, p: Palette, move msg: Msg) {
+    let base = ghost_style(p, 6.0)
+    let st = v.style(if on { ui.Style { bg: .Some(p.accent_wash), hover_bg: .Some(p.accent_wash), ..base } } else { base })
+    v.row(key, ui.Box { style: st, w: .fixed(28.0), h: .fixed(26.0), align: .Center, justify: .Center }, |mut v| {
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        word(mut v, "text", text, 12.5, ui.FACE_SEMIBOLD, if on { p.accent } else { p.ink_soft })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Toast
+// ---------------------------------------------------------------------------
+
+priv fn draw_toast(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    v.col("toast place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 24.0 } }, |mut v| {
+        let bar = v.style(ui.Style { shadow_blur: 22.0, shadow_dy: 6.0, radius: 10.0, fade_enter: true, fade_exit: true, ..sheet_style(p) })
+        v.row("toast", ui.Box { style: bar, w: .Hug, h: .fixed(38.0), align: .Center, max_w: 640.0, pad: ui.Insets.xy(16.0, 0.0) }, |mut v| {
+            v.on_click(Msg.DismissToast)
+            v.describe(0u8, st.toast)
+            word(mut v, "text", st.toast, 13.0, ui.FACE_MEDIUM, p.ink)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+/// A menu at `at`, over a clear sheet that closes it on any press outside.
+priv fn draw_menu(st: AppState, mut v: ui.View<Msg>, p: Palette, label: str, at: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    let clear = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("menu away", ui.Box { style: clear, w: .Fill, h: .Fill }, |mut v| {
+        v.describe(0u8, "Close menu")
+    })
+    v.on_input(|move e| match e.kind {
+        .Down { .. } => .Send(Msg.CloseMenu),
+        .Move | .Wheel { .. } => .Take,
+        _ => .Pass,
+    })
+    v.stack("menu place", ui.Box { w: .fixed(at.x + at.w), h: .Hug, pad: ui.Insets { left: at.x, top: at.y } }, |mut v| {
+        let sheet = v.style(ui.Style { radius: 10.0, shadow_blur: 24.0, shadow_dy: 8.0, ..sheet_style(p) })
+        v.col("menu", ui.Box { style: sheet, w: .fixed(at.w), h: .fixed(at.h), pad: ui.Insets.xy(MENU_PAD, MENU_PAD) }, |mut v| {
+            v.describe(0u8, label)
+            body(mut v)
+        })
+        v.on_input(|move e| match e.kind {
+            .Down { .. } => .Take,
+            .Wheel { dy, precise, .. } => .Send(Msg.ScrollMenu { dy: if precise { dy } else { dy * 3.0 } }),
+            _ => .Pass,
+        })
+    })
+}
+
+/// One menu row: an icon, a label and room for a mark at the end.
+priv fn menu_item(mut v: ui.View<Msg>, p: Palette, ix: u64, indent: f32, kind: Option<IconKind>, label: str, tail: Option<IconKind>, ink: ui.Color, move msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(p.accent_wash), pressed_bg: .Some(p.accent_wash), radius: 6.0 })
+    v.row_ix(ix, ui.Box { style, w: .Fill, h: .fixed(MENU_ROW_H), gap: 9.0, align: .Center, pad: ui.Insets { left: 9.0 + indent, right: 8.0 } }, |mut v| {
+        v.on_click(move msg)
+        v.describe(0u8, label)
+        if kind is .Some(k) { icon(mut v, "icon", k, 15.0, if ink == p.ink { p.ink_soft } else { ink }) }
+        line(mut v, "text", label, 13.0, ui.FACE_REGULAR, ink, 18.0)
+        if tail is .Some(k) { icon(mut v, "tail", k, 12.0, if k is .Check { p.accent } else { p.ink_faint }) }
+    })
+}
+
+priv fn menu_rule(mut v: ui.View<Msg>, p: Palette, ix: u64) {
+    v.col_ix(ix, ui.Box { w: .Fill, h: .fixed(MENU_RULE_H), justify: .Center, pad: ui.Insets.xy(9.0, 0.0) }, |mut v| {
+        let edge = v.style(ui.Style { bg: .Some(p.hairline) })
+        v.rect("line", ui.Box { style: edge, w: .Fill, h: .fixed(1.0) })
+    })
+}
+
+/// Where the sort menu hangs, under the control that opens it.
+pub fn sort_menu_rect(st: AppState) -> ui.Rect {
+    let x = if st.show_rail { RAIL_W + 16.0 - SORT_PAD } else { LIGHTS_W - SORT_PAD }
+    ui.Rect.new(x, TOOLBAR_H - 5.0, SORT_MENU_W, MENU_PAD * 2.0 + MENU_ROW_H * NOTE_SORTS.len.to_f32())
+}
+
+priv fn draw_sort_menu(st: AppState, mut v: ui.View<Msg>, p: Palette) {
+    draw_menu(st, mut v, p, "Sort notes", sort_menu_rect(st), |mut v| {
+        for i in 0u64..NOTE_SORTS.len {
+            let sort = NOTE_SORTS[i]
+            menu_item(mut v, p, i, 0.0, .None, sort.label(), if st.sort == sort { .Some(.Check) } else { .None }, p.ink, Msg.SortBy { sort })
+        }
+    })
+}
+
+priv fn draw_card_menu(st: AppState, mut v: ui.View<Msg>, p: Palette, at: ui.Rect) {
+    let .Some(menu) = st.context_menu else { return }
+    let .Some(n) = note_index(st, menu.note_id) else { return }
+    let m: view bloodnote.types.NoteMeta = st.notes[n]
+    let rows = menu_rows(st)
+    draw_menu(st, mut v, p, note_title(m), at, |mut v| {
+        for i in 0u64..rows.len() {
+            let pick = Msg.PickMenu { row: rows[i].clone() }
+            match rows[i] {
+                .Pin => menu_item(mut v, p, i, 0.0, .Some(if m.pinned { .PinFilled } else { .Pin }), if m.pinned { "Unpin note" } else { "Pin note" }, .None, p.ink, move pick),
+                .Folders => menu_item(mut v, p, i, 0.0, .Some(.Folder), "Move to folder", .Some(if menu.show_folders { .ChevronDown } else { .ChevronRight }), p.ink, move pick),
+                .Folder { name } => menu_item(mut v, p, i, 24.0, .None, name, if m.folder == name { .Some(.Check) } else { .None }, p.ink, move pick),
+                .NewFolder => menu_item(mut v, p, i, 24.0, .None, "New folder…", .None, p.ink_soft, move pick),
+                .Tags => menu_item(mut v, p, i, 0.0, .Some(.Tag), "Edit tags", .None, p.ink, move pick),
+                .Rule => menu_rule(mut v, p, i),
+                .Delete => menu_item(mut v, p, i, 0.0, .Some(.Trash), "Delete note", .None, p.accent, move pick),
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Drag badge
+// ---------------------------------------------------------------------------
+
+priv const BADGE_W: f32 = 240.0
+priv const BADGE_H: f32 = 32.0
+
+/// Follows the pointer with the name of the note being dragged.
+priv fn draw_badge(st: AppState, mut v: ui.View<Msg>, p: Palette, d: CardDrag) {
+    let x = std.num.max<f32>(std.num.min<f32>(d.cur_x + 12.0, st.win_w - BADGE_W), 0.0)
+    let y = std.num.max<f32>(std.num.min<f32>(d.cur_y + 12.0, st.win_h - BADGE_H), 0.0)
+    v.stack("badge place", ui.Box { w: .fixed(x + BADGE_W), h: .Hug, pad: ui.Insets { left: x, top: y } }, |mut v| {
+        let style = v.style(ui.Style { radius: 9.0, shadow_blur: 18.0, shadow_dy: 5.0, ..sheet_style(p) })
+        v.row("badge", ui.Box { style, w: .Hug, h: .fixed(BADGE_H), gap: 8.0, align: .Center, max_w: BADGE_W, pad: ui.Insets.xy(11.0, 0.0) }, |mut v| {
+            icon(mut v, "icon", .Notes, 15.0, p.accent)
+            word(mut v, "text", short_label(d.title, 26u64), 12.5, ui.FACE_MEDIUM, p.ink)
+        })
+    })
+}

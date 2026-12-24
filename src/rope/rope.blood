@@ -1,0 +1,1823 @@
+namespace bloodnote.rope
+
+// Arena-backed B-tree UTF-8 Rope for BloodNote.
+//
+// Invariants (verified by `Rope.check_invariants`):
+// - All leaves sit at the same depth (`root_level`).
+// - Every leaf holds valid UTF-8 with `byte_len <= MAX_LEAF_BYTES`.
+// - Whenever `leaf_count > 1`, every leaf has `MIN_LEAF_BYTES <= byte_len <= MAX_LEAF_BYTES`.
+// - Root internal node (when `root_level >= 1`) has `2 <= child_count <= MAX_CHILDREN`.
+// - Every non-root internal node has `MIN_CHILDREN <= child_count <= MAX_CHILDREN`.
+// - Per-child aggregated metadata (`child_bytes`, `child_newlines`, `child_chars`) on each
+//   internal node matches the exact totals of the referenced child node.
+
+pub const MIN_LEAF_BYTES: u64 = 1024u64
+pub const TARGET_LEAF_BYTES: u64 = 2048u64
+pub const MAX_LEAF_BYTES: u64 = 4096u64
+pub const MAX_CHILDREN: u64 = 16u64
+priv const BULK_LEAF_BYTES: u64 = 3840u64
+priv const MIN_CHILDREN: u64 = 8u64
+
+priv struct Leaf {
+    priv text: str,
+    priv newlines: u64,
+    priv chars: u64,
+    priv alive: bool,
+}
+
+priv struct Internal {
+    priv child_count: u64,
+    priv child_ids: [u32; 16],
+    priv child_bytes: [u64; 16],
+    priv child_newlines: [u64; 16],
+    priv child_chars: [u64; 16],
+    priv alive: bool,
+}
+
+@derive(Copy)
+priv struct ChildEntry {
+    priv id: u32,
+    priv bytes: u64,
+    priv newlines: u64,
+    priv chars: u64,
+}
+
+@derive(Copy)
+priv struct TextStats {
+    priv newlines: u64,
+    priv chars: u64,
+}
+
+@derive(Copy)
+priv struct LeafSplit {
+    priv leaf_id: u32,
+    priv byte_start: u64,
+    priv line_start: u64,
+    priv rel: u64,
+}
+
+@derive(Copy)
+priv struct DeleteOutcome {
+    priv deleted_node: bool,
+    priv bytes: u64,
+    priv newlines: u64,
+    priv chars: u64,
+}
+
+/// Arena-backed B-tree UTF-8 Rope.
+pub struct Rope {
+    priv leaves: Vec<Leaf>,
+    priv free_leaves: Vec<u32>,
+    priv internals: Vec<Internal>,
+    priv free_internals: Vec<u32>,
+    priv root_id: u32,
+    priv root_level: u64,
+    priv total_bytes: u64,
+    priv total_newlines: u64,
+    priv total_chars: u64,
+    priv leaf_count_val: u64,
+}
+
+// ============================================================================
+// Pure free helper functions with Blood runtime contracts
+// ============================================================================
+
+priv fn empty_internal() -> Internal {
+    Internal {
+        child_count: 0u64,
+        child_ids: [0u32; 16],
+        child_bytes: [0u64; 16],
+        child_newlines: [0u64; 16],
+        child_chars: [0u64; 16],
+        alive: true,
+    }
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Walks backwards from `at` (at most 3 bytes) to the nearest UTF-8 character boundary `<= at`.
+priv fn floor_char_boundary_bytes(bytes: [u8], at: u64) -> u64
+    requires at <= bytes.len
+    ensures { r => r <= at && r <= bytes.len }
+{
+    if at == 0u64 || at == bytes.len {
+        return at
+    }
+    loop (pos: u64 = at) {
+        if pos == 0u64 {
+            break 0u64
+        }
+        if !is_utf8_cont(bytes[pos]) {
+            break pos
+        }
+        continue(pos - 1u64)
+    }
+}
+
+/// Walks backwards from `at` in a `str` to the nearest UTF-8 character boundary `<= at`.
+priv fn floor_char_boundary_str(s: str, at: u64) -> u64
+    requires at <= s.len()
+    ensures { r => r <= at && r <= s.len() }
+{
+    let n = s.len()
+    if at == 0u64 || at == n {
+        return at
+    }
+    loop (pos: u64 = at) {
+        if pos == 0u64 {
+            break 0u64
+        }
+        if !is_utf8_cont(std.text.byte(s, pos)) {
+            break pos
+        }
+        continue(pos - 1u64)
+    }
+}
+
+@overflow(wrap)
+priv fn swar_popcount_msb(mask: u64) -> u64 {
+    ((mask >> 7u64) * 0x0101010101010101u64) >> 56u64
+}
+
+@overflow(wrap)
+priv fn swar_nl_count_word(word: u64) -> u64 {
+    let x = word ^ 0x0A0A0A0A0A0A0A0Au64
+    let msb = (((x & 0x7F7F7F7F7F7F7F7Fu64) + 0x7F7F7F7F7F7F7F7Fu64) | x | 0x7F7F7F7F7F7F7F7Fu64) ^ 0xFFFFFFFFFFFFFFFFu64
+    swar_popcount_msb(msb)
+}
+
+@overflow(wrap)
+priv fn swar_cont_count_word(word: u64) -> u64 {
+    if (word & 0x8080808080808080u64) == 0u64 {
+        return 0u64
+    }
+    let msb = word & ((word << 1u64) ^ 0xFFFFFFFFFFFFFFFFu64) & 0x8080808080808080u64
+    swar_popcount_msb(msb)
+}
+
+/// Counts newlines (`\n`) and UTF-8 scalar values in `bytes[start..end]` using 8-byte SWAR.
+priv fn scan_stats_bytes(bytes: [u8], start: u64, end: u64) -> TextStats
+    requires start <= end && end <= bytes.len
+    ensures { s => s.newlines <= (end - start) && s.chars <= (end - start) }
+{
+    let len = end - start
+    let simd_end = if len >= 8u64 { end - 7u64 } else { start }
+    loop (i: u64 = start, nl: u64 = 0u64, cont: u64 = 0u64) {
+        if i < simd_end {
+            let word = std.bytes.load_u64_le(bytes, i)
+            let w_nl = swar_nl_count_word(word)
+            let w_cont = swar_cont_count_word(word)
+            continue(i + 8u64, nl + w_nl, cont + w_cont)
+        }
+        if i >= end {
+            break TextStats { newlines: nl, chars: len - cont }
+        }
+        let b = bytes[i]
+        let is_nl: u64 = if b == 10u8 { 1u64 } else { 0u64 }
+        let is_cont: u64 = if (b & 0xC0u8) == 0x80u8 { 1u64 } else { 0u64 }
+        continue(i + 1u64, nl + is_nl, cont + is_cont)
+    }
+}
+
+/// Counts newlines (`\n`) and UTF-8 scalar values in `s[start..end]` using 8-byte SWAR.
+priv fn scan_stats_str(s: str, start: u64, end: u64) -> TextStats
+    requires start <= end && end <= s.len()
+    ensures { st => st.newlines <= (end - start) && st.chars <= (end - start) }
+{
+    scan_stats_bytes(s, start, end)
+}
+
+/// Counts newlines in `s[start..end]`.
+priv fn count_newlines_str(s: str, start: u64, end: u64) -> u64
+    requires start <= end && end <= s.len()
+    ensures { nl => nl <= (end - start) }
+{
+    loop (i: u64 = start, nl: u64 = 0u64) {
+        if i >= end {
+            break nl
+        }
+        let is_nl: u64 = if std.text.byte(s, i) == 10u8 { 1u64 } else { 0u64 }
+        continue(i + 1u64, nl + is_nl)
+    }
+}
+
+/// Finds the byte offset immediately after the `target_nl`-th `\n` inside `s` (1-indexed).
+/// Returns `s.len()` if fewer than `target_nl` newlines exist.
+priv fn find_nth_newline_end(s: str, target_nl: u64) -> u64
+    requires target_nl >= 1u64
+    ensures { pos => pos <= s.len() }
+{
+    let n = s.len()
+    loop (i: u64 = 0u64, seen: u64 = 0u64) {
+        if i >= n {
+            break n
+        }
+        if std.text.byte(s, i) == 10u8 {
+            let next_seen = seen + 1u64
+            if next_seen == target_nl {
+                break i + 1u64
+            }
+            continue(i + 1u64, next_seen)
+        }
+        continue(i + 1u64, seen)
+    }
+}
+
+/// Validates `[start, end)` against `len`.
+priv fn check_byte_range(start: u64, end: u64, len: u64) fails { bloodnote.types.NoteError } {
+    if start > end || end > len {
+        fail bloodnote.types.NoteError.InvalidRange { start, end, len }
+    }
+}
+
+/// Finds the exact byte offset of the first malformed UTF-8 sequence in `bytes[start..end]`.
+priv fn find_invalid_utf8_offset(bytes: [u8], start: u64, end: u64) -> u64
+    requires start <= end && end <= bytes.len
+    ensures { off => off >= start && off <= end }
+{
+    let slice = bytes[start..end]
+    loop (rel: u64 = 0u64) {
+        if rel >= slice.len {
+            break end
+        }
+        let step_res = try {
+            std.bytes.utf8_step(slice, rel)?
+        } catch {
+            std.Malformed { .. } => { return start + rel },
+        }
+        if step_res <= rel || step_res > slice.len {
+            break start + rel
+        }
+        continue(step_res)
+    }
+}
+
+/// Computes a safe split index near `total_len / 2` so both halves satisfy leaf bounds.
+priv fn leaf_split_point(bytes: [u8]) -> u64
+    requires bytes.len > MAX_LEAF_BYTES
+    ensures { p => p > 0u64 && p < bytes.len }
+{
+    let mid = bytes.len / 2u64
+    let mut_mid = floor_char_boundary_bytes(bytes, mid)
+    if mut_mid > 0u64 && mut_mid < bytes.len {
+        mut_mid
+    } else {
+        // Fallback forward scan for any non-continuation byte
+        loop (p: u64 = mid + 1u64) {
+            if p >= bytes.len {
+                break mid
+            }
+            if !is_utf8_cont(bytes[p]) {
+                break p
+            }
+            continue(p + 1u64)
+        }
+    }
+}
+
+/// Computes a balanced chunk boundary array for slicing `bytes` into leaves in `[MIN_LEAF_BYTES, MAX_LEAF_BYTES]`.
+/// When `bytes.len <= MAX_LEAF_BYTES`, returns `[0, bytes.len]`.
+priv fn plan_leaf_boundaries(bytes: [u8]) -> Vec<u64> {
+    let n = bytes.len
+    let bounds: Vec<u64> = Vec.with_capacity((n / TARGET_LEAF_BYTES) + 4u64)
+    bounds.push(0u64)
+    if n == 0u64 {
+        bounds.push(0u64)
+        return bounds
+    }
+    if n <= MAX_LEAF_BYTES {
+        bounds.push(n)
+        return bounds
+    }
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break ()
+        }
+        let remaining = n - pos
+        if remaining <= MAX_LEAF_BYTES {
+            let last_idx = bounds.len() - 1u64
+            if remaining < MIN_LEAF_BYTES && bounds.len() >= 2u64 {
+                let prev_prev = bounds[last_idx - 1u64]
+                let combined = n - prev_prev
+                if combined <= MAX_LEAF_BYTES {
+                    // Merge last two chunks into one leaf
+                    bounds.truncate(last_idx)
+                    bounds.push(n)
+                    break ()
+                } else {
+                    // Rebalance last two chunks evenly
+                    let mid = floor_char_boundary_bytes(bytes, prev_prev + (combined / 2u64))
+                    if mid > prev_prev && mid < n {
+                        bounds[last_idx] = mid
+                    }
+                    bounds.push(n)
+                    break ()
+                }
+            }
+            bounds.push(n)
+            break ()
+        }
+        let raw_end = pos + BULK_LEAF_BYTES
+        let end = floor_char_boundary_bytes(bytes, raw_end)
+        let safe_end = if end <= pos { raw_end } else { end }
+        bounds.push(safe_end)
+        continue(safe_end)
+    }
+    bounds
+}
+
+/// Computes balanced group sizes for splitting `total` items (`total > 0`) into groups of `[MIN_CHILDREN, MAX_CHILDREN]`.
+/// When `total <= MAX_CHILDREN`, returns `[total]`.
+priv fn plan_child_group_sizes(total: u64) -> Vec<u64>
+    requires total > 0u64
+{
+    let sizes: Vec<u64> = Vec.with_capacity((total / MAX_CHILDREN) + 2u64)
+    if total <= MAX_CHILDREN {
+        sizes.push(total)
+        return sizes
+    }
+    let num_groups = (total + MAX_CHILDREN - 1u64) / MAX_CHILDREN
+    let base = total / num_groups
+    let rem = total % num_groups
+    for g in 0..num_groups {
+        let sz = if g < rem { base + 1u64 } else { base }
+        sizes.push(sz)
+    }
+    sizes
+}
+
+priv fn build_leaf_insert_bytes(old_text: str, rel: u64, ins: str) -> std.bytes.Bytes {
+    let old_len = old_text.len()
+    let ins_len = ins.len()
+    let out = std.bytes.Bytes.with_capacity(old_len + ins_len)
+    if rel > 0u64 {
+        out.push_bytes(old_text[0..rel])
+    }
+    out.push_str(ins)
+    if rel < old_len {
+        out.push_bytes(old_text[rel..old_len])
+    }
+    out
+}
+
+priv fn build_leaf_delete_str(old_text: str, rel_start: u64, rel_end: u64) -> str {
+    let old_len = old_text.len()
+    let keep_len = old_len - (rel_end - rel_start)
+    if keep_len == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(keep_len)
+    if rel_start > 0u64 {
+        out.push_bytes(old_text[0..rel_start])
+    }
+    if rel_end < old_len {
+        out.push_bytes(old_text[rel_end..old_len])
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn bytes_to_str_unchecked_valid(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn str_range_owned(s: str, start: u64, end: u64) -> str
+    requires start <= end && end <= s.len()
+{
+    if start == end {
+        ""
+    } else {
+        s[start..end].clone()
+    }
+}
+
+priv fn merge_two_strs_bytes(a: str, b: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    out
+}
+
+priv fn internal_sum_bytes(node: Internal) -> u64 {
+    loop (i: u64 = 0u64, sum: u64 = 0u64) {
+        if i >= node.child_count {
+            break sum
+        }
+        continue(i + 1u64, sum + node.child_bytes[i])
+    }
+}
+
+priv fn internal_sum_newlines(node: Internal) -> u64 {
+    loop (i: u64 = 0u64, sum: u64 = 0u64) {
+        if i >= node.child_count {
+            break sum
+        }
+        continue(i + 1u64, sum + node.child_newlines[i])
+    }
+}
+
+priv fn internal_sum_chars(node: Internal) -> u64 {
+    loop (i: u64 = 0u64, sum: u64 = 0u64) {
+        if i >= node.child_count {
+            break sum
+        }
+        continue(i + 1u64, sum + node.child_chars[i])
+    }
+}
+
+// ============================================================================
+// Internal arena helpers
+// ============================================================================
+
+priv fn Rope.alloc_leaf(mut r: Rope, move text: str, newlines: u64, chars: u64) -> u32 {
+    let leaf = Leaf { text, newlines, chars, alive: true }
+    r.leaf_count_val += 1u64
+    if r.free_leaves.len() > 0u64 {
+        let id = r.free_leaves.pop() catch { NotFound => 0u32 }
+        r.leaves[id.to_u64()] = move leaf
+        id
+    } else {
+        let id = r.leaves.len().to_u32()
+        r.leaves.push(move leaf)
+        id
+    }
+}
+
+priv fn Rope.free_leaf(mut r: Rope, id: u32) {
+    let idx = id.to_u64()
+    if idx < r.leaves.len() && r.leaves[idx].alive {
+        r.leaves[idx] = Leaf { text: "", newlines: 0u64, chars: 0u64, alive: false }
+        r.free_leaves.push(id)
+        r.leaf_count_val -= 1u64
+    }
+}
+
+priv fn Rope.alloc_internal(mut r: Rope, move node: Internal) -> u32 {
+    if r.free_internals.len() > 0u64 {
+        let id = r.free_internals.pop() catch { NotFound => 0u32 }
+        r.internals[id.to_u64()] = move node
+        id
+    } else {
+        let id = r.internals.len().to_u32()
+        r.internals.push(move node)
+        id
+    }
+}
+
+priv fn Rope.free_internal(mut r: Rope, id: u32) {
+    let idx = id.to_u64()
+    if idx < r.internals.len() && r.internals[idx].alive {
+        r.internals[idx].child_count = 0u64
+        r.internals[idx].alive = false
+        r.free_internals.push(id)
+    }
+}
+
+priv fn Rope.free_subtree(mut r: Rope, node_id: u32, level: u64) -> u64 {
+    if level == 0u64 {
+        r.free_leaf(node_id)
+        return 1u64
+    }
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        ids.push(r.internals[idx].child_ids[i])
+    }
+    r.free_internal(node_id)
+    loop (i: u64 = 0u64, freed_leaves: u64 = 0u64) {
+        if i >= count {
+            break freed_leaves
+        }
+        let n = r.free_subtree(ids[i], level - 1u64)
+        continue(i + 1u64, freed_leaves + n)
+    }
+}
+
+priv fn Rope.child_entry_for_leaf(r: Rope, id: u32) -> ChildEntry {
+    let idx = id.to_u64()
+    ChildEntry {
+        id,
+        bytes: r.leaves[idx].text.len(),
+        newlines: r.leaves[idx].newlines,
+        chars: r.leaves[idx].chars,
+    }
+}
+
+priv fn Rope.child_entry_for_internal(r: Rope, id: u32) -> ChildEntry {
+    let idx = id.to_u64()
+    let bytes = internal_sum_bytes(r.internals[idx])
+    let newlines = internal_sum_newlines(r.internals[idx])
+    let chars = internal_sum_chars(r.internals[idx])
+    ChildEntry { id, bytes, newlines, chars }
+}
+
+priv fn Rope.set_internal_children(mut r: Rope, id: u32, entries: Vec<ChildEntry>, start: u64, count: u64) {
+    let idx = id.to_u64()
+    r.internals[idx].child_count = count
+    r.internals[idx].alive = true
+    for i in 0..count {
+        let e = entries[start + i]
+        r.internals[idx].child_ids[i] = e.id
+        r.internals[idx].child_bytes[i] = e.bytes
+        r.internals[idx].child_newlines[i] = e.newlines
+        r.internals[idx].child_chars[i] = e.chars
+    }
+}
+
+/// Builds a balanced B-tree bottom-up from an ordered slice of leaf `ChildEntry`s in `O(n)` time.
+priv fn Rope.build_tree_bottom_up(mut r: Rope, move leaf_entries: Vec<ChildEntry>) {
+    let leaf_n = leaf_entries.len()
+    r.leaf_count_val = leaf_n
+    if leaf_n == 1u64 {
+        let e = leaf_entries[0u64]
+        r.root_id = e.id
+        r.root_level = 0u64
+        r.total_bytes = e.bytes
+        r.total_newlines = e.newlines
+        r.total_chars = e.chars
+        return
+    }
+    loop (current: Vec<ChildEntry> = move leaf_entries, level: u64 = 0u64) {
+        let total = current.len()
+        if total == 1u64 {
+            let root = current[0u64]
+            r.root_id = root.id
+            r.root_level = level
+            r.total_bytes = root.bytes
+            r.total_newlines = root.newlines
+            r.total_chars = root.chars
+            break ()
+        }
+        let sizes = plan_child_group_sizes(total)
+        let num_parents = sizes.len()
+        let next_level: Vec<ChildEntry> = Vec.with_capacity(num_parents)
+        loop (g: u64 = 0u64, offset: u64 = 0u64) {
+            if g >= num_parents {
+                break ()
+            }
+            let sz = sizes[g]
+            let node = empty_internal()
+            node.child_count = sz
+            let sum_b: u64 = 0u64
+            let sum_nl: u64 = 0u64
+            let sum_ch: u64 = 0u64
+            for i in 0..sz {
+                let e = current[offset + i]
+                node.child_ids[i] = e.id
+                node.child_bytes[i] = e.bytes
+                node.child_newlines[i] = e.newlines
+                node.child_chars[i] = e.chars
+                sum_b += e.bytes
+                sum_nl += e.newlines
+                sum_ch += e.chars
+            }
+            let pid = r.alloc_internal(move node)
+            next_level.push(ChildEntry { id: pid, bytes: sum_b, newlines: sum_nl, chars: sum_ch })
+            continue(g + 1u64, offset + sz)
+        }
+        continue(move next_level, level + 1u64)
+    }
+}
+
+priv fn Rope.empty_shell() -> Rope {
+    Rope {
+        leaves: Vec.new(),
+        free_leaves: Vec.new(),
+        internals: Vec.new(),
+        free_internals: Vec.new(),
+        root_id: 0u32,
+        root_level: 0u64,
+        total_bytes: 0u64,
+        total_newlines: 0u64,
+        total_chars: 0u64,
+        leaf_count_val: 0u64,
+    }
+}
+
+// ============================================================================
+// Public constructors
+// ============================================================================
+
+/// Creates an empty Rope (byte_len == 0, char_count == 0, line_count == 1).
+pub fn Rope.new() -> Rope {
+    let r = Rope.empty_shell()
+    let id = r.alloc_leaf("", 0u64, 0u64)
+    r.root_id = id
+    r.root_level = 0u64
+    r.total_bytes = 0u64
+    r.total_newlines = 0u64
+    r.total_chars = 0u64
+    r.leaf_count_val = 1u64
+    r
+}
+
+priv fn decode_utf8_chunk(bytes: [u8], start: u64, end: u64) -> str fails { bloodnote.types.NoteError }
+    requires start <= end && end <= bytes.len
+{
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => {
+            let off = find_invalid_utf8_offset(bytes, start, end)
+            fail bloodnote.types.NoteError.InvalidUtf8 { offset: off }
+        },
+    }
+}
+
+/// Bulk-loads a validated UTF-8 `str` into a balanced B-tree Rope in `O(n)` time.
+pub fn Rope.from_str(text: str) -> Rope {
+    let n = text.len()
+    if n == 0u64 {
+        return Rope.new()
+    }
+    let r = Rope.empty_shell()
+    if n <= MAX_LEAF_BYTES {
+        let stats = scan_stats_bytes(text, 0u64, n)
+        r.leaves.push(Leaf { text: text.clone(), newlines: stats.newlines, chars: stats.chars, alive: true })
+        r.root_id = 0u32
+        r.root_level = 0u64
+        r.total_bytes = n
+        r.total_newlines = stats.newlines
+        r.total_chars = stats.chars
+        r.leaf_count_val = 1u64
+        return r
+    }
+    let est_leaves = (n / BULK_LEAF_BYTES) + 2u64
+    r.leaves = Vec.with_capacity(est_leaves)
+    r.internals = Vec.with_capacity((est_leaves / 8u64) + 2u64)
+    let entries: Vec<ChildEntry> = Vec.with_capacity(est_leaves)
+    loop (pos: u64 = 0u64, prev_start: u64 = 0u64) {
+        if pos >= n {
+            break ()
+        }
+        let remaining = n - pos
+        if remaining <= MAX_LEAF_BYTES {
+            if remaining < MIN_LEAF_BYTES && entries.len() >= 1u64 {
+                let last_idx = entries.len() - 1u64
+                let combined = n - prev_start
+                if combined <= MAX_LEAF_BYTES {
+                    let stats = scan_stats_bytes(text, prev_start, n)
+                    let chunk = text[prev_start..n].clone()
+                    let lid = entries[last_idx].id
+                    r.leaves[lid.to_u64()] = Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true }
+                    entries[last_idx] = ChildEntry { id: lid, bytes: combined, newlines: stats.newlines, chars: stats.chars }
+                    break ()
+                } else {
+                    let mid = floor_char_boundary_bytes(text, prev_start + (combined / 2u64))
+                    let split = if mid > prev_start && mid < n { mid } else { pos }
+                    let s1 = scan_stats_bytes(text, prev_start, split)
+                    let c1 = text[prev_start..split].clone()
+                    let lid = entries[last_idx].id
+                    r.leaves[lid.to_u64()] = Leaf { text: move c1, newlines: s1.newlines, chars: s1.chars, alive: true }
+                    entries[last_idx] = ChildEntry { id: lid, bytes: split - prev_start, newlines: s1.newlines, chars: s1.chars }
+                    let s2 = scan_stats_bytes(text, split, n)
+                    let c2 = text[split..n].clone()
+                    let id2 = r.leaves.len().to_u32()
+                    r.leaves.push(Leaf { text: move c2, newlines: s2.newlines, chars: s2.chars, alive: true })
+                    entries.push(ChildEntry { id: id2, bytes: n - split, newlines: s2.newlines, chars: s2.chars })
+                    break ()
+                }
+            }
+            let stats = scan_stats_bytes(text, pos, n)
+            let chunk = text[pos..n].clone()
+            let id = r.leaves.len().to_u32()
+            r.leaves.push(Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true })
+            entries.push(ChildEntry { id, bytes: remaining, newlines: stats.newlines, chars: stats.chars })
+            break ()
+        }
+        let raw_end = pos + BULK_LEAF_BYTES
+        let end = floor_char_boundary_bytes(text, raw_end)
+        let safe_end = if end <= pos { raw_end } else { end }
+        let stats = scan_stats_bytes(text, pos, safe_end)
+        let chunk = text[pos..safe_end].clone()
+        let id = r.leaves.len().to_u32()
+        r.leaves.push(Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true })
+        entries.push(ChildEntry { id, bytes: safe_end - pos, newlines: stats.newlines, chars: stats.chars })
+        continue(safe_end, pos)
+    }
+    r.build_tree_bottom_up(move entries)
+    r
+}
+
+/// Bulk-loads raw UTF-8 bytes into a balanced B-tree Rope in `O(n)` time.
+/// Fails with `NoteError.InvalidUtf8` pointing at the first invalid byte offset.
+pub fn Rope.from_bytes(bytes: [u8]) -> Rope fails { bloodnote.types.NoteError } {
+    let n = bytes.len
+    if n == 0u64 {
+        return Rope.new()
+    }
+    let r = Rope.empty_shell()
+    if n <= MAX_LEAF_BYTES {
+        let chunk = decode_utf8_chunk(bytes, 0u64, n)?
+        let stats = scan_stats_bytes(bytes, 0u64, n)
+        r.leaves.push(Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true })
+        r.root_id = 0u32
+        r.root_level = 0u64
+        r.total_bytes = n
+        r.total_newlines = stats.newlines
+        r.total_chars = stats.chars
+        r.leaf_count_val = 1u64
+        return r
+    }
+    let est_leaves = (n / BULK_LEAF_BYTES) + 2u64
+    r.leaves = Vec.with_capacity(est_leaves)
+    r.internals = Vec.with_capacity((est_leaves / 8u64) + 2u64)
+    let entries: Vec<ChildEntry> = Vec.with_capacity(est_leaves)
+    loop (pos: u64 = 0u64, prev_start: u64 = 0u64) {
+        if pos >= n {
+            break ()
+        }
+        let remaining = n - pos
+        if remaining <= MAX_LEAF_BYTES {
+            if remaining < MIN_LEAF_BYTES && entries.len() >= 1u64 {
+                let last_idx = entries.len() - 1u64
+                let combined = n - prev_start
+                if combined <= MAX_LEAF_BYTES {
+                    let chunk = decode_utf8_chunk(bytes, prev_start, n)?
+                    let stats = scan_stats_bytes(bytes, prev_start, n)
+                    let lid = entries[last_idx].id
+                    r.leaves[lid.to_u64()] = Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true }
+                    entries[last_idx] = ChildEntry { id: lid, bytes: combined, newlines: stats.newlines, chars: stats.chars }
+                    break ()
+                } else {
+                    let mid = floor_char_boundary_bytes(bytes, prev_start + (combined / 2u64))
+                    let split = if mid > prev_start && mid < n { mid } else { pos }
+                    let c1 = decode_utf8_chunk(bytes, prev_start, split)?
+                    let c2 = decode_utf8_chunk(bytes, split, n)?
+                    let s1 = scan_stats_bytes(bytes, prev_start, split)
+                    let lid = entries[last_idx].id
+                    r.leaves[lid.to_u64()] = Leaf { text: move c1, newlines: s1.newlines, chars: s1.chars, alive: true }
+                    entries[last_idx] = ChildEntry { id: lid, bytes: split - prev_start, newlines: s1.newlines, chars: s1.chars }
+                    let s2 = scan_stats_bytes(bytes, split, n)
+                    let id2 = r.leaves.len().to_u32()
+                    r.leaves.push(Leaf { text: move c2, newlines: s2.newlines, chars: s2.chars, alive: true })
+                    entries.push(ChildEntry { id: id2, bytes: n - split, newlines: s2.newlines, chars: s2.chars })
+                    break ()
+                }
+            }
+            let chunk = decode_utf8_chunk(bytes, pos, n)?
+            let stats = scan_stats_bytes(bytes, pos, n)
+            let id = r.leaves.len().to_u32()
+            r.leaves.push(Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true })
+            entries.push(ChildEntry { id, bytes: remaining, newlines: stats.newlines, chars: stats.chars })
+            break ()
+        }
+        let raw_end = pos + BULK_LEAF_BYTES
+        let end = floor_char_boundary_bytes(bytes, raw_end)
+        let safe_end = if end <= pos { raw_end } else { end }
+        let chunk = decode_utf8_chunk(bytes, pos, safe_end)?
+        let stats = scan_stats_bytes(bytes, pos, safe_end)
+        let id = r.leaves.len().to_u32()
+        r.leaves.push(Leaf { text: move chunk, newlines: stats.newlines, chars: stats.chars, alive: true })
+        entries.push(ChildEntry { id, bytes: safe_end - pos, newlines: stats.newlines, chars: stats.chars })
+        continue(safe_end, pos)
+    }
+    r.build_tree_bottom_up(move entries)
+    r
+}
+
+// ============================================================================
+// Metadata accessors (all O(1))
+// ============================================================================
+
+pub fn Rope.byte_len(r: Rope) -> u64 { r.total_bytes }
+pub fn Rope.char_count(r: Rope) -> u64 { r.total_chars }
+pub fn Rope.newline_count(r: Rope) -> u64 { r.total_newlines }
+pub fn Rope.line_count(r: Rope) -> u64 { r.total_newlines + 1u64 }
+pub fn Rope.is_empty(r: Rope) -> bool { r.total_bytes == 0u64 }
+pub fn Rope.height(r: Rope) -> u64 { r.root_level }
+pub fn Rope.leaf_count(r: Rope) -> u64 { r.leaf_count_val }
+
+// ============================================================================
+// Descent / query helpers
+// ============================================================================
+
+/// Descends in `O(log n)` to the leaf containing `byte_offset`.
+/// When `byte_offset == total_bytes`, lands at the end of the rightmost leaf.
+priv fn Rope.find_leaf_at_byte(r: Rope, byte_offset: u64) -> LeafSplit {
+    loop (
+        node_id: u32 = r.root_id,
+        level: u64 = r.root_level,
+        byte_acc: u64 = 0u64,
+        line_acc: u64 = 0u64,
+        rem: u64 = byte_offset,
+    ) {
+        if level == 0u64 {
+            break LeafSplit {
+                leaf_id: node_id,
+                byte_start: byte_acc,
+                line_start: line_acc,
+                rel: rem,
+            }
+        }
+        let idx = node_id.to_u64()
+        let count = r.internals[idx].child_count
+        let last = count - 1u64
+        let chosen: u64 = 0u64
+        let sub_rem: u64 = rem
+        let sub_byte: u64 = byte_acc
+        let sub_line: u64 = line_acc
+        for i in 0..count {
+            let cb = r.internals[idx].child_bytes[i]
+            if sub_rem < cb || i == last {
+                chosen = i
+                break ()
+            }
+            sub_rem -= cb
+            sub_byte += cb
+            sub_line += r.internals[idx].child_newlines[i]
+        }
+        let cid = r.internals[idx].child_ids[chosen]
+        continue(cid, level - 1u64, sub_byte, sub_line, sub_rem)
+    }
+}
+
+/// Descends in `O(log n)` to the leaf containing `byte_offset` with left-biased boundaries
+/// (`rem <= cb`), ensuring `byte_to_line` counts a trailing `\n` at the end of a leaf.
+priv fn Rope.find_leaf_at_byte_left(r: Rope, byte_offset: u64) -> LeafSplit {
+    loop (
+        node_id: u32 = r.root_id,
+        level: u64 = r.root_level,
+        byte_acc: u64 = 0u64,
+        line_acc: u64 = 0u64,
+        rem: u64 = byte_offset,
+    ) {
+        if level == 0u64 {
+            break LeafSplit {
+                leaf_id: node_id,
+                byte_start: byte_acc,
+                line_start: line_acc,
+                rel: rem,
+            }
+        }
+        let idx = node_id.to_u64()
+        let count = r.internals[idx].child_count
+        let last = count - 1u64
+        let chosen: u64 = 0u64
+        let sub_rem: u64 = rem
+        let sub_byte: u64 = byte_acc
+        let sub_line: u64 = line_acc
+        for i in 0..count {
+            let cb = r.internals[idx].child_bytes[i]
+            if sub_rem <= cb || i == last {
+                chosen = i
+                break ()
+            }
+            sub_rem -= cb
+            sub_byte += cb
+            sub_line += r.internals[idx].child_newlines[i]
+        }
+        let cid = r.internals[idx].child_ids[chosen]
+        continue(cid, level - 1u64, sub_byte, sub_line, sub_rem)
+    }
+}
+
+/// Returns `true` if `byte_offset` lies on a UTF-8 character boundary in `r`.
+pub fn Rope.is_char_boundary(r: Rope, byte_offset: u64) -> bool {
+    if byte_offset > r.total_bytes {
+        return false
+    }
+    if byte_offset == 0u64 || byte_offset == r.total_bytes {
+        return true
+    }
+    let pos = r.find_leaf_at_byte(byte_offset)
+    let leaf_len = r.leaves[pos.leaf_id.to_u64()].text.len()
+    if pos.rel == 0u64 || pos.rel >= leaf_len {
+        return true
+    }
+    !is_utf8_cont(std.text.byte(r.leaves[pos.leaf_id.to_u64()].text, pos.rel))
+}
+
+/// Converts a zero-based logical line number to its starting byte offset (`O(log n)`).
+pub fn Rope.line_to_byte(r: Rope, line: u64) -> u64 fails { bloodnote.types.NoteError } {
+    let lc = r.line_count()
+    if line >= lc {
+        fail bloodnote.types.NoteError.InvalidRange { start: line, end: line, len: lc }
+    }
+    if line == 0u64 {
+        return 0u64
+    }
+    loop (
+        node_id: u32 = r.root_id,
+        level: u64 = r.root_level,
+        byte_acc: u64 = 0u64,
+        rem_nl: u64 = line,
+    ) {
+        if level == 0u64 {
+            let rel = find_nth_newline_end(r.leaves[node_id.to_u64()].text, rem_nl)
+            break byte_acc + rel
+        }
+        let idx = node_id.to_u64()
+        let count = r.internals[idx].child_count
+        let last = count - 1u64
+        let chosen: u64 = 0u64
+        let sub_byte: u64 = byte_acc
+        let sub_nl: u64 = rem_nl
+        for i in 0..count {
+            let cnl = r.internals[idx].child_newlines[i]
+            if cnl >= sub_nl || i == last {
+                chosen = i
+                break ()
+            }
+            sub_byte += r.internals[idx].child_bytes[i]
+            sub_nl -= cnl
+        }
+        let cid = r.internals[idx].child_ids[chosen]
+        continue(cid, level - 1u64, sub_byte, sub_nl)
+    }
+}
+
+/// Converts a byte offset (`0..=byte_len`) to its zero-based logical line number (`O(log n)`).
+pub fn Rope.byte_to_line(r: Rope, byte_offset: u64) -> u64 fails { bloodnote.types.NoteError } {
+    if byte_offset > r.total_bytes {
+        fail bloodnote.types.NoteError.InvalidRange { start: byte_offset, end: byte_offset, len: r.total_bytes }
+    }
+    if byte_offset == 0u64 {
+        return 0u64
+    }
+    let pos = r.find_leaf_at_byte_left(byte_offset)
+    let local_nl = count_newlines_str(r.leaves[pos.leaf_id.to_u64()].text, 0u64, pos.rel)
+    pos.line_start + local_nl
+}
+
+/// Returns `[start, end)` excluding any trailing `\n` for zero-based `line`.
+pub fn Rope.line_byte_range(r: Rope, line: u64) -> bloodnote.types.ByteRange fails { bloodnote.types.NoteError } {
+    let start = r.line_to_byte(line)?
+    let end = if line + 1u64 < r.line_count() {
+        let next_start = r.line_to_byte(line + 1u64)?
+        next_start - 1u64
+    } else {
+        r.total_bytes
+    }
+    bloodnote.types.ByteRange { start, end }
+}
+
+/// Returns the text of zero-based `line` without its trailing `\n`.
+pub fn Rope.line_text(r: Rope, line: u64) -> str fails { bloodnote.types.NoteError } {
+    let range = r.line_byte_range(line)?
+    r.slice(range.start, range.end)?
+}
+
+/// Returns the text of zero-based `line` including its trailing `\n` (except the last line).
+pub fn Rope.line_text_with_newline(r: Rope, line: u64) -> str fails { bloodnote.types.NoteError } {
+    let range = r.line_byte_range(line)?
+    let end = if line + 1u64 < r.line_count() {
+        range.end + 1u64
+    } else {
+        range.end
+    }
+    r.slice(range.start, end)?
+}
+
+// ============================================================================
+// Chunk iteration & extraction
+// ============================================================================
+
+priv fn Rope.visit_range_node(
+    r: Rope,
+    node_id: u32,
+    level: u64,
+    node_byte: u64,
+    node_line: u64,
+    start_byte: u64,
+    visit: (u64, u64, view str) -> bool,
+) -> bool {
+    if level == 0u64 {
+        let idx = node_id.to_u64()
+        let leaf_len = r.leaves[idx].text.len()
+        let node_end = node_byte + leaf_len
+        if node_end <= start_byte && leaf_len > 0u64 {
+            return true
+        }
+        if start_byte <= node_byte {
+            return visit(node_byte, node_line, r.leaves[idx].text[0..leaf_len])
+        }
+        let rel = floor_char_boundary_str(r.leaves[idx].text, start_byte - node_byte)
+        if rel >= leaf_len {
+            return true
+        }
+        let nl_before = count_newlines_str(r.leaves[idx].text, 0u64, rel)
+        return visit(node_byte + rel, node_line + nl_before, r.leaves[idx].text[rel..leaf_len])
+    }
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    loop (i: u64 = 0u64, cb_acc: u64 = node_byte, cl_acc: u64 = node_line) {
+        if i >= count {
+            break true
+        }
+        let cb = r.internals[idx].child_bytes[i]
+        let cnl = r.internals[idx].child_newlines[i]
+        let c_end = cb_acc + cb
+        if c_end > start_byte {
+            let cid = r.internals[idx].child_ids[i]
+            let keep_going = r.visit_range_node(cid, level - 1u64, cb_acc, cl_acc, start_byte, visit)
+            if !keep_going {
+                break false
+            }
+        }
+        continue(i + 1u64, c_end, cl_acc + cnl)
+    }
+}
+
+/// Visits every leaf chunk in order, passing `(byte_offset, start_line, chunk_text)`.
+/// Stops early when `visit` returns `false`.
+pub fn Rope.for_each_chunk(r: Rope, visit: (u64, u64, view str) -> bool) {
+    if r.total_bytes == 0u64 {
+        return
+    }
+    let _ = r.visit_range_node(r.root_id, r.root_level, 0u64, 0u64, 0u64, visit)
+}
+
+/// Visits leaf chunks starting at `start_byte`, passing `(byte_offset, start_line, chunk_text)`.
+/// Seeks to the starting leaf in `O(log n)` without visiting earlier subtrees.
+/// Stops early when `visit` returns `false`.
+pub fn Rope.for_each_chunk_from(r: Rope, start_byte: u64, visit: (u64, u64, view str) -> bool) {
+    if start_byte >= r.total_bytes {
+        return
+    }
+    let _ = r.visit_range_node(r.root_id, r.root_level, 0u64, 0u64, start_byte, visit)
+}
+
+priv fn Rope.push_slice_node(
+    r: Rope,
+    node_id: u32,
+    level: u64,
+    node_byte: u64,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if level == 0u64 {
+        let idx = node_id.to_u64()
+        let leaf_len = r.leaves[idx].text.len()
+        let node_end = node_byte + leaf_len
+        if node_end <= start || node_byte >= end {
+            return
+        }
+        let s = if start > node_byte { start - node_byte } else { 0u64 }
+        let e = if end < node_end { end - node_byte } else { leaf_len }
+        if s < e {
+            out.push_bytes(r.leaves[idx].text[s..e])
+        }
+        return
+    }
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    loop (i: u64 = 0u64, acc: u64 = node_byte) {
+        if i >= count || acc >= end {
+            break ()
+        }
+        let cb = r.internals[idx].child_bytes[i]
+        let c_end = acc + cb
+        if c_end > start {
+            let cid = r.internals[idx].child_ids[i]
+            r.push_slice_node(cid, level - 1u64, acc, start, end, mut out)
+        }
+        continue(i + 1u64, c_end)
+    }
+}
+
+/// Extracts `[start, end)` as an owned UTF-8 `str`.
+pub fn Rope.slice(r: Rope, start: u64, end: u64) -> str fails { bloodnote.types.NoteError } {
+    check_byte_range(start, end, r.total_bytes)?
+    if start == end {
+        return ""
+    }
+    if !r.is_char_boundary(start) {
+        fail bloodnote.types.NoteError.InvalidUtf8 { offset: start }
+    }
+    if !r.is_char_boundary(end) {
+        fail bloodnote.types.NoteError.InvalidUtf8 { offset: end }
+    }
+    // Fast single-leaf path (avoids intermediate Bytes allocation)
+    let pos = r.find_leaf_at_byte(start)
+    let leaf_len = r.leaves[pos.leaf_id.to_u64()].text.len()
+    let leaf_end = pos.byte_start + leaf_len
+    if end <= leaf_end {
+        let rel_end = end - pos.byte_start
+        return str_range_owned(r.leaves[pos.leaf_id.to_u64()].text, pos.rel, rel_end)
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    r.push_slice_node(r.root_id, r.root_level, 0u64, start, end, mut out)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => fail bloodnote.types.NoteError.InvalidUtf8 { offset: start },
+    }
+}
+
+/// Streams all bytes of the rope directly into `out` without building an intermediate `str`.
+pub fn Rope.push_bytes_into(r: Rope, mut out: std.bytes.Bytes) {
+    if r.total_bytes == 0u64 {
+        return
+    }
+    out.reserve(r.total_bytes)
+    r.push_slice_node(r.root_id, r.root_level, 0u64, 0u64, r.total_bytes, mut out)
+}
+
+/// Materializes the entire rope as a single owned `str`.
+pub fn Rope.to_string(r: Rope) -> str {
+    if r.total_bytes == 0u64 {
+        return ""
+    }
+    if r.root_level == 0u64 {
+        return r.leaves[r.root_id.to_u64()].text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(r.total_bytes)
+    r.push_slice_node(r.root_id, r.root_level, 0u64, 0u64, r.total_bytes, mut out)
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+// ============================================================================
+// Internal B-tree mutation helpers (insert / split / delete / rebalance)
+// ============================================================================
+
+/// Builds 1 or more balanced leaves from `bytes` (already validated UTF-8).
+/// Reuses `reuse_id` for the first leaf to avoid unnecessary free-list churn.
+priv fn Rope.build_leaves_from_bytes(mut r: Rope, reuse_id: u32, bytes: [u8]) -> Vec<ChildEntry> {
+    let n = bytes.len
+    let result: Vec<ChildEntry> = Vec.new()
+    if n <= MAX_LEAF_BYTES {
+        let stats = scan_stats_bytes(bytes, 0u64, n)
+        let txt = bytes_to_str_unchecked_valid(bytes)
+        let idx = reuse_id.to_u64()
+        r.leaves[idx] = Leaf { text: move txt, newlines: stats.newlines, chars: stats.chars, alive: true }
+        result.push(ChildEntry { id: reuse_id, bytes: n, newlines: stats.newlines, chars: stats.chars })
+        return result
+    }
+    let bounds = plan_leaf_boundaries(bytes)
+    let count = bounds.len() - 1u64
+    for i in 0..count {
+        let s = bounds[i]
+        let e = bounds[i + 1u64]
+        let slice = bytes[s..e]
+        let stats = scan_stats_bytes(slice, 0u64, e - s)
+        let txt = bytes_to_str_unchecked_valid(slice)
+        let id = if i == 0u64 {
+            r.leaves[reuse_id.to_u64()] = Leaf { text: move txt, newlines: stats.newlines, chars: stats.chars, alive: true }
+            reuse_id
+        } else {
+            r.alloc_leaf(move txt, stats.newlines, stats.chars)
+        }
+        result.push(ChildEntry { id, bytes: e - s, newlines: stats.newlines, chars: stats.chars })
+    }
+    result
+}
+
+/// Replaces child slot `slot` in `node_id` with `replacement` (1 or more entries),
+/// splitting `node_id` into balanced sibling internal nodes if needed.
+priv fn Rope.splice_children(
+    mut r: Rope,
+    node_id: u32,
+    slot: u64,
+    replacement: Vec<ChildEntry>,
+) -> Vec<ChildEntry> {
+    let idx = node_id.to_u64()
+    let old_count = r.internals[idx].child_count
+    let rep_len = replacement.len()
+    let total = (old_count - 1u64) + rep_len
+
+    // Fast in-place path: fits inside this internal node without splitting
+    if total <= MAX_CHILDREN && rep_len == 1u64 {
+        let e = replacement[0u64]
+        r.internals[idx].child_ids[slot] = e.id
+        r.internals[idx].child_bytes[slot] = e.bytes
+        r.internals[idx].child_newlines[slot] = e.newlines
+        r.internals[idx].child_chars[slot] = e.chars
+        let out: Vec<ChildEntry> = Vec.with_capacity(1u64)
+        out.push(r.child_entry_for_internal(node_id))
+        return out
+    }
+
+    let combined: Vec<ChildEntry> = Vec.with_capacity(total)
+    for i in 0..slot {
+        combined.push(ChildEntry {
+            id: r.internals[idx].child_ids[i],
+            bytes: r.internals[idx].child_bytes[i],
+            newlines: r.internals[idx].child_newlines[i],
+            chars: r.internals[idx].child_chars[i],
+        })
+    }
+    for i in 0..rep_len {
+        combined.push(replacement[i])
+    }
+    for i in (slot + 1u64)..old_count {
+        combined.push(ChildEntry {
+            id: r.internals[idx].child_ids[i],
+            bytes: r.internals[idx].child_bytes[i],
+            newlines: r.internals[idx].child_newlines[i],
+            chars: r.internals[idx].child_chars[i],
+        })
+    }
+
+    if total <= MAX_CHILDREN {
+        r.set_internal_children(node_id, combined, 0u64, total)
+        let out: Vec<ChildEntry> = Vec.with_capacity(1u64)
+        out.push(r.child_entry_for_internal(node_id))
+        return out
+    }
+
+    let sizes = plan_child_group_sizes(total)
+    let groups = sizes.len()
+    let out: Vec<ChildEntry> = Vec.with_capacity(groups)
+    loop (g: u64 = 0u64, off: u64 = 0u64) {
+        if g >= groups {
+            break ()
+        }
+        let sz = sizes[g]
+        let gid = if g == 0u64 {
+            r.set_internal_children(node_id, combined, off, sz)
+            node_id
+        } else {
+            let new_id = r.alloc_internal(empty_internal())
+            r.set_internal_children(new_id, combined, off, sz)
+            new_id
+        }
+        out.push(r.child_entry_for_internal(gid))
+        continue(g + 1u64, off + sz)
+    }
+    out
+}
+
+/// Inserts `ins` at `rel_offset` inside subtree `(node_id, level)` and returns replacement entries for `node_id`.
+priv fn Rope.insert_rec(
+    mut r: Rope,
+    node_id: u32,
+    level: u64,
+    rel_offset: u64,
+    ins: str,
+) -> Vec<ChildEntry> {
+    if level == 0u64 {
+        let idx = node_id.to_u64()
+        let old_len = r.leaves[idx].text.len()
+        let ins_len = ins.len()
+        let new_len = old_len + ins_len
+
+        // Single-leaf in-place fast path (typical keystroke)
+        if new_len <= MAX_LEAF_BYTES {
+            let buf = build_leaf_insert_bytes(r.leaves[idx].text, rel_offset, ins)
+            let stats = scan_stats_bytes(buf.view_of(), 0u64, new_len)
+            let txt = try {
+                buf.into_str()?
+            } catch {
+                std.Malformed { .. } => "",
+            }
+            r.leaves[idx] = Leaf { text: move txt, newlines: stats.newlines, chars: stats.chars, alive: true }
+            let out: Vec<ChildEntry> = Vec.with_capacity(1u64)
+            out.push(ChildEntry { id: node_id, bytes: new_len, newlines: stats.newlines, chars: stats.chars })
+            return out
+        }
+
+        let buf = build_leaf_insert_bytes(r.leaves[idx].text, rel_offset, ins)
+        return r.build_leaves_from_bytes(node_id, buf.view_of())
+    }
+
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    let last = count - 1u64
+    let chosen: u64 = 0u64
+    let sub_rem: u64 = rel_offset
+    for i in 0..count {
+        let cb = r.internals[idx].child_bytes[i]
+        if sub_rem < cb || i == last {
+            chosen = i
+            break ()
+        }
+        sub_rem -= cb
+    }
+    let cid = r.internals[idx].child_ids[chosen]
+    let child_repl = r.insert_rec(cid, level - 1u64, sub_rem, ins)
+    r.splice_children(node_id, chosen, child_repl)
+}
+
+/// Inserts validated UTF-8 `text` at `byte_offset` in `O(log n)` time.
+pub fn Rope.insert(mut r: Rope, byte_offset: u64, text: str) fails { bloodnote.types.NoteError } {
+    if byte_offset > r.total_bytes {
+        fail bloodnote.types.NoteError.InvalidRange { start: byte_offset, end: byte_offset, len: r.total_bytes }
+    }
+    if text.is_empty() {
+        return
+    }
+    if !r.is_char_boundary(byte_offset) {
+        fail bloodnote.types.NoteError.InvalidUtf8 { offset: byte_offset }
+    }
+    let repl = r.insert_rec(r.root_id, r.root_level, byte_offset, text)
+
+    if repl.len() == 1u64 {
+        let root_e = repl[0u64]
+        r.root_id = root_e.id
+        r.total_bytes = root_e.bytes
+        r.total_newlines = root_e.newlines
+        r.total_chars = root_e.chars
+    } else {
+        // Grow tree upward until a single root remains
+        loop (current: Vec<ChildEntry> = move repl, level: u64 = r.root_level) {
+            if current.len() == 1u64 {
+                let root_e = current[0u64]
+                r.root_id = root_e.id
+                r.root_level = level
+                r.total_bytes = root_e.bytes
+                r.total_newlines = root_e.newlines
+                r.total_chars = root_e.chars
+                break ()
+            }
+            let sizes = plan_child_group_sizes(current.len())
+            let groups = sizes.len()
+            let next_level: Vec<ChildEntry> = Vec.with_capacity(groups)
+            loop (g: u64 = 0u64, off: u64 = 0u64) {
+                if g >= groups {
+                    break ()
+                }
+                let sz = sizes[g]
+                let pid = r.alloc_internal(empty_internal())
+                r.set_internal_children(pid, current, off, sz)
+                next_level.push(r.child_entry_for_internal(pid))
+                continue(g + 1u64, off + sz)
+            }
+            continue(move next_level, level + 1u64)
+        }
+    }
+}
+
+/// Balances or merges two adjacent leaf children `(slot, slot + 1)` inside `parent_id` (level == 1).
+priv fn Rope.rebalance_leaf_pair(mut r: Rope, parent_id: u32, left_slot: u64) {
+    let pidx = parent_id.to_u64()
+    let left_id = r.internals[pidx].child_ids[left_slot]
+    let right_slot = left_slot + 1u64
+    let right_id = r.internals[pidx].child_ids[right_slot]
+    let left_len = r.leaves[left_id.to_u64()].text.len()
+    let right_len = r.leaves[right_id.to_u64()].text.len()
+    if left_len >= MIN_LEAF_BYTES && right_len >= MIN_LEAF_BYTES {
+        return
+    }
+    let combined_len = left_len + right_len
+    if combined_len <= MAX_LEAF_BYTES {
+        let buf = merge_two_strs_bytes(r.leaves[left_id.to_u64()].text, r.leaves[right_id.to_u64()].text)
+        let stats = scan_stats_bytes(buf.view_of(), 0u64, combined_len)
+        let txt = try {
+            buf.into_str()?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        r.leaves[left_id.to_u64()] = Leaf { text: move txt, newlines: stats.newlines, chars: stats.chars, alive: true }
+        r.internals[pidx].child_bytes[left_slot] = combined_len
+        r.internals[pidx].child_newlines[left_slot] = stats.newlines
+        r.internals[pidx].child_chars[left_slot] = stats.chars
+        // Shift remaining children left and free right leaf
+        let count = r.internals[pidx].child_count
+        for i in right_slot..(count - 1u64) {
+            r.internals[pidx].child_ids[i] = r.internals[pidx].child_ids[i + 1u64]
+            r.internals[pidx].child_bytes[i] = r.internals[pidx].child_bytes[i + 1u64]
+            r.internals[pidx].child_newlines[i] = r.internals[pidx].child_newlines[i + 1u64]
+            r.internals[pidx].child_chars[i] = r.internals[pidx].child_chars[i + 1u64]
+        }
+        r.internals[pidx].child_count = count - 1u64
+        r.free_leaf(right_id)
+    } else {
+        // Rebalance evenly across both leaves so both satisfy [MIN_LEAF_BYTES, MAX_LEAF_BYTES]
+        let buf = merge_two_strs_bytes(r.leaves[left_id.to_u64()].text, r.leaves[right_id.to_u64()].text)
+        let view = buf.view_of()
+        let split = leaf_split_point(view)
+        let ls = scan_stats_bytes(view, 0u64, split)
+        let rs = scan_stats_bytes(view, split, combined_len)
+        let ltxt = bytes_to_str_unchecked_valid(view[0..split])
+        let rtxt = bytes_to_str_unchecked_valid(view[split..combined_len])
+        r.leaves[left_id.to_u64()] = Leaf { text: move ltxt, newlines: ls.newlines, chars: ls.chars, alive: true }
+        r.leaves[right_id.to_u64()] = Leaf { text: move rtxt, newlines: rs.newlines, chars: rs.chars, alive: true }
+        r.internals[pidx].child_bytes[left_slot] = split
+        r.internals[pidx].child_newlines[left_slot] = ls.newlines
+        r.internals[pidx].child_chars[left_slot] = ls.chars
+        r.internals[pidx].child_bytes[right_slot] = combined_len - split
+        r.internals[pidx].child_newlines[right_slot] = rs.newlines
+        r.internals[pidx].child_chars[right_slot] = rs.chars
+    }
+}
+
+/// Balances or merges two adjacent internal children `(left_slot, left_slot + 1)` inside `parent_id` (`level >= 2`).
+priv fn Rope.rebalance_internal_pair(mut r: Rope, parent_id: u32, level: u64, left_slot: u64) {
+    let pidx = parent_id.to_u64()
+    let left_id = r.internals[pidx].child_ids[left_slot]
+    let right_slot = left_slot + 1u64
+    let right_id = r.internals[pidx].child_ids[right_slot]
+    let lidx = left_id.to_u64()
+    let ridx = right_id.to_u64()
+    let lc = r.internals[lidx].child_count
+    let rc = r.internals[ridx].child_count
+    if lc >= MIN_CHILDREN && rc >= MIN_CHILDREN {
+        return
+    }
+    let total = lc + rc
+    let combined: Vec<ChildEntry> = Vec.with_capacity(total)
+    for i in 0..lc {
+        combined.push(ChildEntry {
+            id: r.internals[lidx].child_ids[i],
+            bytes: r.internals[lidx].child_bytes[i],
+            newlines: r.internals[lidx].child_newlines[i],
+            chars: r.internals[lidx].child_chars[i],
+        })
+    }
+    for i in 0..rc {
+        combined.push(ChildEntry {
+            id: r.internals[ridx].child_ids[i],
+            bytes: r.internals[ridx].child_bytes[i],
+            newlines: r.internals[ridx].child_newlines[i],
+            chars: r.internals[ridx].child_chars[i],
+        })
+    }
+    if total <= MAX_CHILDREN {
+        r.set_internal_children(left_id, combined, 0u64, total)
+        // If merging level-1 nodes, ensure the seam leaves satisfy MIN_LEAF_BYTES
+        if level == 2u64 && lc > 0u64 && rc > 0u64 {
+            r.rebalance_leaf_pair(left_id, lc - 1u64)
+        }
+        let le = r.child_entry_for_internal(left_id)
+        r.internals[pidx].child_bytes[left_slot] = le.bytes
+        r.internals[pidx].child_newlines[left_slot] = le.newlines
+        r.internals[pidx].child_chars[left_slot] = le.chars
+        let pcount = r.internals[pidx].child_count
+        for i in right_slot..(pcount - 1u64) {
+            r.internals[pidx].child_ids[i] = r.internals[pidx].child_ids[i + 1u64]
+            r.internals[pidx].child_bytes[i] = r.internals[pidx].child_bytes[i + 1u64]
+            r.internals[pidx].child_newlines[i] = r.internals[pidx].child_newlines[i + 1u64]
+            r.internals[pidx].child_chars[i] = r.internals[pidx].child_chars[i + 1u64]
+        }
+        r.internals[pidx].child_count = pcount - 1u64
+        r.free_internal(right_id)
+    } else {
+        let new_lc = total / 2u64
+        let new_rc = total - new_lc
+        r.set_internal_children(left_id, combined, 0u64, new_lc)
+        r.set_internal_children(right_id, combined, new_lc, new_rc)
+        if level == 2u64 {
+            if lc > 0u64 && lc < new_lc {
+                r.rebalance_leaf_pair(left_id, lc - 1u64)
+            } else if lc > new_lc && (lc - new_lc) < r.internals[ridx].child_count {
+                r.rebalance_leaf_pair(right_id, lc - new_lc - 1u64)
+            }
+        }
+        // If leaf-seam merging dropped either child below MIN_CHILDREN and they now fit in one node, merge them.
+        let post_lc = r.internals[lidx].child_count
+        let post_rc = r.internals[ridx].child_count
+        if (post_lc < MIN_CHILDREN || post_rc < MIN_CHILDREN) && (post_lc + post_rc) <= MAX_CHILDREN {
+            let merged_n = post_lc + post_rc
+            let mc: Vec<ChildEntry> = Vec.with_capacity(merged_n)
+            for i in 0..post_lc {
+                mc.push(ChildEntry {
+                    id: r.internals[lidx].child_ids[i],
+                    bytes: r.internals[lidx].child_bytes[i],
+                    newlines: r.internals[lidx].child_newlines[i],
+                    chars: r.internals[lidx].child_chars[i],
+                })
+            }
+            for i in 0..post_rc {
+                mc.push(ChildEntry {
+                    id: r.internals[ridx].child_ids[i],
+                    bytes: r.internals[ridx].child_bytes[i],
+                    newlines: r.internals[ridx].child_newlines[i],
+                    chars: r.internals[ridx].child_chars[i],
+                })
+            }
+            r.set_internal_children(left_id, mc, 0u64, merged_n)
+            let le = r.child_entry_for_internal(left_id)
+            r.internals[pidx].child_bytes[left_slot] = le.bytes
+            r.internals[pidx].child_newlines[left_slot] = le.newlines
+            r.internals[pidx].child_chars[left_slot] = le.chars
+            let pcount = r.internals[pidx].child_count
+            for i in right_slot..(pcount - 1u64) {
+                r.internals[pidx].child_ids[i] = r.internals[pidx].child_ids[i + 1u64]
+                r.internals[pidx].child_bytes[i] = r.internals[pidx].child_bytes[i + 1u64]
+                r.internals[pidx].child_newlines[i] = r.internals[pidx].child_newlines[i + 1u64]
+                r.internals[pidx].child_chars[i] = r.internals[pidx].child_chars[i + 1u64]
+            }
+            r.internals[pidx].child_count = pcount - 1u64
+            r.free_internal(right_id)
+        } else {
+            let le = r.child_entry_for_internal(left_id)
+            let re = r.child_entry_for_internal(right_id)
+            r.internals[pidx].child_bytes[left_slot] = le.bytes
+            r.internals[pidx].child_newlines[left_slot] = le.newlines
+            r.internals[pidx].child_chars[left_slot] = le.chars
+            r.internals[pidx].child_bytes[right_slot] = re.bytes
+            r.internals[pidx].child_newlines[right_slot] = re.newlines
+            r.internals[pidx].child_chars[right_slot] = re.chars
+        }
+    }
+}
+
+/// Recursively deletes `[del_start, del_end)` (coordinates relative to `node_id`).
+priv fn Rope.delete_rec(
+    mut r: Rope,
+    node_id: u32,
+    level: u64,
+    del_start: u64,
+    del_end: u64,
+) -> DeleteOutcome {
+    if level == 0u64 {
+        let idx = node_id.to_u64()
+        let len = r.leaves[idx].text.len()
+        if del_start == 0u64 && del_end >= len {
+            r.free_leaf(node_id)
+            return DeleteOutcome { deleted_node: true, bytes: 0u64, newlines: 0u64, chars: 0u64 }
+        }
+        let kept = build_leaf_delete_str(r.leaves[idx].text, del_start, del_end)
+        let new_len = kept.len()
+        let stats = scan_stats_str(kept, 0u64, new_len)
+        r.leaves[idx] = Leaf { text: move kept, newlines: stats.newlines, chars: stats.chars, alive: true }
+        return DeleteOutcome { deleted_node: false, bytes: new_len, newlines: stats.newlines, chars: stats.chars }
+    }
+
+    let idx = node_id.to_u64()
+    let old_count = r.internals[idx].child_count
+    let survivors: Vec<ChildEntry> = Vec.with_capacity(old_count)
+    loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i >= old_count {
+            break ()
+        }
+        let cid = r.internals[idx].child_ids[i]
+        let cb = r.internals[idx].child_bytes[i]
+        let cnl = r.internals[idx].child_newlines[i]
+        let cch = r.internals[idx].child_chars[i]
+        let c_end = acc + cb
+        if c_end <= del_start || acc >= del_end {
+            // Untouched child
+            survivors.push(ChildEntry { id: cid, bytes: cb, newlines: cnl, chars: cch })
+        } else if acc >= del_start && c_end <= del_end {
+            // Completely inside deleted range -> free whole subtree
+            let _ = r.free_subtree(cid, level - 1u64)
+        } else {
+            let ls = if del_start > acc { del_start - acc } else { 0u64 }
+            let le = if del_end < c_end { del_end - acc } else { cb }
+            let res = r.delete_rec(cid, level - 1u64, ls, le)
+            if !res.deleted_node {
+                survivors.push(ChildEntry { id: cid, bytes: res.bytes, newlines: res.newlines, chars: res.chars })
+            }
+        }
+        continue(i + 1u64, c_end)
+    }
+
+    if survivors.len() == 0u64 {
+        r.free_internal(node_id)
+        return DeleteOutcome { deleted_node: true, bytes: 0u64, newlines: 0u64, chars: 0u64 }
+    }
+
+    r.set_internal_children(node_id, survivors, 0u64, survivors.len())
+
+    // Rebalance any underfull children locally
+    if level == 1u64 {
+        loop (i: u64 = 0u64) {
+            let cur = r.internals[idx].child_count
+            if cur <= 1u64 || i >= cur {
+                break ()
+            }
+            let cid = r.internals[idx].child_ids[i]
+            if r.leaves[cid.to_u64()].text.len() < MIN_LEAF_BYTES {
+                if i + 1u64 < cur {
+                    r.rebalance_leaf_pair(node_id, i)
+                    continue(i)
+                } else {
+                    r.rebalance_leaf_pair(node_id, i - 1u64)
+                    continue(i - 1u64)
+                }
+            }
+            continue(i + 1u64)
+        }
+    } else {
+        loop (i: u64 = 0u64) {
+            let cur = r.internals[idx].child_count
+            if cur <= 1u64 || i >= cur {
+                break ()
+            }
+            let cid = r.internals[idx].child_ids[i]
+            if r.internals[cid.to_u64()].child_count < MIN_CHILDREN {
+                if i + 1u64 < cur {
+                    r.rebalance_internal_pair(node_id, level, i)
+                    continue(i)
+                } else {
+                    r.rebalance_internal_pair(node_id, level, i - 1u64)
+                    continue(i - 1u64)
+                }
+            }
+            continue(i + 1u64)
+        }
+    }
+
+    let e = r.child_entry_for_internal(node_id)
+    DeleteOutcome { deleted_node: false, bytes: e.bytes, newlines: e.newlines, chars: e.chars }
+}
+
+/// Checks if a leaf right at `byte_offset` is underfull (< MIN_LEAF_BYTES) and fixes it against its neighbor.
+/// Used only when a multi-leaf delete leaves an underfull leaf at the seam between two formerly distinct subtrees.
+priv fn Rope.fix_underfull_leaf_seam(mut r: Rope, byte_offset: u64) {
+    if r.root_level == 0u64 || r.total_bytes == 0u64 {
+        return
+    }
+    let pos = r.find_leaf_at_byte(if byte_offset < r.total_bytes { byte_offset } else { r.total_bytes - 1u64 })
+    let leaf_len = r.leaves[pos.leaf_id.to_u64()].text.len()
+    if leaf_len >= MIN_LEAF_BYTES {
+        return
+    }
+    // Extract the small leaf's text, delete that empty range via `delete_rec`, and re-insert into neighbor!
+    let saved = r.leaves[pos.leaf_id.to_u64()].text.clone()
+    let lstart = pos.byte_start
+    let lend = lstart + leaf_len
+    let res = r.delete_rec(r.root_id, r.root_level, lstart, lend)
+    if res.deleted_node {
+        let st = scan_stats_str(saved, 0u64, leaf_len)
+        let new_id = r.alloc_leaf(move saved, st.newlines, st.chars)
+        r.root_id = new_id
+        r.root_level = 0u64
+        r.total_bytes = leaf_len
+        r.total_newlines = st.newlines
+        r.total_chars = st.chars
+        return
+    }
+    r.total_bytes = res.bytes
+    r.total_newlines = res.newlines
+    r.total_chars = res.chars
+    r.collapse_root()
+    let insert_at = if lstart <= r.total_bytes { lstart } else { r.total_bytes }
+    let repl = r.insert_rec(r.root_id, r.root_level, insert_at, saved)
+    if repl.len() == 1u64 {
+        let root_e = repl[0u64]
+        r.root_id = root_e.id
+        r.total_bytes = root_e.bytes
+        r.total_newlines = root_e.newlines
+        r.total_chars = root_e.chars
+    } else {
+        let pid = r.alloc_internal(empty_internal())
+        r.set_internal_children(pid, repl, 0u64, repl.len())
+        let root_e = r.child_entry_for_internal(pid)
+        r.root_id = root_e.id
+        r.root_level = r.root_level + 1u64
+        r.total_bytes = root_e.bytes
+        r.total_newlines = root_e.newlines
+        r.total_chars = root_e.chars
+    }
+}
+
+priv fn Rope.collapse_root(mut r: Rope) {
+    loop () {
+        if r.root_level == 0u64 {
+            break ()
+        }
+        let ridx = r.root_id.to_u64()
+        if r.internals[ridx].child_count != 1u64 {
+            break ()
+        }
+        let only_child = r.internals[ridx].child_ids[0u64]
+        r.free_internal(r.root_id)
+        r.root_id = only_child
+        r.root_level -= 1u64
+    }
+}
+
+/// Deletes `[start, end)` in `O(log n)` time and returns the deleted text.
+pub fn Rope.delete(mut r: Rope, start: u64, end: u64) -> str fails { bloodnote.types.NoteError } {
+    let deleted = r.slice(start, end)?
+    if start == end {
+        return deleted
+    }
+    if start == 0u64 && end == r.total_bytes {
+        let _ = r.free_subtree(r.root_id, r.root_level)
+        let id = r.alloc_leaf("", 0u64, 0u64)
+        r.root_id = id
+        r.root_level = 0u64
+        r.total_bytes = 0u64
+        r.total_newlines = 0u64
+        r.total_chars = 0u64
+        return deleted
+    }
+    let res = r.delete_rec(r.root_id, r.root_level, start, end)
+    if res.deleted_node {
+        let id = r.alloc_leaf("", 0u64, 0u64)
+        r.root_id = id
+        r.root_level = 0u64
+        r.total_bytes = 0u64
+        r.total_newlines = 0u64
+        r.total_chars = 0u64
+        return deleted
+    }
+    r.total_bytes = res.bytes
+    r.total_newlines = res.newlines
+    r.total_chars = res.chars
+    r.collapse_root()
+    if r.root_level > 0u64 {
+        r.fix_underfull_leaf_seam(start)
+        if start > 0u64 && start <= r.total_bytes {
+            r.fix_underfull_leaf_seam(start - 1u64)
+        }
+    }
+    deleted
+}
+
+/// Replaces `[start, end)` with `text` and returns the replaced text.
+pub fn Rope.replace(mut r: Rope, start: u64, end: u64, text: str) -> str fails { bloodnote.types.NoteError } {
+    let deleted = r.delete(start, end)?
+    r.insert(start, text)?
+    deleted
+}
+
+// ============================================================================
+// Invariant verification
+// ============================================================================
+
+priv fn Rope.count_leaves_node(r: Rope, node_id: u32, level: u64) -> u64 {
+    if level == 0u64 {
+        return 1u64
+    }
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    loop (i: u64 = 0u64, sum: u64 = 0u64) {
+        if i >= count {
+            break sum
+        }
+        let cid = r.internals[idx].child_ids[i]
+        continue(i + 1u64, sum + r.count_leaves_node(cid, level - 1u64))
+    }
+}
+
+priv fn Rope.check_node(r: Rope, node_id: u32, level: u64, is_root: bool, expected_multi_leaf: bool) -> Option<ChildEntry> {
+    if level == 0u64 {
+        let idx = node_id.to_u64()
+        if idx >= r.leaves.len() || !r.leaves[idx].alive {
+            return .None
+        }
+        let len = r.leaves[idx].text.len()
+        if len > MAX_LEAF_BYTES {
+            return .None
+        }
+        if expected_multi_leaf && len < MIN_LEAF_BYTES {
+            return .None
+        }
+        let stats = scan_stats_str(r.leaves[idx].text, 0u64, len)
+        if stats.newlines != r.leaves[idx].newlines || stats.chars != r.leaves[idx].chars {
+            return .None
+        }
+        if !std.bytes.is_valid_utf8(r.leaves[idx].text) {
+            return .None
+        }
+        return .Some(ChildEntry { id: node_id, bytes: len, newlines: stats.newlines, chars: stats.chars })
+    }
+    let idx = node_id.to_u64()
+    if idx >= r.internals.len() || !r.internals[idx].alive {
+        return .None
+    }
+    let count = r.internals[idx].child_count
+    if count > MAX_CHILDREN {
+        return .None
+    }
+    if is_root {
+        if count < 2u64 {
+            return .None
+        }
+    } else {
+        if count < MIN_CHILDREN {
+            return .None
+        }
+    }
+    loop (i: u64 = 0u64, sum_b: u64 = 0u64, sum_nl: u64 = 0u64, sum_ch: u64 = 0u64) {
+        if i >= count {
+            break .Some(ChildEntry { id: node_id, bytes: sum_b, newlines: sum_nl, chars: sum_ch })
+        }
+        let cid = r.internals[idx].child_ids[i]
+        let .Some(ce) = r.check_node(cid, level - 1u64, false, expected_multi_leaf) else {
+            return .None
+        }
+        if ce.bytes != r.internals[idx].child_bytes[i]
+            || ce.newlines != r.internals[idx].child_newlines[i]
+            || ce.chars != r.internals[idx].child_chars[i] {
+            return .None
+        }
+        continue(i + 1u64, sum_b + ce.bytes, sum_nl + ce.newlines, sum_ch + ce.chars)
+    }
+}
+
+/// Verifies every structural, UTF-8, metadata, and B-tree balance invariant on `r`.
+pub fn Rope.check_invariants(r: Rope) -> bool {
+    let multi_leaf = r.root_level > 0u64
+    let .Some(root_e) = r.check_node(r.root_id, r.root_level, true, multi_leaf) else {
+        return false
+    }
+    if root_e.bytes != r.total_bytes || root_e.newlines != r.total_newlines || root_e.chars != r.total_chars {
+        return false
+    }
+    let actual_leaves = r.count_leaves_node(r.root_id, r.root_level)
+    if actual_leaves != r.leaf_count_val {
+        return false
+    }
+    true
+}

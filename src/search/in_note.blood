@@ -1,0 +1,573 @@
+namespace bloodnote.search
+
+// Pure chunk-streaming in-note search (Cmd+F) over `bloodnote.rope.Rope`.
+//
+// Never materializes the entire Rope into a flat string:
+// - Literal & ASCII case-insensitive queries use `regex.fast_lit_find_from` /
+//   `regex.fast_icase_find_from` (4x u8x32 SIMD pair prefilter) over each leaf chunk,
+//   with a tiny overlap bridge buffer across consecutive chunk boundaries.
+// - Regex and non-ASCII case-insensitive queries use a bounded line-aligned rolling
+//   window with `regex.Matcher` and a reused `regex.Scratch`.
+// - Navigation helpers (`viewport_match_slice`, `next_match_after`, `prev_match_before`)
+//   run in O(log m) via binary search.
+
+@derive(Copy, Eq, Show)
+pub struct InNoteOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+    pub max_matches: u64,
+}
+
+pub fn InNoteOptions.default() -> InNoteOptions {
+    InNoteOptions {
+        case_sensitive: false,
+        use_regex: false,
+        max_matches: 100_000u64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct InNoteSearchResult {
+    pub query: str,
+    pub matches: Vec<bloodnote.types.InNoteMatch>,
+    pub truncated: bool,
+}
+
+priv fn in_escape_regex(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        let is_meta = b == 0x5Cu8 // '\'
+            || b == 0x2Eu8 // '.'
+            || b == 0x2Bu8 // '+'
+            || b == 0x2Au8 // '*'
+            || b == 0x3Fu8 // '?'
+            || b == 0x28u8 // '('
+            || b == 0x29u8 // ')'
+            || b == 0x5Bu8 // '['
+            || b == 0x5Du8 // ']'
+            || b == 0x7Bu8 // '{'
+            || b == 0x7Du8 // '}'
+            || b == 0x5Eu8 // '^'
+            || b == 0x24u8 // '$'
+            || b == 0x7Cu8 // '|'
+        if is_meta {
+            out.push_byte(0x5Cu8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn in_find_last_newline(bytes: [u8]) -> Option<u64> {
+    let i = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Advances `(cur_line, cur_line_start)` across `bytes[from..to]` by scanning for `\n`.
+priv fn in_advance_lines(
+    bytes: [u8],
+    base_byte: u64,
+    from: u64,
+    to: u64,
+    cur_line: u64,
+    cur_line_start: u64,
+) -> (u64, u64) {
+    let pos = from
+    let line = cur_line
+    let line_start = cur_line_start
+    while pos < to {
+        let nl = std.bytes.find_byte(bytes, pos, to, 10u8)
+        if nl >= to {
+            break
+        }
+        line += 1u64
+        line_start = base_byte + nl + 1u64
+        pos = nl + 1u64
+    }
+    (line, line_start)
+}
+
+priv fn in_search_literal_chunks(
+    rope: bloodnote.rope.Rope,
+    query: str,
+    case_sensitive: bool,
+    max_matches: u64,
+) -> InNoteSearchResult {
+    let needle_len = query.len()
+    let matches: Vec<bloodnote.types.InNoteMatch> = []
+    let truncated = false
+
+    let lp = regex.fast_lit_pair_new(query)
+    let ip = regex.fast_icase_pair_new(query)
+
+    let overlap_cap = if needle_len > 1u64 { needle_len - 1u64 } else { 0u64 }
+    let tail = std.bytes.Bytes.with_capacity(overlap_cap)
+    let bridge = std.bytes.Bytes.with_capacity(overlap_cap * 2u64)
+    let tail_byte_start: u64 = 0u64
+    let tail_line: u64 = 0u64
+    let tail_line_start: u64 = 0u64
+    let skip_until_global: u64 = 0u64
+    let prev_chunk_had_nl = true
+    let prev_last_line_start: u64 = 0u64
+
+    rope.for_each_chunk(|chunk_byte: u64, chunk_line: u64, chunk: view str| -> bool {
+        let clen = chunk.len()
+        if clen == 0u64 {
+            return true
+        }
+        let chunk_start_line_byte = if prev_chunk_had_nl {
+            chunk_byte
+        } else {
+            prev_last_line_start
+        }
+
+        // 1. Check cross-boundary matches spanning tail -> start of current chunk
+        let tail_view = tail.view_of()
+        let tlen = tail_view.len
+        if overlap_cap > 0u64 && tlen > 0u64 {
+            let take = if clen < overlap_cap { clen } else { overlap_cap }
+            bridge.clear()
+            bridge.push_bytes(tail_view)
+            bridge.push_bytes(chunk[0..take])
+            let bview = bridge.view_of()
+            if bview.len >= needle_len {
+                let starts = tlen // match MUST start inside tail (before current chunk)
+                let max_valid_starts = (bview.len - needle_len) + 1u64
+                let b_limit = if starts < max_valid_starts { starts } else { max_valid_starts }
+                let bpos: u64 = 0u64
+                let bline = tail_line
+                let bline_start = tail_line_start
+                let bscan: u64 = 0u64
+                while bpos < b_limit {
+                    let hit = if case_sensitive {
+                        regex.fast_lit_find_from(bview, bpos, b_limit, query, lp)
+                    } else {
+                        regex.fast_icase_find_from(bview, bpos, b_limit, query, ip)
+                    }
+                    if hit >= b_limit {
+                        break
+                    }
+                    let global_start = tail_byte_start + hit
+                    let global_end = global_start + needle_len
+                    if global_start >= skip_until_global && global_end > chunk_byte {
+                        if matches.len() >= max_matches {
+                            truncated = true
+                            return false
+                        }
+                        let (nl_l, nl_s) = in_advance_lines(bview, tail_byte_start, bscan, hit, bline, bline_start)
+                        bline = nl_l
+                        bline_start = nl_s
+                        bscan = hit
+                        matches.push(bloodnote.types.InNoteMatch {
+                            byte_start: global_start,
+                            byte_end: global_end,
+                            line: bline,
+                            col: global_start - bline_start,
+                        })
+                        skip_until_global = global_end
+                    }
+                    bpos = hit + needle_len
+                }
+            }
+        }
+
+        // 2. Scan inside the current chunk using SIMD fast_lit / fast_icase
+        let cur_line = chunk_line
+        let cur_line_start = chunk_start_line_byte
+        let scan_nl_from: u64 = 0u64
+        let start_rel: u64 = if skip_until_global > chunk_byte {
+            skip_until_global - chunk_byte
+        } else {
+            0u64
+        }
+        if clen >= needle_len && start_rel <= clen - needle_len {
+            let starts = (clen - needle_len) + 1u64
+            let pos = start_rel
+            while pos < starts {
+                let hit = if case_sensitive {
+                    regex.fast_lit_find_from(chunk, pos, starts, query, lp)
+                } else {
+                    regex.fast_icase_find_from(chunk, pos, starts, query, ip)
+                }
+                if hit >= starts {
+                    break
+                }
+                if matches.len() >= max_matches {
+                    truncated = true
+                    return false
+                }
+                let (nl_l, nl_s) = in_advance_lines(chunk, chunk_byte, scan_nl_from, hit, cur_line, cur_line_start)
+                cur_line = nl_l
+                cur_line_start = nl_s
+                scan_nl_from = hit
+                let global_start = chunk_byte + hit
+                let global_end = global_start + needle_len
+                matches.push(bloodnote.types.InNoteMatch {
+                    byte_start: global_start,
+                    byte_end: global_end,
+                    line: cur_line,
+                    col: global_start - cur_line_start,
+                })
+                skip_until_global = global_end
+                pos = hit + needle_len
+            }
+        }
+
+        // 3. Maintain line-start state and overlap tail for the next chunk
+        let chunk_last_nl = in_find_last_newline(chunk)
+        match chunk_last_nl {
+            .Some(nl_pos) => {
+                prev_chunk_had_nl = true
+                prev_last_line_start = chunk_byte + nl_pos + 1u64
+            }
+            .None => {
+                prev_chunk_had_nl = false
+                prev_last_line_start = chunk_start_line_byte
+            }
+        }
+
+        if overlap_cap > 0u64 {
+            // Preserve the last `min(overlap_cap, clen)` bytes (or tail+chunk when clen < overlap_cap)
+            let new_tail_start_rel: u64 = if clen >= overlap_cap { clen - overlap_cap } else { 0u64 }
+            if clen >= overlap_cap {
+                let (tl, tls) = if new_tail_start_rel >= scan_nl_from {
+                    in_advance_lines(chunk, chunk_byte, scan_nl_from, new_tail_start_rel, cur_line, cur_line_start)
+                } else {
+                    in_advance_lines(chunk, chunk_byte, 0u64, new_tail_start_rel, chunk_line, chunk_start_line_byte)
+                }
+                tail_byte_start = chunk_byte + new_tail_start_rel
+                tail_line = tl
+                tail_line_start = tls
+                tail.clear()
+                tail.push_bytes(chunk[new_tail_start_rel..clen])
+            } else {
+                // Rare tiny chunk (< needle_len - 1): extend existing tail then trim front
+                let combined_len = tlen + clen
+                if combined_len <= overlap_cap {
+                    tail.push_bytes(chunk)
+                } else {
+                    let drop_n = combined_len - overlap_cap
+                    let tv = tail.view_of()
+                    let (tl, tls) = in_advance_lines(tv, tail_byte_start, 0u64, drop_n, tail_line, tail_line_start)
+                    let tmp = std.bytes.Bytes.with_capacity(overlap_cap)
+                    tmp.push_bytes(tv[drop_n..tlen])
+                    tmp.push_bytes(chunk)
+                    tail_byte_start = tail_byte_start + drop_n
+                    tail_line = tl
+                    tail_line_start = tls
+                    tail = move tmp
+                }
+            }
+        }
+        true
+    })
+
+    InNoteSearchResult { query: query.clone(), matches, truncated }
+}
+
+priv fn in_scan_regex_slice(
+    matcher: regex.Matcher,
+    mut scratch: regex.Scratch,
+    mut spans: buf<regex.Span>,
+    bytes: [u8],
+    base_byte: u64,
+    base_line: u64,
+    base_line_start: u64,
+    max_matches: u64,
+    mut matches: Vec<bloodnote.types.InNoteMatch>,
+) -> bool {
+    if bytes.len == 0u64 {
+        return false
+    }
+    spans.clear()
+    matcher.find_all_bytes_into_scratch(bytes, mut scratch, mut spans)
+    let cur_line = base_line
+    let cur_line_start = base_line_start
+    let scan_nl_from: u64 = 0u64
+    let i: u64 = 0u64
+    let count = spans.len()
+    while i < count {
+        if matches.len() >= max_matches {
+            return true
+        }
+        let sp = spans.get(i)
+        let (nl_l, nl_s) = in_advance_lines(bytes, base_byte, scan_nl_from, sp.lo, cur_line, cur_line_start)
+        cur_line = nl_l
+        cur_line_start = nl_s
+        scan_nl_from = sp.lo
+        let gstart = base_byte + sp.lo
+        let gend = base_byte + sp.hi
+        matches.push(bloodnote.types.InNoteMatch {
+            byte_start: gstart,
+            byte_end: gend,
+            line: cur_line,
+            col: gstart - cur_line_start,
+        })
+        i += 1u64
+    }
+    false
+}
+
+priv fn in_compile_regex(pattern: str, case_sensitive: bool) -> regex.Matcher fails { bloodnote.types.NoteError } {
+    let full = if case_sensitive {
+        "(?m)$pattern"
+    } else {
+        "(?im)$pattern"
+    }
+    let opts = regex.CompileOptions {
+        unicode: true,
+        budget: regex.BudgetMode.Runtime,
+    }
+    match (try regex.Matcher.compile(full, opts)) {
+        .Ok(m) => m,
+        .Err(_) => fail bloodnote.types.NoteError.RegexFailed { detail: pattern.clone() },
+    }
+}
+
+priv fn in_search_regex_chunks(
+    rope: bloodnote.rope.Rope,
+    query: str,
+    pattern: str,
+    case_sensitive: bool,
+    max_matches: u64,
+) -> InNoteSearchResult fails { bloodnote.types.NoteError } {
+    let matcher = in_compile_regex(pattern, case_sensitive)?
+    let scratch = regex.Scratch.new()
+    let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+    let matches: Vec<bloodnote.types.InNoteMatch> = []
+    let truncated = false
+
+    // Line-aligned rolling carry buffer for chunks split mid-line.
+    let carry = std.bytes.Bytes.with_capacity(256u64)
+    let carry_byte: u64 = 0u64
+    let carry_line: u64 = 0u64
+    let carry_line_start: u64 = 0u64
+
+    rope.for_each_chunk(|chunk_byte: u64, chunk_line: u64, chunk: view str| -> bool {
+        let clen = chunk.len()
+        if clen == 0u64 {
+            return true
+        }
+        let body_start: u64 = 0u64
+        let body_line = chunk_line
+        let body_line_start = chunk_byte
+
+        // If prior chunk ended mid-line, complete that single line in `carry` and scan it once.
+        if carry.len() > 0u64 {
+            let first_nl = std.bytes.find_byte(chunk, 0u64, clen, 10u8)
+            if first_nl >= clen {
+                // Entire chunk is still part of the same long line.
+                carry.push_bytes(chunk)
+                return true
+            }
+            carry.push_bytes(chunk[0..first_nl + 1u64])
+            let hit_limit = in_scan_regex_slice(
+                matcher,
+                mut scratch,
+                mut spans,
+                carry.view_of(),
+                carry_byte,
+                carry_line,
+                carry_line_start,
+                max_matches,
+                mut matches,
+            )
+            carry.clear()
+            if hit_limit {
+                truncated = true
+                return false
+            }
+            body_start = first_nl + 1u64
+            body_line = chunk_line + 1u64
+            body_line_start = chunk_byte + body_start
+        }
+
+        if body_start >= clen {
+            return true
+        }
+
+        let rem = chunk[body_start..clen]
+        match in_find_last_newline(rem) {
+            .Some(last_nl) => {
+                let complete_end = last_nl + 1u64
+                let hit_limit = in_scan_regex_slice(
+                    matcher,
+                    mut scratch,
+                    mut spans,
+                    rem[0..complete_end],
+                    chunk_byte + body_start,
+                    body_line,
+                    body_line_start,
+                    max_matches,
+                    mut matches,
+                )
+                if hit_limit {
+                    truncated = true
+                    return false
+                }
+                if complete_end < rem.len {
+                    // Save incomplete trailing line for the next chunk
+                    let nl_count_in_complete: u64 = 0u64
+                    let p: u64 = 0u64
+                    while p < complete_end {
+                        let next = std.bytes.find_byte(rem, p, complete_end, 10u8)
+                        if next >= complete_end {
+                            break
+                        }
+                        nl_count_in_complete += 1u64
+                        p = next + 1u64
+                    }
+                    carry_byte = chunk_byte + body_start + complete_end
+                    carry_line = body_line + nl_count_in_complete
+                    carry_line_start = carry_byte
+                    carry.push_bytes(rem[complete_end..rem.len])
+                }
+            }
+            .None => {
+                carry_byte = chunk_byte + body_start
+                carry_line = body_line
+                carry_line_start = body_line_start
+                carry.push_bytes(rem)
+            }
+        }
+        true
+    })
+
+    if !truncated && carry.len() > 0u64 {
+        let hit_limit = in_scan_regex_slice(
+            matcher,
+            mut scratch,
+            mut spans,
+            carry.view_of(),
+            carry_byte,
+            carry_line,
+            carry_line_start,
+            max_matches,
+            mut matches,
+        )
+        if hit_limit {
+            truncated = true
+        }
+    }
+
+    InNoteSearchResult { query: query.clone(), matches, truncated }
+}
+
+/// Searches directly across `rope` leaf chunks without materializing the full document.
+pub fn search_in_note(
+    rope: bloodnote.rope.Rope,
+    query: str,
+    opts: InNoteOptions,
+) -> InNoteSearchResult fails { bloodnote.types.NoteError } {
+    if query.len() == 0u64 || opts.max_matches == 0u64 || rope.is_empty() {
+        return InNoteSearchResult {
+            query: query.clone(),
+            matches: [],
+            truncated: false,
+        }
+    }
+    if opts.use_regex {
+        return in_search_regex_chunks(rope, query, query, opts.case_sensitive, opts.max_matches)?
+    }
+    // Pure ASCII literal (exact or case-insensitive) takes the SIMD fast path.
+    if opts.case_sensitive || std.bytes.is_ascii(query) {
+        return in_search_literal_chunks(rope, query, opts.case_sensitive, opts.max_matches)
+    }
+    // Non-ASCII case-insensitive literal uses Unicode regex case folding.
+    let escaped = in_escape_regex(query)
+    in_search_regex_chunks(rope, query, escaped, false, opts.max_matches)?
+}
+
+/// Returns half-open index range `[lo, hi)` of matches whose `line` is in `[first_line, last_line]`
+/// using O(log m) binary search.
+pub fn viewport_match_slice(
+    matches: [bloodnote.types.InNoteMatch],
+    first_line: u64,
+    last_line: u64,
+) -> (u64, u64) {
+    let n = matches.len
+    if n == 0u64 || last_line < first_line {
+        return (0u64, 0u64)
+    }
+    // Lower bound: first index with line >= first_line
+    let lo: u64 = 0u64
+    let hi_bound: u64 = n
+    while lo < hi_bound {
+        let mid = lo + (hi_bound - lo) / 2u64
+        if matches[mid].line < first_line {
+            lo = mid + 1u64
+        } else {
+            hi_bound = mid
+        }
+    }
+    let start_idx = lo
+
+    // Upper bound: first index with line > last_line
+    let lo2 = start_idx
+    let hi2 = n
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2u64
+        if matches[mid].line <= last_line {
+            lo2 = mid + 1u64
+        } else {
+            hi2 = mid
+        }
+    }
+    (start_idx, lo2)
+}
+
+/// Returns the index of the first match with `byte_start > byte_offset`, wrapping to `0`.
+/// Returns `.None` when `matches` is empty.
+pub fn next_match_after(
+    matches: [bloodnote.types.InNoteMatch],
+    byte_offset: u64,
+) -> Option<u64> {
+    let n = matches.len
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if matches[mid].byte_start <= byte_offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n { .Some(lo) } else { .Some(0u64) }
+}
+
+/// Returns the index of the last match with `byte_start < byte_offset`, wrapping to `len - 1`.
+/// Returns `.None` when `matches` is empty.
+pub fn prev_match_before(
+    matches: [bloodnote.types.InNoteMatch],
+    byte_offset: u64,
+) -> Option<u64> {
+    let n = matches.len
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if matches[mid].byte_start < byte_offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0u64 { .Some(lo - 1u64) } else { .Some(n - 1u64) }
+}

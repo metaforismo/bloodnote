@@ -1,0 +1,1910 @@
+/// Reducer, frame and design system tests. None of them open a window.
+namespace bloodnote.ui
+
+priv fn note_with(text: str) -> AppState {
+    let st = AppState.new(.Light, "Test vault", 1_000i64)
+    let meta = blank_meta("n1", 1_000i64)
+    meta.title = "Test"
+    let rope = bloodnote.rope.Rope.from_str(text)
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes: [meta.clone()], folders: [], tags: [] }, 1_000i64)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta, rope, outline, words: 0u64 }, 1_000i64)
+    st.focus = .Editor
+    st
+}
+
+priv fn send(mut st: AppState, move msg: Msg, now_ms: i64) -> Vec<WorkerCmd> { reduce_msg(mut st, move msg, now_ms) }
+
+priv fn caret(mut st: AppState, at: u64) { st.selection = bloodnote.types.Selection.caret_only(at) }
+
+priv fn key(mut st: AppState, k: ui.KeyIn, mods: ui.Mods) -> Vec<WorkerCmd> {
+    match route_key(st, k, mods) {
+        .Some(m) => reduce_msg(mut st, move m, 2_000i64),
+        .None => Vec.new(),
+    }
+}
+
+priv const CMD: ui.Mods = ui.Mods { cmd: true }
+priv const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+priv const PLAIN: ui.Mods = ui.Mods {}
+
+priv fn ch(c: u32) -> ui.KeyIn { ui.KeyIn.Char { ch: c } }
+
+/// A note of `lines` lines with a heading every 20.
+priv fn long_note(lines: u64) -> str {
+    let out = std.text.with_capacity(lines * 48u64)
+    for i in 0u64..lines {
+        if i > 0u64 { out.push("\n") }
+        if i % 20u64 == 0u64 {
+            out.push("## Section ")
+            std.text.push_u64(mut out, i / 20u64)
+            out.push(" target_phrase")
+        } else {
+            out.push("Line ")
+            std.text.push_u64(mut out, i)
+            out.push(" of ordinary prose that fills the column.")
+        }
+    }
+    out
+}
+
+// --- Typing ------------------------------------------------------------------
+
+test "typing updates the rope, history, outline, list and autosave together" {
+    let st = note_with("# Title\n\nBody")
+    caret(mut st, 13u64)
+    assert st.save_state == bloodnote.types.SaveState.Clean
+    let cmds = send(mut st, Msg.Type { text: "\n## Next" }, 5_000i64)
+    assert cmds.len() == 0u64
+    assert st.rope.to_string() == "# Title\n\nBody\n## Next"
+    assert st.history.can_undo()
+    assert st.outline.len() == 2u64
+    assert st.autosave.dirty
+    assert st.save_state == bloodnote.types.SaveState.Dirty { pending_since_ms: 5_000i64 }
+    assert st.selection.caret == st.rope.byte_len()
+    assert st.notes[0u64].line_count == 4u64
+}
+
+test "the title follows the first line as it is typed" {
+    let st = note_with("# Old")
+    caret(mut st, 5u64)
+    let _ = send(mut st, Msg.Type { text: " harbour" }, 2_000i64)
+    assert st.meta.title == "Old harbour"
+    assert st.notes[0u64].title == "Old harbour"
+}
+
+test "undo and redo restore text and selection" {
+    let st = note_with("alpha beta")
+    st.selection = bloodnote.types.Selection { anchor: 6u64, caret: 10u64 }
+    let _ = send(mut st, Msg.Type { text: "gamma" }, 2_000i64)
+    assert st.rope.to_string() == "alpha gamma"
+    // Typing over a selection is one step for the reader, though it is two in the history.
+    let _ = key(mut st, ch(122u32), CMD)
+    assert st.rope.to_string() == "alpha beta"
+    assert st.selection.ordered().start == 6u64
+    let _ = key(mut st, ch(122u32), CMD_SHIFT)
+    assert st.rope.to_string() == "alpha gamma"
+    let _ = send(mut st, Msg.Undo, 3_000i64)
+    let _ = send(mut st, Msg.Undo, 3_000i64)
+    assert st.rope.to_string() == "alpha beta"
+}
+
+test "undo keeps the outline in step across lines" {
+    let st = note_with("# One\ntext\n# Two\nmore")
+    st.selection = bloodnote.types.Selection { anchor: 0u64, caret: 11u64 }
+    let _ = send(mut st, Msg.Delete { what: .Back }, 2_000i64)
+    assert st.outline.len() == 1u64
+    assert st.outline.headings()[0u64].line == 0u64
+    let _ = send(mut st, Msg.Undo, 2_100i64)
+    assert st.outline.len() == 2u64
+    assert st.outline.headings()[1u64].line == 2u64
+}
+
+test "backspace, delete and word erase respect graphemes" {
+    let st = note_with("cafe\u{301} noir")
+    caret(mut st, 6u64)
+    let _ = key(mut st, .Backspace, PLAIN)
+    assert st.rope.to_string() == "caf noir"
+    let _ = key(mut st, .Delete, PLAIN)
+    assert st.rope.to_string() == "cafnoir"
+    caret(mut st, 7u64)
+    let _ = key(mut st, .Backspace, ui.Mods { opt: true })
+    assert st.rope.to_string() == ""
+}
+
+test "enter continues lists and ends them on an empty item" {
+    let st = note_with("- [x] milk")
+    caret(mut st, 10u64)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.rope.to_string() == "- [x] milk\n- [ ] "
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.rope.to_string() == "- [x] milk\n"
+    assert list_lead("  9. item") == "  10. "
+    assert list_lead("> quoted") == "> "
+    assert list_lead("plain") == ""
+}
+
+test "a checkbox toggles without moving the caret" {
+    let st = note_with("- [ ] milk\nend")
+    caret(mut st, 14u64)
+    let _ = send(mut st, Msg.ToggleCheckbox { line: 0u64 }, 2_000i64)
+    assert st.rope.to_string() == "- [x] milk\nend"
+    assert st.selection.caret == 14u64
+    let _ = send(mut st, Msg.ToggleCheckbox { line: 0u64 }, 2_000i64)
+    assert st.rope.to_string() == "- [ ] milk\nend"
+    let _ = send(mut st, Msg.ToggleCheckbox { line: 1u64 }, 2_000i64)
+    assert st.rope.to_string() == "- [ ] milk\nend"
+}
+
+test "bold wraps and unwraps the selection" {
+    let st = note_with("a word here")
+    st.selection = bloodnote.types.Selection { anchor: 2u64, caret: 6u64 }
+    let _ = key(mut st, ch(98u32), CMD)
+    assert st.rope.to_string() == "a **word** here"
+    let _ = key(mut st, ch(98u32), CMD)
+    assert st.rope.to_string() == "a word here"
+}
+
+test "copy and cut ask the window for the clipboard; paste cleans line endings" {
+    let st = note_with("copy this")
+    st.selection = bloodnote.types.Selection { anchor: 0u64, caret: 4u64 }
+    let _ = key(mut st, ch(120u32), CMD)
+    assert st.requests[0u64] == HostRequest.WriteClipboard { text: "copy" }
+    assert st.rope.to_string() == " this"
+    let _ = send(mut st, Msg.PasteText { text: "a\r\nb\rc" }, 2_000i64)
+    assert st.rope.to_string() == "a\nb\nc this"
+}
+
+// --- Saving --------------------------------------------------------------------
+
+test "autosave waits for the debounce, snapshots the rope and reports back" {
+    let st = note_with("text")
+    caret(mut st, 4u64)
+    let _ = send(mut st, Msg.Type { text: "!" }, 5_000i64)
+    assert send(mut st, Msg.Tick, 5_100i64).len() == 0u64
+    let cmds = send(mut st, Msg.Tick, 5_000i64 + AUTOSAVE_MS)
+    assert cmds.len() == 1u64
+    match cmds[0u64] {
+        .SaveNote { meta, rope, revision, .. } => {
+            assert meta.id == "n1"
+            assert rope.to_string() == "text!"
+            assert revision == st.revision
+        },
+        _ => { assert false },
+    }
+    assert st.save_state == bloodnote.types.SaveState.Saving
+    let _ = reduce_event(mut st, WorkerEvent.NoteSaved { meta: st.meta.clone(), revision: st.revision, words: 1u64 }, 6_000i64)
+    assert st.save_state == bloodnote.types.SaveState.Saved { at_ms: 6_000i64 }
+}
+
+test "a failed save stays dirty and is retried" {
+    let st = note_with("text")
+    caret(mut st, 4u64)
+    let _ = send(mut st, Msg.Type { text: "!" }, 5_000i64)
+    let _ = send(mut st, Msg.Tick, 6_000i64)
+    let _ = reduce_event(mut st, WorkerEvent.SaveFailed { id: "n1", detail: "disk full" }, 6_100i64)
+    assert st.save_state == bloodnote.types.SaveState.Error
+    assert send(mut st, Msg.Tick, 7_000i64).len() == 1u64
+}
+
+test "quitting and switching notes save first" {
+    let st = note_with("text")
+    let other = blank_meta("n2", 900i64)
+    st.notes.push(other)
+    refilter(mut st)
+    caret(mut st, 4u64)
+    let _ = send(mut st, Msg.Type { text: "!" }, 5_000i64)
+    let cmds = send(mut st, Msg.SelectNote { id: "n2" }, 5_001i64)
+    assert cmds.len() == 2u64
+    assert cmds[0u64] is .SaveNote { .. }
+    assert cmds[1u64] is .OpenNote { .. }
+    let _ = send(mut st, Msg.Type { text: "?" }, 5_002i64)
+    let last = send(mut st, Msg.Quit, 5_003i64)
+    assert st.quitting
+    assert last.len() == 1u64 && last[0u64] is .SaveNote { .. }
+}
+
+test "a new note that is never typed into leaves no trace" {
+    let st = note_with("text")
+    let _ = key(mut st, ch(110u32), CMD)
+    assert st.is_open && st.is_blank && st.focus is .Editor
+    assert st.notes.len() == 2u64
+    assert send(mut st, Msg.Tick, 99_000i64).len() == 0u64
+    let cmds = send(mut st, Msg.SelectNote { id: "n1" }, 99_001i64)
+    assert st.notes.len() == 1u64
+    assert cmds.len() == 1u64 && cmds[0u64] is .OpenNote { .. }
+}
+
+test "a note that finishes loading after another was chosen is ignored" {
+    let st = note_with("text")
+    st.notes.push(blank_meta("n2", 900i64))
+    st.notes.push(blank_meta("n3", 800i64))
+    refilter(mut st)
+    let _ = send(mut st, Msg.SelectNote { id: "n2" }, 2_000i64)
+    let _ = send(mut st, Msg.SelectNote { id: "n3" }, 2_001i64)
+    let rope = bloodnote.rope.Rope.from_str("two")
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta("n2", 900i64), rope, outline, words: 1u64 }, 2_002i64)
+    assert st.meta.id == "n1"
+    assert st.opening == "n3"
+}
+
+// --- Folding ---------------------------------------------------------------------
+
+test "folding hides a section and a jump into it unfolds" {
+    let st = note_with("# A\none\ntwo\n# B\nthree")
+    let _ = send(mut st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+    assert st.folds.is_heading_folded(0u64)
+    assert st.folds.hidden_lines_under(0u64) == 2u64
+    assert st.folds.visible_line_count(5u64) == 3u64
+    let _ = send(mut st, Msg.JumpToLine { line: 2u64 }, 2_001i64)
+    assert !st.folds.is_heading_folded(0u64)
+    assert st.line_of(st.selection.caret) == 2u64
+}
+
+test "folding around the caret moves it to the heading, and arrows step over folds" {
+    let st = note_with("# A\none\ntwo\n# B\nthree")
+    caret(mut st, 6u64)
+    let _ = send(mut st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+    assert st.selection.caret == 3u64
+    let _ = key(mut st, .Right, PLAIN)
+    assert st.line_of(st.selection.caret) == 3u64
+    let _ = key(mut st, .Left, PLAIN)
+    assert st.line_of(st.selection.caret) == 0u64
+}
+
+test "fold all keeps a single title open; unfold all restores every line" {
+    let st = note_with("# Title\nintro\n## One\na\n## Two\nb")
+    let _ = send(mut st, Msg.Run { command: .FoldAll }, 2_000i64)
+    assert !st.folds.is_heading_folded(0u64)
+    assert st.folds.total_hidden_lines() == 2u64
+    let _ = send(mut st, Msg.Run { command: .UnfoldAll }, 2_000i64)
+    assert st.folds.total_hidden_lines() == 0u64
+}
+
+// --- Shortcuts and overlays --------------------------------------------------------
+
+test "shortcuts open their sheets and Escape returns to the editor" {
+    let st = note_with("text")
+    let _ = key(mut st, ch(107u32), CMD)
+    assert st.overlay is .CommandPalette && st.focus is .OverlayInput
+    assert st.commands.len() == COMMANDS.len
+    let _ = key(mut st, .Escape, PLAIN)
+    assert st.overlay is .None && st.focus is .Editor
+    let _ = key(mut st, ch(112u32), CMD)
+    assert st.overlay is .QuickSwitcher
+    let _ = key(mut st, ch(102u32), CMD_SHIFT)
+    assert st.overlay is .GlobalSearch
+    let _ = key(mut st, ch(102u32), CMD)
+    assert st.overlay is .InNoteFind && st.focus is .FindInput
+    let _ = key(mut st, .Escape, PLAIN)
+    assert st.overlay is .None && st.focus is .Editor
+}
+
+test "typing in a sheet never reaches the note" {
+    let st = note_with("text")
+    let _ = key(mut st, ch(107u32), CMD)
+    let _ = send(mut st, Msg.Type { text: "outline" }, 2_000i64)
+    assert st.rope.to_string() == "text"
+    assert !st.autosave.dirty
+    assert st.commands[0u64].command == Command.ToggleOutline
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.show_outline && st.overlay is .None
+}
+
+test "the palette filters by letters and wraps at its ends" {
+    assert filter_commands("ntn").len() > 0u64
+    assert filter_commands("theme")[0u64].command == Command.ToggleTheme
+    assert filter_commands("stress")[0u64].command == Command.StressNote
+    assert filter_commands("zzqx").len() == 0u64
+    let st = note_with("text")
+    let _ = key(mut st, ch(107u32), CMD)
+    let _ = key(mut st, .Up, PLAIN)
+    assert st.picked == COMMANDS.len - 1u64
+    assert st.overlay_scroll > 0.0
+    let _ = key(mut st, .Down, PLAIN)
+    assert st.picked == 0u64 && st.overlay_scroll == 0.0
+}
+
+test "the quick switcher opens the chosen note" {
+    let st = note_with("text")
+    let other = blank_meta("n2", 900i64)
+    other.title = "Harbour plans"
+    st.notes.push(other)
+    refilter(mut st)
+    let _ = key(mut st, ch(112u32), CMD)
+    let _ = send(mut st, Msg.Type { text: "harb" }, 2_000i64)
+    assert st.switcher.len() == 1u64
+    let cmds = key(mut st, .Enter, PLAIN)
+    assert st.opening == "n2" && st.overlay is .None
+    assert cmds[0u64] is .OpenNote { .. }
+}
+
+test "moving to a folder and editing tags save and refresh the library" {
+    let st = note_with("text")
+    st.folders = [bloodnote.storage.FolderCount { name: "Work", count: 3u64 }]
+    let _ = send(mut st, Msg.Run { command: .MoveToFolder }, 2_000i64)
+    let _ = send(mut st, Msg.Type { text: "Travel" }, 2_000i64)
+    let cmds = key(mut st, .Enter, PLAIN)
+    assert st.meta.folder == "Travel"
+    assert cmds[0u64] is .SaveNote { refresh: true, .. }
+    assert parse_tags("#work, ideas  #work café") == ["work", "ideas", "café"]
+}
+
+// --- Search ------------------------------------------------------------------------
+
+priv fn hit(id: str, line: u64) -> bloodnote.types.SearchHit {
+    bloodnote.types.SearchHit {
+        note_id: id.clone(), title: "Hit", folder: "", updated_at: 0i64, score: 1i64, match_count: 1u64,
+        snippets: [bloodnote.types.SearchSnippet { line, byte_offset: 0u64, text: "the needle", source: .Body, highlights: [bloodnote.types.HighlightSpan { start: 4u64, end: 10u64 }] }],
+    }
+}
+
+test "global search debounces, and stale results are rejected" {
+    let st = note_with("text")
+    let _ = key(mut st, ch(102u32), CMD_SHIFT)
+    let _ = send(mut st, Msg.Type { text: "nee" }, 3_000i64)
+    let old = st.search.active_gen
+    let _ = send(mut st, Msg.Type { text: "dle" }, 3_010i64)
+    let now = st.search.active_gen
+    assert now > old
+    assert send(mut st, Msg.Tick, 3_020i64).len() == 0u64
+    let cmds = send(mut st, Msg.Tick, 3_010i64 + SEARCH_DEBOUNCE_MS)
+    assert cmds.len() == 1u64
+    match cmds[0u64] {
+        .Search { gen, query, .. } => { assert gen == now && query == "needle" },
+        _ => { assert false },
+    }
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: old, query: "nee", hits: [hit("stale", 0u64)] }, 3_200i64)
+    assert st.hits.len() == 0u64
+    assert !st.search.is_up_to_date()
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: now, query: "needle", hits: [hit("fresh", 0u64)] }, 3_300i64)
+    assert st.hits.len() == 1u64 && st.hits[0u64].note_id == "fresh"
+    assert st.search.is_up_to_date()
+}
+
+test "a search result opens its note, unfolds and selects the match" {
+    let st = note_with("text")
+    st.notes.push(blank_meta("n2", 900i64))
+    refilter(mut st)
+    let _ = key(mut st, ch(102u32), CMD_SHIFT)
+    let _ = send(mut st, Msg.Type { text: "needle" }, 3_000i64)
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "needle", hits: [hit("n2", 1u64)] }, 3_100i64)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.opening == "n2"
+    let rope = bloodnote.rope.Rope.from_str("# A\nsome\nthe needle here")
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta("n2", 900i64), rope, outline, words: 5u64 }, 3_200i64)
+    let r = st.selection.ordered()
+    assert st.text_in(r.start, r.end) == "needle"
+    assert st.line_of(r.start) == 2u64
+}
+
+test "find ignores results from an earlier query and wraps with Enter" {
+    let st = note_with("cat dog cat dog cat")
+    let _ = key(mut st, ch(102u32), CMD)
+    let _ = send(mut st, Msg.Type { text: "do" }, 2_000i64)
+    let old = st.find_gen
+    let _ = send(mut st, Msg.Type { text: "g" }, 2_001i64)
+    let found: Vec<bloodnote.types.InNoteMatch> = [
+        bloodnote.types.InNoteMatch { byte_start: 4u64, byte_end: 7u64, line: 0u64, col: 4u64 },
+        bloodnote.types.InNoteMatch { byte_start: 12u64, byte_end: 15u64, line: 0u64, col: 12u64 },
+    ]
+    let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: old, matches: found.clone(), truncated: false }, 2_002i64)
+    assert st.matches.len() == 0u64
+    let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: st.find_gen, matches: found, truncated: false }, 2_003i64)
+    assert st.match_index == .Some(0u64)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.match_index == .Some(1u64)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.match_index == .Some(0u64)
+    let _ = key(mut st, .Enter, ui.Mods { shift: true })
+    assert st.match_index == .Some(1u64)
+    let r = st.selection.ordered()
+    assert r.start == 12u64 && r.end == 15u64
+}
+
+// --- The frame -----------------------------------------------------------------------
+
+test "the frame wraps to the column, hides marks off the caret line and hit tests" {
+    provide { GridMeasure } {
+        let st = note_with("# Big title\nSome **bold** words that go on for long enough that this single line of prose has to wrap onto another visual line.\nend")
+        let _ = prepare_frame(mut st)
+        assert st.frame.rows.len() == 3u64
+        assert st.frame.rows[1u64].segs.len() == 2u64
+        assert st.frame.rows[1u64].height == BODY_LINE * 2.0
+        // "# " is folded away until the caret arrives.
+        assert st.frame.rows[0u64].xs[2u64] == 0.0
+        caret(mut st, 0u64)
+        let _ = send(mut st, Msg.Move { motion: .Right, extend: false }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.frame.rows[0u64].xs[2u64] > 0.0
+        // Every caret position survives a round trip through the screen.
+        let r1: view PlacedRow = st.frame.rows[1u64]
+        for at in r1.byte_start..r1.byte_end {
+            let .Some(c) = st.frame.caret_rect(1u64, at) else { assert false; return }
+            let .Some(back) = st.frame.byte_at(c.x, c.y + 4.0) else { assert false; return }
+            let .Some(again) = st.frame.caret_rect(1u64, back) else { assert false; return }
+            assert again.x == c.x && again.y == c.y
+        }
+    }
+}
+
+test "down and up keep the column across wrapped lines" {
+    provide { GridMeasure } {
+        let st = note_with("first line here\nab\nthird line here")
+        let _ = prepare_frame(mut st)
+        caret(mut st, 10u64)
+        let _ = key(mut st, .Down, PLAIN)
+        assert st.selection.caret == 18u64
+        let _ = key(mut st, .Down, PLAIN)
+        assert st.selection.caret == 29u64
+        let _ = key(mut st, .Up, PLAIN)
+        let _ = key(mut st, .Up, PLAIN)
+        assert st.selection.caret == 10u64
+    }
+}
+
+test "clicks place the caret, double clicks take a word, small jitters do not select" {
+    provide { GridMeasure } {
+        let st = note_with("alpha beta")
+        let _ = prepare_frame(mut st)
+        let x = st.frame.column_x + 7.0 * 8.0 + 1.0
+        let y = PROSE_TOP.to_f32() + 10.0
+        let _ = send(mut st, Msg.PointerDown { x, y, clicks: 1u32, extend: false }, 2_000i64)
+        assert st.selection == bloodnote.types.Selection.caret_only(7u64)
+        let _ = send(mut st, Msg.PointerDrag { x: x + 2.0, y }, 2_000i64)
+        assert st.selection.is_collapsed()
+        let _ = send(mut st, Msg.PointerDrag { x: x + 17.0, y }, 2_000i64)
+        assert st.selection.caret == 9u64 && st.selection.anchor == 7u64
+        let _ = send(mut st, Msg.PointerUp, 2_000i64)
+        let _ = send(mut st, Msg.PointerDown { x, y, clicks: 2u32, extend: false }, 2_000i64)
+        let r = st.selection.ordered()
+        assert st.text_in(r.start, r.end) == "beta"
+    }
+}
+
+test "images are requested once, and their real size holds the reader's place" {
+    provide { GridMeasure } {
+        let st = note_with(long_note(400u64))
+        let text = "![Quay](assets/abc123.png)\n"
+        caret(mut st, 0u64)
+        let _ = send(mut st, Msg.PasteText { text }, 2_000i64)
+        st.scroll_y = 0.0
+        let first = prepare_frame(mut st)
+        assert first.len() == 1u64
+        match first[0u64] {
+            .DecodeImage { hash, rel_path } => { assert hash == "abc123" && rel_path == "assets/abc123.png" },
+            _ => { assert false },
+        }
+        assert prepare_frame(mut st).len() == 0u64
+        // Scroll past the image, then let it load.
+        let _ = send(mut st, Msg.Scroll { dy: 600.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let (row, off) = st.heights.row_at_y(st.scroll_y - PROSE_TOP)
+        st.image_ready("abc123", ui.ImageId.none(), 800u32, 600u32)
+        let _ = prepare_frame(mut st)
+        let (row2, off2) = st.heights.row_at_y(st.scroll_y - PROSE_TOP)
+        assert row == row2
+        assert (off - off2).abs() < 0.01
+    }
+}
+
+// --- One hundred thousand lines ----------------------------------------------------------
+
+test "jump to match 4000 in a 100,000 line note measures only what it shows" {
+    provide { GridMeasure } {
+        let st = note_with(long_note(100_000u64))
+        assert st.rope.line_count() == 100_000u64
+        let _ = prepare_frame(mut st)
+        let measured = st.heights.measured_count()
+        assert measured < 120u64
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = send(mut st, Msg.Type { text: "target_phrase" }, 2_000i64)
+        let found = bloodnote.search.search_in_note(st.rope, "target_phrase", bloodnote.search.InNoteOptions.default())?
+        assert found.matches.len() == 5_000u64
+        // Hide the target inside a folded section first.
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: st.find_gen, matches: found.matches, truncated: false }, 2_001i64)
+        let _ = send(mut st, Msg.JumpToMatch { index: 3_999u64 }, 2_002i64)
+        let target = st.matches[3_999u64].line
+        assert target == 79_980u64
+        let _ = prepare_frame(mut st)
+        let .Some(i) = st.frame.row_of_line(target) else { assert false; return }
+        let y = st.frame.rows[i].y + PROSE_TOP - st.scroll_y
+        assert y > 0.0 && y < st.frame.view_h.to_f64()
+        assert st.heights.measured_count() < 400u64
+        assert st.frame.rows.len() < 120u64
+        // Only matches on screen are painted.
+        let painted: u64 = 0u64
+        for r in 0u64..st.frame.rows.len() {
+            for s in 0u64..st.frame.rows[r].segs.len() {
+                for k in 0u64..st.frame.rows[r].segs[s].runs.len() {
+                    if !(st.frame.rows[r].segs[s].runs[k].hit is .Plain) { painted += 1u64 }
+                }
+            }
+        }
+        assert painted > 0u64 && painted < 10u64
+    }
+}
+
+test "typing deep inside a 100,000 line note keeps the page still" {
+    provide { GridMeasure } {
+        let st = note_with(long_note(100_000u64))
+        let _ = send(mut st, Msg.JumpToLine { line: 50_010u64 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let before = st.scroll_y
+        let _ = send(mut st, Msg.Type { text: " more" }, 2_001i64)
+        let _ = key(mut st, .Enter, PLAIN)
+        let _ = prepare_frame(mut st)
+        assert (st.scroll_y - before).abs() < 1.0
+        assert st.rope.line_count() == 100_001u64
+        assert st.heights.row_count() == 100_001u64
+        let _ = send(mut st, Msg.Run { command: .FoldAll }, 2_002i64)
+        let _ = prepare_frame(mut st)
+        assert st.heights.row_count() == 5_000u64
+        assert st.frame.rows.len() < 120u64
+    }
+}
+
+test "the note list lays out only visible cards for 10,000 notes" {
+    let st = AppState.new(.Light, "Big", 0i64)
+    let notes: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(10_000u64)
+    for i in 0u64..10_000u64 {
+        let m = blank_meta("n", i.to_i64())
+        std.text.push_u64(mut m.id, i)
+        m.pinned = i == 5u64
+        notes.push(m)
+    }
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes, folders: [], tags: [] }, 0i64)
+    assert st.shown.len() == 10_000u64
+    assert st.notes[st.shown[0u64]].id == "n5"
+    assert st.notes[st.shown[1u64]].id == "n9999"
+    let _ = send(mut st, Msg.ScrollList { dy: 400_000.0 }, 1i64)
+    let w = bloodnote.layout.compute_virtual_list(st.shown.len(), NOTE_ROW_H, st.list_scroll, 768.0, bloodnote.layout.SIDEBAR_OVERSCAN)
+    assert w.end_idx - w.start_idx < 30u64
+    assert w.start_idx > 4_000u64
+    let _ = send(mut st, Msg.ShowScope { scope: .Pinned }, 1i64)
+    assert st.shown.len() == 1u64 && st.list_scroll == 0.0
+}
+
+// --- Scrolling ---------------------------------------------------------------------------
+
+/// Headings, lists, blank lines, code blocks, images of nothing, and paragraphs long enough to wrap.
+priv fn mixed_note(lines: u64) -> str {
+    let out = std.text.with_capacity(lines * 60u64)
+    for i in 0u64..lines {
+        if i > 0u64 { out.push("\n") }
+        let k = i % 50u64
+        if k == 0u64 { out.push("## Section "); std.text.push_u64(mut out, i) }
+        else if k == 10u64 || k == 16u64 { out.push("```") }
+        else if k > 10u64 && k < 16u64 { out.push("let code = "); std.text.push_u64(mut out, i) }
+        else if k % 7u64 == 0u64 { for _n in 0u64..12u64 { out.push("a **long** needle paragraph ") } ; std.text.push_u64(mut out, i) }
+        else if k % 3u64 == 0u64 { out.push("- item "); std.text.push_u64(mut out, i) }
+    }
+    out
+}
+
+/// Everything the page paints from, as text.
+priv fn frame_print(st: AppState) -> str {
+    let out = ""
+    for i in 0u64..st.frame.rows.len() {
+        let r: view PlacedRow = st.frame.rows[i]
+        out.push("${r.row} ${r.line} ${r.byte_start}..${r.byte_end} y${r.y} h${r.height} m${r.marks} c${r.in_code} f${r.is_fence} x${r.xs[r.xs.len() - 1u64]} ${r.text}")
+        for s in 0u64..r.segs.len() {
+            out.push(" | ${r.segs[s].start}..${r.segs[s].end}")
+            for k in 0u64..r.segs[s].runs.len() { out.push(" ${r.segs[s].runs[k].start}:${r.segs[s].runs[k].hit}") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The kept rows must be what a layout from nothing gives.
+priv fn assert_true_frame(mut st: AppState) needs { TextMeasure } {
+    let _ = prepare_frame(mut st)
+    let kept = frame_print(st)
+    let (start, n) = (st.frame.rows[0u64].row, st.frame.rows.len())
+    let scroll = st.scroll_y
+    st.frame.reset()
+    let _ = prepare_frame(mut st)
+    assert st.scroll_y == scroll
+    // The band may sit differently around the same window, so compare the rows both have.
+    let fresh = frame_print(st)
+    let kept_rows = kept.lines()
+    let fresh_rows = fresh.lines()
+    let shared: u64 = 0u64
+    for i in 0u64..n {
+        let at = start + i
+        if at < st.frame.rows[0u64].row { continue }
+        let j = at - st.frame.rows[0u64].row
+        if j >= st.frame.rows.len() { continue }
+        assert kept_rows[i] == fresh_rows[j]
+        shared += 1u64
+    }
+    assert shared > 10u64
+}
+
+/// Every point of the window has a row under it.
+priv fn assert_filled(st: AppState) {
+    let n = st.frame.rows.len()
+    assert n > 0u64
+    let (lo, hi) = st.frame.on_screen(st.scroll_y)
+    assert lo < hi
+    assert st.frame.rows[0u64].row == 0u64 || st.frame.rows[0u64].y + PROSE_TOP <= st.scroll_y
+    let last: view PlacedRow = st.frame.rows[n - 1u64]
+    assert last.row + 1u64 == st.heights.row_count() || last.y + last.height + PROSE_TOP >= st.scroll_y + st.frame.view_h.to_f64()
+}
+
+test "scrolling inside the band does no layout, and leaving it lays out only the new rows" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(8_000u64))
+        st.scroll_y = 40_000.0
+        let _ = prepare_frame(mut st)
+        let from = st.scroll_y
+        let (styled, epoch, heights) = (st.frame.styled_count, st.frame.epoch, st.heights.measured_count())
+        for _i in 0u64..8u64 {
+            let _ = send(mut st, Msg.Scroll { dy: 20.0 }, 2_000i64)
+            let _ = prepare_frame(mut st)
+        }
+        assert st.scroll_y == from + 160.0
+        assert st.frame.styled_count == styled
+        assert st.heights.measured_count() == heights
+        // On until the band is left, which takes several steps and keeps most of it.
+        let band = st.frame.rows.len()
+        let steps: u64 = 0u64
+        while st.frame.styled_count == styled && steps < 100u64 {
+            let _ = send(mut st, Msg.Scroll { dy: 40.0 }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+            steps += 1u64
+        }
+        assert steps > 4u64 && steps < 40u64
+        let fresh = st.frame.styled_count - styled
+        assert fresh > 0u64 && fresh < band / 2u64
+        assert st.heights.measured_count() == heights + fresh
+        assert st.frame.epoch == epoch
+        // Going back meets only rows it already knows.
+        let measured = st.frame.measured_count
+        for _i in 0u64..30u64 {
+            let _ = send(mut st, Msg.Scroll { dy: 0.0 - 22.0 }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+        }
+        assert st.frame.styled_count == styled + fresh
+        assert st.frame.measured_count == measured
+    }
+}
+
+test "rows kept while scrolling, editing and moving the caret match a layout from nothing" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(3_000u64))
+        let found = bloodnote.search.search_in_note(st.rope, "needle", bloodnote.search.InNoteOptions.default())?
+        let _ = prepare_frame(mut st)
+        for dy in [300.0f32, 900.0, 0.0 - 250.0, 4_000.0, 0.0 - 700.0, 0.0 - 90.0, 1_500.0] {
+            let _ = send(mut st, Msg.Scroll { dy }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+        }
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.JumpToLine { line: 500u64 }, 2_000i64)
+        assert_true_frame(mut st)
+        // Moving the caret restyles the line it leaves and the line it reaches.
+        let styled = st.frame.styled_count
+        let _ = key(mut st, .Down, PLAIN)
+        let _ = prepare_frame(mut st)
+        assert st.frame.styled_count - styled <= 2u64
+        assert_true_frame(mut st)
+        // A new line moves the ones below it, whose widths are still known.
+        let measured = st.frame.measured_count
+        let _ = key(mut st, .Enter, PLAIN)
+        let _ = prepare_frame(mut st)
+        assert st.frame.measured_count - measured <= 3u64
+        assert_true_frame(mut st)
+        let _ = key(mut st, .Backspace, PLAIN)
+        assert_true_frame(mut st)
+        // Opening a code fence changes what every line below it is.
+        let _ = send(mut st, Msg.Type { text: "\n```\n" }, 2_001i64)
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.Undo, 2_002i64)
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.ToggleFold { line: 500u64 }, 2_003i64)
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.Run { command: .UnfoldAll }, 2_004i64)
+        assert_true_frame(mut st)
+        // Matches arrive, one becomes current, and they go away again.
+        let _ = send(mut st, Msg.Open { overlay: .InNoteFind }, 2_005i64)
+        let _ = send(mut st, Msg.Type { text: "needle" }, 2_005i64)
+        let _ = prepare_frame(mut st)
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: st.find_gen, matches: found.matches, truncated: false }, 2_006i64)
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.FindStep { back: false }, 2_007i64)
+        assert_true_frame(mut st)
+        let _ = send(mut st, Msg.CloseOverlay, 2_008i64)
+        assert_true_frame(mut st)
+        assert !contains(frame_print(st), "Found")
+    }
+}
+
+test "scrolling up through lines never measured keeps the text being read still" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(4_000u64))
+        // Land deep in the note without measuring what is above.
+        st.scroll_y = 60_000.0
+        let _ = prepare_frame(mut st)
+        for dy in [40.0f64, 120.0, 333.0, 480.0, 640.0, 90.0, 700.0, 25.0] {
+            for _i in 0u64..12u64 {
+                // A row in the middle of the window moves by exactly the distance scrolled.
+                let (lo, _hi) = st.frame.on_screen(st.scroll_y)
+                let (row, y) = (st.frame.rows[lo].row, st.frame.rows[lo].y - st.scroll_y)
+                let _ = send(mut st, Msg.Scroll { dy: 0.0 - dy.to_f32() }, 2_000i64)
+                let _ = prepare_frame(mut st)
+                assert_filled(st)
+                assert (st.heights.y_offset_for_row(row) - st.scroll_y - y - dy).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "the thumb is taken where it is clicked, scrubs the whole note and lets go" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(30_000u64))
+        st.scroll_y = 200_000.0
+        let _ = prepare_frame(mut st)
+        let before = st.scroll_y
+        let (top, size) = thumb_span(st, .Page)
+        assert size >= 36.0
+        // Taking hold moves nothing, even off centre.
+        let _ = send(mut st, Msg.ScrollThumbDown { y: top + size - 3.0 }, 2_000i64)
+        assert st.thumb_drag is .Some
+        assert st.scroll_y == before
+        assert thumb_span(st, .Page).0 == top
+        let _ = send(mut st, Msg.ScrollThumbDrag { y: top + size - 3.0 }, 2_000i64)
+        assert (st.scroll_y - before).abs() < 2.0
+        // The thumb goes exactly as far as the pointer does, whatever measuring finds on the way.
+        for step in 1u64..40u64 {
+            let y = top + size - 3.0 + step.to_f32() * 5.0
+            let was = st.scroll_y
+            let _ = send(mut st, Msg.ScrollThumbDrag { y }, 2_000i64)
+            assert st.scroll_y > was
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+            assert (thumb_span(st, .Page).0 - top - step.to_f32() * 5.0).abs() < 0.01
+        }
+        // Past both ends of the track it stops at the first and the last line.
+        let _ = send(mut st, Msg.ScrollThumbDrag { y: 5_000.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert (st.scroll_y - st.max_scroll()).abs() < 0.5
+        assert st.frame.rows[st.frame.rows.len() - 1u64].line == 29_999u64
+        assert position_text(st) == "Line 30,000 / 30,000"
+        let _ = send(mut st, Msg.ScrollThumbDrag { y: 0.0 - 500.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == 0.0
+        assert position_text(st) == "Line 1 / 30,000"
+        let _ = send(mut st, Msg.ScrollThumbUp, 2_000i64)
+        assert st.thumb_drag is .None
+        // Once let go, the pointer no longer moves the page.
+        let _ = send(mut st, Msg.ScrollThumbDrag { y: 400.0 }, 2_000i64)
+        assert st.scroll_y == 0.0
+    }
+}
+
+test "a click on the track brings the thumb to the pointer and holds it there" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(8_000u64))
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.ScrollThumbDown { y: 400.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let (top, size) = thumb_span(st, .Page)
+        assert (top + size / 2.0 - 400.0).abs() < 0.01
+        assert st.thumb_drag == .Some(size / 2.0)
+        let there = st.scroll_y
+        assert there > 0.0
+        let _ = send(mut st, Msg.ScrollThumbDrag { y: 420.0 }, 2_000i64)
+        assert st.scroll_y > there
+        let _ = send(mut st, Msg.ScrollThumbUp, 2_000i64)
+        // A note that fits has nothing to take hold of.
+        let short = note_with("one line")
+        let _ = prepare_frame(mut short)
+        let _ = send(mut short, Msg.ScrollThumbDown { y: 20.0 }, 2_000i64)
+        assert short.thumb_drag is .None
+    }
+}
+
+test "jumping to the top and bottom of a 100,000 line note lands exactly and measures one screen" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(100_000u64))
+        let _ = prepare_frame(mut st)
+        assert jump_buttons(st) == (false, true)
+        let styled = st.frame.styled_count
+        let _ = send(mut st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == st.max_scroll()
+        assert st.selection == bloodnote.types.Selection.caret_only(st.rope.byte_len())
+        assert st.focus is .Editor
+        assert st.frame.rows[st.frame.rows.len() - 1u64].line == 99_999u64
+        assert_filled(st)
+        assert st.frame.styled_count - styled < 150u64
+        assert jump_buttons(st) == (true, false)
+        let _ = send(mut st, Msg.Run { command: .JumpToTop }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == 0.0 && st.selection.caret == 0u64
+        assert st.frame.rows[0u64].line == 0u64
+        // The keys do the same as the commands.
+        let _ = key(mut st, .Down, CMD)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == st.max_scroll()
+        let _ = key(mut st, .Up, CMD)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == 0.0
+        let _ = send(mut st, Msg.Scroll { dy: 2_000.0 }, 2_000i64)
+        assert jump_buttons(st) == (true, true)
+        assert jump_buttons(note_with("short")) == (false, false)
+        assert filter_commands("jump to top")[0u64].command == Command.JumpToTop
+        assert filter_commands("jump to bottom")[0u64].command == Command.JumpToBottom
+    }
+}
+
+priv fn full_library(notes: u64) -> AppState {
+    let st = note_with(long_note(4_000u64))
+    let all: Vec<bloodnote.types.NoteMeta> = [st.meta.clone()]
+    for i in 1u64..notes {
+        let m = blank_meta("n", i.to_i64())
+        std.text.push_u64(mut m.id, i + 1u64)
+        m.title = "Note"
+        all.push(m)
+    }
+    let tags: Vec<bloodnote.storage.TagCount> = []
+    for i in 0u64..60u64 {
+        let name = "tag"
+        std.text.push_u64(mut name, i)
+        tags.push(bloodnote.storage.TagCount { name, count: 1u64 })
+    }
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes: all, folders: [], tags }, 1_000i64)
+    st
+}
+
+test "resizing brings every scroll position back inside its bounds" {
+    provide { GridMeasure } {
+        let st = full_library(200u64)
+        let _ = send(mut st, Msg.Resize { w: 1_000.0, h: 500.0 }, 2_000i64)
+        let _ = send(mut st, Msg.Run { command: .ToggleOutline }, 2_000i64)
+        let _ = send(mut st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == st.max_scroll()
+        let _ = send(mut st, Msg.Open { overlay: .CommandPalette }, 2_000i64)
+        let far: f32 = 10_000_000.0
+        let _ = send(mut st, Msg.ScrollList { dy: far }, 2_000i64)
+        let _ = send(mut st, Msg.ScrollRail { dy: far }, 2_000i64)
+        let _ = send(mut st, Msg.ScrollOutline { dy: far }, 2_000i64)
+        let _ = send(mut st, Msg.ScrollOverlay { dy: far }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let old = (st.scroll_y, st.list_scroll, st.rail_scroll, st.outline_scroll, st.overlay_scroll)
+        assert old.0 > 0.0 && old.1 > 0.0 && old.2 > 0.0 && old.3 > 0.0 && old.4 > 0.0
+        let _ = send(mut st, Msg.Resize { w: 1_728.0, h: 1_117.0 }, 2_000i64)
+        assert st.scroll_y < old.0 && st.scroll_y == st.max_scroll()
+        assert st.list_scroll < old.1 && st.list_scroll == list_max(st)
+        assert st.rail_scroll < old.2 && st.rail_scroll == rail_max(st)
+        assert st.outline_scroll < old.3 && st.outline_scroll == outline_max(st)
+        assert st.overlay_scroll < old.4 && st.overlay_scroll == overlay_max(st)
+        let _ = prepare_frame(mut st)
+        assert st.frame.view_w == st.editor_size().0 && st.frame.view_h == st.editor_size().1
+        assert st.scroll_y <= st.max_scroll()
+        assert_filled(st)
+        // A window with room for all the notes and tags scrolls neither.
+        let _ = send(mut st, Msg.Resize { w: 1_728.0, h: 30_000.0 }, 2_000i64)
+        assert st.list_scroll == 0.0 && st.rail_scroll == 0.0
+    }
+}
+
+test "resizing back and forth keeps the line being read at the top" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(2_000u64))
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Scroll { dy: 20_000.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let (line, part) = st.anchor
+        for w in [1_100.0f32, 900.0, 1_000.0, 1_728.0, 1_920.0, 1_280.0] {
+            let _ = send(mut st, Msg.Resize { w, h: 820.0 }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert st.anchor.0 == line
+            assert (st.anchor.1 - part).abs() < 0.01
+        }
+        // At the very top it stays at the very top.
+        st.scroll_y = 0.0
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Resize { w: 1_000.0, h: 700.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y == 0.0
+    }
+}
+
+test "the prose column grows with a wide page and always keeps its margins" {
+    assert prose_width(772.0) == PROSE_W
+    assert prose_width(3_000.0) == PROSE_WIDE_W
+    let last = prose_width(240.0)
+    for i in 0u64..200u64 {
+        let view_w = 240.0 + i.to_f32() * 10.0
+        let w = prose_width(view_w)
+        assert w >= last && w - last <= 10.0
+        assert w <= PROSE_WIDE_W && w + GUTTER_W * 2.0 <= std.num.max<f32>(view_w, 160.0 + GUTTER_W * 2.0)
+        last = w
+    }
+}
+
+test "full screen is asked of the window" {
+    let st = note_with("text")
+    let _ = send(mut st, Msg.Run { command: .ToggleFullscreen }, 2_000i64)
+    assert st.requests[0u64] == HostRequest.ToggleFullscreen
+    assert Command.ToggleFullscreen.keys() == "⌃ ⌘ F"
+}
+
+test "pinned notes lead every list, newest first within each group" {
+    let st = AppState.new(.Light, "Vault", 0i64)
+    let notes: Vec<bloodnote.types.NoteMeta> = []
+    for i in 0u64..8u64 {
+        let m = blank_meta("n", 100i64 + i.to_i64())
+        std.text.push_u64(mut m.id, i)
+        m.pinned = i == 1u64 || i == 4u64
+        m.folder = if i < 5u64 { "Work" } else { "Home" }
+        notes.push(m)
+    }
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes, folders: [bloodnote.storage.FolderCount { name: "Work", count: 5u64 }], tags: [] }, 0i64)
+    assert shown_ids(st) == "n4 n1 n7 n6 n5 n3 n2 n0 "
+    assert st.pinned_count == 2u64
+    let _ = send(mut st, Msg.ShowScope { scope: .Folder { name: "Work" } }, 1i64)
+    assert shown_ids(st) == "n4 n1 n3 n2 n0 "
+    // The count is of the library, whatever the list shows, and follows a pin.
+    assert st.pinned_count == 2u64
+    let meta = st.notes[0u64].clone()
+    let rope = bloodnote.rope.Rope.from_str("zero")
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    st.opening = "n0"
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta, rope, outline, words: 1u64 }, 2i64)
+    let _ = send(mut st, Msg.Run { command: .TogglePin }, 3i64)
+    assert st.pinned_count == 3u64
+    assert shown_ids(st) == "n4 n1 n0 n3 n2 "
+    let _ = send(mut st, Msg.Run { command: .TogglePin }, 4i64)
+    assert st.pinned_count == 2u64
+}
+
+priv fn shown_ids(st: AppState) -> str {
+    let out = ""
+    for i in 0u64..st.shown.len() { out.push("${st.notes[st.shown[i]].id} ") }
+    out
+}
+
+// --- Brand and design system ---------------------------------------------------------------
+
+test "text meets WCAG AA on every surface it sits on, in both themes" {
+    for mode in [ThemeMode.Light, ThemeMode.Dark] {
+        let p = palette(mode)
+        for bg in [p.paper, p.rail, p.list, p.raised, p.code, p.well] {
+            assert contrast(p.ink, bg) >= 7.0
+            assert contrast(p.ink_soft, bg) >= 4.5
+            assert contrast(p.ink_faint, bg) >= 4.0
+        }
+        for bg in [p.paper, p.list, p.raised] {
+            assert contrast(p.ink_faint, bg) >= 4.5
+            assert contrast(p.accent, bg) >= 4.5
+            assert contrast(p.amber_text, bg) >= 4.5
+        }
+        assert contrast(p.on_accent, p.accent) >= 4.5
+        assert contrast(p.code_ink, p.code) >= 7.0
+        assert contrast(p.on_found_active, p.found_active) >= 7.0
+        assert contrast(p.ink, flatten(p.found, p.paper)) >= 4.5
+        assert contrast(p.ink, flatten(p.selection, p.paper)) >= 4.5
+        assert contrast(p.ink, flatten(p.accent_wash, p.list)) >= 7.0
+    }
+}
+
+test "dark surfaces step up toward the reader and are never black" {
+    let p = palette(.Dark)
+    let black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    assert contrast(p.paper, black) > 1.15
+    assert contrast(p.raised, black) > contrast(p.paper, black)
+    assert contrast(p.well, black) > contrast(p.raised, black)
+}
+
+test "heading sizes descend and stay on the page's rhythm" {
+    for level in 1u8..6u8 {
+        assert heading_pt(level) >= heading_pt(level + 1u8)
+        assert heading_line(level) >= heading_pt(level).to_f64() * 1.2
+    }
+    assert heading_pt(1u8) > BODY_PT * 1.6
+}
+
+test "the app icon is a self-contained square SVG in the brand colours" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        for path in ["assets/icon.svg", "assets/mark.svg"] {
+            let svg = std.sys.Fs.read_text(path)?
+            assert std.text.starts_with(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"")
+            assert std.text.ends_with(std.text.trim(svg), "</svg>")
+            for banned in ["<script", "<image", "href=", "<text", "<foreignObject"] { assert !contains(svg, banned) }
+            assert contains(svg, "rotate(45)")
+        }
+        let icon_svg = std.sys.Fs.read_text(ICON_PATH)?
+        assert contains(icon_svg, "viewBox=\"0 0 1024 1024\"")
+        for want in ["<title", "url(#paper)", "url(#ink)", "url(#fold)"] { assert contains(icon_svg, want) }
+    }
+}
+
+priv fn contains(s: str, needle: str) -> bool {
+    try { let _ = std.text.find(s, needle)?; true } catch { _ => false }
+}
+
+test "every command icon and the mark draw inside one canvas budget" {
+    let ink = palette(.Light).ink
+    for i in 0u64..COMMANDS.len {
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 24.0, 24.0), 0u64)
+        paint_icon(mut c, COMMANDS[i].icon(), 0.0, 0.0, 24.0, ink)
+        assert c.len() > 0u64 && c.len() < 32u64
+        assert COMMANDS[i].label().len() > 0u64
+    }
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 64.0, 64.0), 0u64)
+    paint_mark(mut c, 0.0, 0.0, 64.0, ink, ink)
+    assert c.tri_len() == 56u64
+}
+
+// --- The whole window, driven through the toolkit --------------------------------------------
+
+priv const WELCOME_ROWS: str = "# Alpha\n\nSome words here\n\n## Beta\n\n- [ ] a task\n"
+
+priv fn open_app() -> App {
+    let st = AppState.new(.Light, "Vault", 1_000i64)
+    let m = blank_meta("a", 1_000i64)
+    m.title = "Alpha"
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes: [m.clone()], folders: [], tags: [] }, 1_000i64)
+    let rope = bloodnote.rope.Rope.from_str(WELCOME_ROWS)
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: m, rope, outline, words: 7u64 }, 1_000i64)
+    App { st: move st, outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+}
+
+priv fn drive(mut scene: ui.Scene<Msg>, mut app: App, mut shell: ui.FakeShell, ev: ui.Input) needs { TextMeasure } {
+    scene.input_with(mut app, ev, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, 2_000i64))
+    let _ = prepare_frame(mut app.st)
+    scene.invalidate()
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+}
+
+test "typing, clicks and shortcuts reach the note through the drawn window" {
+    provide { GridMeasure } {
+        let app = open_app()
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        // A sheet takes clicks once it has begun to fade in, and this clock never moves.
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        assert app.st.is_open
+
+        // A click at the end of "Some words here" puts the caret there; typing goes in.
+        let row = (app.st.frame.rows[2u64].y + PROSE_TOP).to_f32() + TOOLBAR_H + 10.0
+        let x = app.st.left_w() + app.st.frame.column_x + 600.0
+        drive(mut scene, mut app, mut shell, .Down { x, y: row })
+        drive(mut scene, mut app, mut shell, .Up { x, y: row })
+        assert app.st.focus is .Editor
+        drive(mut scene, mut app, mut shell, .Commit { text: "!" })
+        assert app.st.rope.line_text(2u64)? == "Some words here!"
+        // An input method's unfinished text shows at the caret and is not in the note yet.
+        drive(mut scene, mut app, mut shell, .Preedit { text: "´" })
+        assert app.st.preedit == "´" && app.st.rope.line_text(2u64)? == "Some words here!"
+        drive(mut scene, mut app, mut shell, .Commit { text: "é", composed: true })
+        assert app.st.preedit == "" && app.st.rope.line_text(2u64)? == "Some words here!é"
+        drive(mut scene, mut app, mut shell, .Key { key: .Enter, mods: ui.Mods {} })
+        assert app.st.rope.line_count() == 9u64
+
+        // Cmd+K opens the palette; typing now goes to it, and Escape gives the note back.
+        drive(mut scene, mut app, mut shell, .Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } })
+        assert app.st.overlay is .CommandPalette
+        drive(mut scene, mut app, mut shell, .Commit { text: "fold all" })
+        assert app.st.input.text == "fold all"
+        assert app.st.rope.line_count() == 9u64
+        drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.st.overlay is .None
+
+        // Clicking the page behind a sheet closes the sheet and nothing else.
+        drive(mut scene, mut app, mut shell, .Key { key: .Char { ch: 112u32 }, mods: ui.Mods { cmd: true } })
+        assert app.st.overlay is .QuickSwitcher
+        let caret = app.st.selection.caret
+        drive(mut scene, mut app, mut shell, .Down { x: 1_270.0, y: 700.0 })
+        drive(mut scene, mut app, mut shell, .Up { x: 1_270.0, y: 700.0 })
+        assert app.st.overlay is .None
+        assert app.st.selection.caret == caret
+
+        // The + button in the list header makes a note.
+        let plus = RAIL_W + LIST_W - 26.0
+        drive(mut scene, mut app, mut shell, .Down { x: plus, y: 26.0 })
+        drive(mut scene, mut app, mut shell, .Up { x: plus, y: 26.0 })
+        assert app.st.is_blank
+        assert app.st.notes.len() == 2u64
+        scene.close()
+    }
+}
+
+test "scrollbars and jump buttons work through the drawn window" {
+    provide { GridMeasure } {
+        let app = App { st: full_library(200u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let caret = app.st.selection.caret
+
+        // The page: hover, take hold 12 points in from the edge, scrub, leave the strip, let go.
+        let x = app.st.win_w - 12.0
+        let (top, size) = thumb_span(app.st, .Page)
+        let y = TOOLBAR_H + top + size / 2.0
+        drive(mut scene, mut app, mut shell, .Move { x, y })
+        assert app.st.thumb_hover
+        drive(mut scene, mut app, mut shell, .Down { x, y })
+        assert app.st.thumb_drag is .Some && app.st.scroll_y == 0.0
+        drive(mut scene, mut app, mut shell, .Move { x, y: y + 100.0 })
+        let there = app.st.scroll_y
+        assert there > 1_000.0
+        drive(mut scene, mut app, mut shell, .Move { x: x - 300.0, y: y + 200.0 })
+        assert app.st.scroll_y > there
+        drive(mut scene, mut app, mut shell, .Up { x: x - 300.0, y: y + 200.0 })
+        assert app.st.thumb_drag is .None
+        drive(mut scene, mut app, mut shell, .Move { x: x - 300.0, y: y + 100.0 })
+        assert !app.st.thumb_hover
+        assert app.st.selection.caret == caret && app.st.selection.is_collapsed()
+
+        // The buttons, each in its own place beside the scrollbar.
+        let bx = app.st.win_w - 31.0
+        drive(mut scene, mut app, mut shell, .Down { x: bx, y: app.st.win_h - 31.0 })
+        drive(mut scene, mut app, mut shell, .Up { x: bx, y: app.st.win_h - 31.0 })
+        assert app.st.scroll_y == app.st.max_scroll()
+        assert app.st.selection.caret == app.st.rope.byte_len()
+        drive(mut scene, mut app, mut shell, .Down { x: bx, y: app.st.win_h - 65.0 })
+        drive(mut scene, mut app, mut shell, .Up { x: bx, y: app.st.win_h - 65.0 })
+        assert app.st.scroll_y == 0.0 && app.st.selection.caret == 0u64
+
+        // The note list: its strip lies over the cards but never opens one.
+        let lx = RAIL_W + LIST_W - 8.0
+        let (ltop, lsize) = thumb_span(app.st, .List)
+        let ly = TOOLBAR_H + 1.0 + ltop + lsize / 2.0
+        drive(mut scene, mut app, mut shell, .Down { x: lx, y: ly })
+        assert app.st.list_thumb_drag is .Some && app.st.list_scroll == 0.0
+        drive(mut scene, mut app, mut shell, .Move { x: lx, y: ly + 150.0 })
+        assert app.st.list_scroll > 1_000.0
+        assert (thumb_span(app.st, .List).0 - ltop - 150.0).abs() < 0.01
+        drive(mut scene, mut app, mut shell, .Move { x: lx, y: ly + 5_000.0 })
+        assert app.st.list_scroll == list_max(app.st)
+        drive(mut scene, mut app, mut shell, .Up { x: lx, y: ly + 5_000.0 })
+        assert app.st.list_thumb_drag is .None
+        assert app.st.opening == "" && app.st.scroll_y == 0.0
+        // The wheel still scrolls the list with the pointer over the strip.
+        drive(mut scene, mut app, mut shell, .Wheel { x: lx, y: ly, dy: 0.0 - 300.0 })
+        assert app.st.list_scroll < list_max(app.st)
+        scene.close()
+    }
+}
+
+test "every sheet draws at the smallest window without overlapping its edge" {
+    provide { GridMeasure } {
+        for overlay in [OverlayKind.None, OverlayKind.CommandPalette, OverlayKind.QuickSwitcher, OverlayKind.GlobalSearch, OverlayKind.InNoteFind] {
+            let app = open_app()
+            let _ = reduce_msg(mut app.st, Msg.Resize { w: 760.0, h: 480.0 }, 1i64)
+            let _ = reduce_msg(mut app.st, Msg.Open { overlay }, 1i64)
+            let _ = prepare_frame(mut app.st)
+            let shell = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(64u64, 760.0, 480.0)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+            assert !(ime_rect(app.st) is .Some(r)) || (r.x > 0.0 && r.x < 760.0 && r.y < 480.0)
+            scene.close()
+        }
+    }
+}
+
+// --- Worker ----------------------------------------------------------------------------------
+
+test "the queue drops superseded searches and note loads but never a save of another note" {
+    let w = Worker.new("/v")
+    let rope = bloodnote.rope.Rope.from_str("x")
+    w.push(WorkerCmd.Search { gen: 1u64, query: "a", now_ms: 0i64 })
+    w.push(WorkerCmd.SaveNote { meta: blank_meta("a", 0i64), rope: rope.clone(), revision: 1u64, refresh: false })
+    w.push(WorkerCmd.SaveNote { meta: blank_meta("b", 0i64), rope: rope.clone(), revision: 1u64, refresh: false })
+    w.push(WorkerCmd.SaveNote { meta: blank_meta("a", 0i64), rope, revision: 2u64, refresh: false })
+    w.push(WorkerCmd.OpenNote { id: "a", path: "" })
+    w.push(WorkerCmd.OpenNote { id: "b", path: "" })
+    w.push(WorkerCmd.Search { gen: 2u64, query: "ab", now_ms: 0i64 })
+    assert w.queue.len() == 4u64
+    assert w.queue[0u64] is .SaveNote { meta, .. } && meta.id == "b"
+    assert w.queue[1u64] is .SaveNote { revision, .. } && revision == 2u64
+    assert w.queue[2u64] is .OpenNote { id, .. } && id == "b"
+    assert w.queue[3u64] is .Search { gen, .. } && gen == 2u64
+}
+
+test "word counts ignore Markdown marks and keep apostrophes and hyphens together" {
+    assert count_words(bloodnote.rope.Rope.from_str("# It's a well-worn **path**\n\n- [ ] caffè 42\n")) == 6u64
+    assert count_words(bloodnote.rope.Rope.new()) == 0u64
+}
+
+test "an empty vault gets one welcome note, once, and it survives a save and reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert seed_vault("/v")?
+        assert !seed_vault("/v")?
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        let w = Worker.new("/v")
+        w.push(WorkerCmd.Start)
+        let first = w.serve(slot)
+        assert first.len() == 2u64
+        assert first[0u64] is .Library { notes, .. } && notes.len() == 1u64 && notes[0u64].title == "Welcome to BloodNote"
+        w.push(WorkerCmd.OpenNote { id: "welcome", path: "" })
+        assert w.serve(slot)[0u64] is .NoteOpened { rope, .. } && rope.to_string() == WELCOME
+        w.push(WorkerCmd.OpenNote { id: "gone", path: "" })
+        assert w.serve(slot)[0u64] is .OpenFailed { id, .. } && id == "gone"
+
+        let meta = blank_meta("n", 5i64)
+        w.push(WorkerCmd.SaveNote { meta, rope: bloodnote.rope.Rope.from_str("# Quill\n\nfeather"), revision: 3u64, refresh: true })
+        let saved = w.serve(slot)
+        assert saved[saved.len() - 1u64] is .NoteSaved { meta: m, revision, words } && m.title == "Quill" && revision == 3u64 && words == 2u64
+        w.push(WorkerCmd.Search { gen: 9u64, query: "feather", now_ms: 6i64 })
+        assert w.serve(slot)[0u64] is .SearchDone { gen, hits, .. } && gen == 9u64 && hits.len() == 1u64 && hits[0u64].note_id == "n"
+        w.push(WorkerCmd.DeleteNote { id: "n" })
+        assert w.serve(slot)[0u64] is .Library { notes, .. } && notes.len() == 1u64
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+test "excerpts drop image paths and keep their descriptions" {
+    assert tidy_excerpt("Seen: ![App icon](assets/caff23.png) today") == "Seen: App icon today"
+    assert tidy_excerpt("Seen: ![Café](assets/ca") == "Seen: Café"
+    assert tidy_excerpt("- one - two!") == "one - two!"
+    assert tidy_excerpt("") == ""
+}
+
+test "snippets skip blank lines and keep each line's number" {
+    let rows = snippet_rows("\n\n## Notes\n\nKeep")
+    assert rows.len() == 2u64
+    assert rows[0u64].2 == 2u64 && rows[1u64].2 == 4u64
+    assert snippet_lines("") == 1u64
+}
+
+test "a new note's first save refreshes the rail, later ones do not" {
+    let app = open_app()
+    let _ = reduce_msg(mut app.st, Msg.Run { command: .NewNote }, 5_000i64)
+    let _ = reduce_msg(mut app.st, Msg.Type { text: "Hi" }, 5_001i64)
+    let first = reduce_msg(mut app.st, Msg.Tick, 9_000i64)
+    assert first.len() == 1u64 && first[0u64] is .SaveNote { refresh, .. } && refresh
+    let saved = app.st.meta.clone()
+    saved.path = "/v/notes/x.md"
+    let _ = reduce_event(mut app.st, WorkerEvent.NoteSaved { meta: saved, revision: app.st.revision, words: 1u64 }, 9_010i64)
+    let _ = reduce_msg(mut app.st, Msg.Type { text: "!" }, 9_020i64)
+    let second = reduce_msg(mut app.st, Msg.Tick, 12_000i64)
+    assert second.len() == 1u64 && second[0u64] is .SaveNote { refresh, .. } && !refresh
+}
+
+// --- Sorting ---------------------------------------------------------------------------------
+
+/// A note with every field a sort looks at.
+priv fn meta_of(id: str, title: str, folder: str, pinned: bool, created: i64, updated: i64, lines: u64, bytes: u64) -> bloodnote.types.NoteMeta {
+    let m = blank_meta(id, created)
+    m.title = title.clone()
+    m.folder = folder.clone()
+    m.pinned = pinned
+    m.updated_at = updated
+    m.line_count = lines
+    m.byte_len = bytes
+    m.path = "/v/$id.md"
+    m
+}
+
+/// Six notes in two folders and a tag, with "a" open. Only "e" is pinned.
+priv fn six_notes() -> AppState {
+    let st = AppState.new(.Light, "Vault", 1_000i64)
+    let notes: Vec<bloodnote.types.NoteMeta> = [
+        meta_of("a", "mango", "Notes", false, 50i64, 900i64, 10u64, 100u64),
+        meta_of("b", "Banana", "Work", false, 60i64, 800i64, 40u64, 100u64),
+        meta_of("c", "apple", "Work", false, 10i64, 700i64, 40u64, 900u64),
+        meta_of("d", "Zebra", "Notes", false, 90i64, 600i64, 2u64, 10u64),
+        meta_of("e", "pinned", "Notes", true, 5i64, 100i64, 1u64, 5u64),
+        meta_of("f", "Apple", "Notes", false, 10i64, 750i64, 40u64, 100u64),
+    ]
+    let folders: Vec<bloodnote.storage.FolderCount> = [bloodnote.storage.FolderCount { name: "Notes", count: 4u64 }, bloodnote.storage.FolderCount { name: "Work", count: 2u64 }]
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes, folders, tags: [bloodnote.storage.TagCount { name: "ink", count: 1u64 }] }, 1_000i64)
+    st.opening = "a"
+    let rope = bloodnote.rope.Rope.from_str("# mango")
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: st.notes[0u64].clone(), rope, outline, words: 1u64 }, 1_000i64)
+    st
+}
+
+test "every order puts pinned notes first and breaks ties by the latest edit" {
+    let st = six_notes()
+    assert st.sort is .Newest
+    assert shown_ids(st) == "e a b f c d "
+    // Case does not matter: "apple" and "Apple" tie, and the one edited later leads.
+    let _ = send(mut st, Msg.SortBy { sort: .TitleAsc }, 2_000i64)
+    assert shown_ids(st) == "e f c b a d "
+    // Lines first, then bytes, then the latest edit.
+    let _ = send(mut st, Msg.SortBy { sort: .Longest }, 2_000i64)
+    assert shown_ids(st) == "e c b f a d "
+    let _ = send(mut st, Msg.SortBy { sort: .Created }, 2_000i64)
+    assert shown_ids(st) == "e d b a f c "
+    let _ = send(mut st, Msg.SortBy { sort: .Newest }, 2_000i64)
+    assert shown_ids(st) == "e a b f c d "
+}
+
+test "pinned notes are sorted among themselves, inside a folder too" {
+    let st = six_notes()
+    for i in [1u64, 2u64] { st.notes[i].pinned = true }
+    let _ = send(mut st, Msg.SortBy { sort: .TitleAsc }, 2_000i64)
+    assert shown_ids(st) == "c b e f a d "
+    let _ = send(mut st, Msg.ShowScope { scope: .Folder { name: "Notes" } }, 2_000i64)
+    assert shown_ids(st) == "e f a d "
+    // The chosen order survives a change of folder and a refresh of the library.
+    assert st.sort is .TitleAsc
+}
+
+test "notes equal in every other way fall back to title, then id" {
+    let st = six_notes()
+    let notes: Vec<bloodnote.types.NoteMeta> = [meta_of("z", "Same", "", false, 1i64, 1i64, 1u64, 1u64), meta_of("y", "Same", "", false, 1i64, 1i64, 1u64, 1u64), meta_of("x", "Early", "", false, 1i64, 1i64, 1u64, 1u64)]
+    st.is_open = false
+    for sort in NOTE_SORTS {
+        st.sort = sort
+        let _ = reduce_event(mut st, WorkerEvent.Library { notes: notes.clone(), folders: [], tags: [] }, 1_000i64)
+        assert shown_ids(st) == "x y z "
+    }
+}
+
+test "the palette sorts, and the header says how" {
+    let st = six_notes()
+    for pair in [(Command.SortTitle, NoteSort.TitleAsc), (Command.SortLongest, NoteSort.Longest), (Command.SortCreated, NoteSort.Created), (Command.SortNewest, NoteSort.Newest)] {
+        let _ = key(mut st, ch(107u32), CMD)
+        let _ = send(mut st, Msg.Type { text: pair.0.label() }, 2_000i64)
+        assert st.commands[0u64].command == pair.0
+        let _ = key(mut st, .Enter, PLAIN)
+        assert st.sort == pair.1 && st.overlay is .None
+    }
+    assert sort_text(499u64, .Newest) == "499 notes · Newest"
+    assert sort_text(1u64, .TitleAsc) == "1 note · Title A–Z"
+}
+
+test "a new note is scrolled to when the order does not put it first" {
+    let st = six_notes()
+    let _ = send(mut st, Msg.Resize { w: 900.0, h: 480.0 }, 2_000i64)
+    let _ = send(mut st, Msg.SortBy { sort: .Longest }, 2_000i64)
+    let _ = send(mut st, Msg.Run { command: .NewNote }, 2_000i64)
+    let .Some(at) = st.list_cursor() else { assert false; return }
+    let y = at.to_f64() * NOTE_ROW_H + 8.0 - st.list_scroll
+    assert at > 3u64 && y >= 0.0 && y + NOTE_ROW_H <= list_room(st) + 0.01
+}
+
+// --- Dragging cards --------------------------------------------------------------------------
+
+/// The middle of rail row `i`, in window points.
+priv fn rail_mid(st: AppState, i: u64) -> (f32, f32) {
+    (RAIL_W / 2.0, RAIL_TOP + (rail_row_top(st, i) - st.rail_scroll + RAIL_ROW_H / 2.0).to_f32())
+}
+
+priv fn drag_to(mut st: AppState, id: str, x: f32, y: f32) -> Vec<WorkerCmd> {
+    let _ = send(mut st, Msg.CardDown { id: id.clone(), x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x, y }, 2_000i64)
+    send(mut st, Msg.CardUp { x, y }, 2_000i64)
+}
+
+test "under six points a press is a click, and at six it is a drag for good" {
+    let st = six_notes()
+    let _ = send(mut st, Msg.CardDown { id: "b", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x: 305.9, y: 200.0 }, 2_000i64)
+    assert st.card_drag is .Some(d) && !d.active
+    let clicked = send(mut st, Msg.CardUp { x: 304.0, y: 204.0 }, 2_000i64)
+    assert st.card_drag is .None && st.opening == "b"
+    assert clicked.len() == 1u64 && clicked[0u64] is .OpenNote { id, .. } && id == "b"
+
+    let still = six_notes()
+    let _ = send(mut still, Msg.CardDown { id: "b", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut still, Msg.CardMove { x: 300.0, y: 206.0 }, 2_000i64)
+    assert still.card_drag is .Some(d) && d.active && d.title == "Banana"
+    // Back where it began it is still a drag, so letting go opens nothing.
+    let _ = send(mut still, Msg.CardMove { x: 300.0, y: 200.0 }, 2_000i64)
+    assert still.card_drag is .Some(d) && d.active
+    assert send(mut still, Msg.CardUp { x: 300.0, y: 200.0 }, 2_000i64).len() == 0u64
+    assert still.card_drag is .None && still.opening == ""
+}
+
+test "dropping a closed note on a folder moves it without touching the open one" {
+    let st = six_notes()
+    let (x, y) = rail_mid(st, 3u64)
+    let _ = send(mut st, Msg.CardDown { id: "d", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x, y }, 2_000i64)
+    assert st.drop_target == .Some(Scope.Folder { name: "Work" })
+    let cmds = send(mut st, Msg.CardUp { x, y }, 2_000i64)
+    assert cmds.len() == 1u64
+    match cmds[0u64] {
+        .UpdateNoteMeta { id, path, folder, pinned, tags } => {
+            assert id == "d" && path == "/v/d.md" && folder == .Some("Work") && pinned is .None && tags is .None
+        },
+        _ => { assert false },
+    }
+    assert st.notes[3u64].folder == "Work" && st.toast == "Moved to \"Work\""
+    assert st.meta.id == "a" && st.meta.folder == "Notes" && st.opening == "" && !st.autosave.dirty
+    assert st.card_drag is .None && st.drop_target is .None
+}
+
+test "dropping the open note saves it the usual way, with its unsaved text" {
+    let st = six_notes()
+    st.focus = .Editor
+    caret(mut st, 7u64)
+    let _ = send(mut st, Msg.Type { text: "es" }, 2_000i64)
+    let (x, y) = rail_mid(st, 3u64)
+    let cmds = drag_to(mut st, "a", x, y)
+    assert cmds.len() == 1u64
+    assert cmds[0u64] is .SaveNote { meta, rope, refresh: true, .. } && meta.folder == "Work" && rope.to_string() == "# mangoes"
+    assert st.meta.folder == "Work" && st.notes[0u64].folder == "Work"
+}
+
+test "dropping on Pinned pins open and closed notes, once" {
+    let st = six_notes()
+    let (x, y) = rail_mid(st, 1u64)
+    let cmds = drag_to(mut st, "c", x, y)
+    assert cmds.len() == 1u64 && cmds[0u64] is .UpdateNoteMeta { id, folder: .None, pinned: .Some(true), .. } && id == "c"
+    assert st.toast == "Pinned \"apple\"" && st.pinned_count == 2u64
+    let open = drag_to(mut st, "a", x, y)
+    assert open.len() == 1u64 && open[0u64] is .SaveNote { meta, .. } && meta.pinned
+    assert st.meta.pinned && st.pinned_count == 3u64
+    // Pinned already: nothing to write.
+    assert drag_to(mut st, "c", x, y).len() == 0u64
+}
+
+test "a drop anywhere else changes nothing" {
+    let st = six_notes()
+    let (ax, ay) = rail_mid(st, 0u64)
+    let (tx, ty) = rail_mid(st, 4u64)
+    let (nx, ny) = rail_mid(st, 2u64)
+    // All notes, a tag, the folder it is in, the page, and outside the window.
+    for at in [(ax, ay), (tx, ty), (nx, ny), (900.0f32, 400.0f32), (0.0 - 50.0, 300.0f32)] {
+        assert drag_to(mut st, "d", at.0, at.1).len() == 0u64
+        assert st.toast == "" && st.opening == ""
+    }
+    // Neither does a hidden rail or a folder with no name.
+    let (wx, wy) = rail_mid(st, 3u64)
+    st.folders[1u64].name = ""
+    assert drop_target_at(st, wx, wy) is .None
+    st.folders[1u64].name = "Work"
+    assert drop_target_at(st, wx, wy) is .Some
+    st.show_rail = false
+    assert drop_target_at(st, wx, wy) is .None
+}
+
+test "Escape and lost focus let go of a card, and the list stays put under it" {
+    let st = full_library(200u64)
+    let _ = send(mut st, Msg.CardDown { id: "n5", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x: 320.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.ScrollList { dy: 500.0 }, 2_000i64)
+    assert st.list_scroll == 0.0 && st.card_drag is .Some
+    let _ = key(mut st, .Escape, PLAIN)
+    assert st.card_drag is .None && st.focus is .Editor
+    let _ = send(mut st, Msg.ScrollList { dy: 500.0 }, 2_000i64)
+    assert st.list_scroll == 500.0
+    let _ = send(mut st, Msg.CardDown { id: "n5", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardCancel, 2_000i64)
+    assert st.card_drag is .None && send(mut st, Msg.CardUp { x: 300.0, y: 200.0 }, 2_000i64).len() == 0u64
+}
+
+test "scrolling the rail under a dragged card moves the target with the rows" {
+    let st = six_notes()
+    let folders: Vec<bloodnote.storage.FolderCount> = []
+    for i in 0u64..60u64 { folders.push(bloodnote.storage.FolderCount { name: "F${i}", count: 1u64 }) }
+    st.folders = folders
+    let (x, y) = rail_mid(st, 4u64)
+    let _ = send(mut st, Msg.CardDown { id: "d", x: 300.0, y: 200.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x, y }, 2_000i64)
+    assert st.drop_target == .Some(Scope.Folder { name: "F2" })
+    let _ = send(mut st, Msg.ScrollRail { dy: 300.0 }, 2_000i64)
+    assert st.drop_target == .Some(Scope.Folder { name: "F12" })
+    // Below the last row that fits is the vault's own strip.
+    assert drop_target_at(st, x, st.win_h - UTILITY_H + 4.0) is .None
+}
+
+// --- The card menu ---------------------------------------------------------------------------
+
+priv fn ask(mut st: AppState, id: str) { let _ = send(mut st, Msg.OpenCardMenu { id: id.clone(), x: 400.0, y: 200.0 }, 2_000i64) }
+
+test "the card menu pins, moves, tags and deletes a note that is not open" {
+    let st = six_notes()
+    ask(mut st, "b")
+    assert menu_rows(st) == [MenuRow.Pin, MenuRow.Folders, MenuRow.Tags, MenuRow.Rule, MenuRow.Delete]
+    let pin = send(mut st, Msg.PickMenu { row: .Pin }, 2_000i64)
+    assert st.context_menu is .None && pin[0u64] is .UpdateNoteMeta { pinned: .Some(true), .. }
+    ask(mut st, "b")
+    let unpin = send(mut st, Msg.PickMenu { row: .Pin }, 2_000i64)
+    assert unpin[0u64] is .UpdateNoteMeta { pinned: .Some(false), .. } && st.toast == "Unpinned \"Banana\""
+
+    ask(mut st, "b")
+    let _ = send(mut st, Msg.PickMenu { row: .Folders }, 2_000i64)
+    assert menu_rows(st) == [MenuRow.Pin, MenuRow.Folders, MenuRow.Folder { name: "Notes" }, MenuRow.Folder { name: "Work" }, MenuRow.NewFolder, MenuRow.Tags, MenuRow.Rule, MenuRow.Delete]
+    let moved = send(mut st, Msg.PickMenu { row: .Folder { name: "Notes" } }, 2_000i64)
+    assert moved[0u64] is .UpdateNoteMeta { folder: .Some(name), .. } && name == "Notes"
+    assert st.context_menu is .None && st.notes[1u64].folder == "Notes"
+
+    ask(mut st, "b")
+    let _ = send(mut st, Msg.PickMenu { row: .Tags }, 2_000i64)
+    assert st.palette_mode is .EditTags && st.focus is .OverlayInput
+    let _ = send(mut st, Msg.Type { text: "fruit #yellow" }, 2_000i64)
+    let tagged = key(mut st, .Enter, PLAIN)
+    assert tagged[0u64] is .UpdateNoteMeta { id, tags: .Some(tags), folder: .None, .. } && id == "b" && tags == ["fruit", "yellow"]
+    assert st.meta.id == "a" && st.meta.tags.len() == 0u64
+
+    ask(mut st, "b")
+    let gone = send(mut st, Msg.PickMenu { row: .Delete }, 2_000i64)
+    assert gone.len() == 1u64 && gone[0u64] is .DeleteNote { id } && id == "b"
+    assert note_index(st, "b") is .None && st.is_open && st.meta.id == "a" && st.opening == ""
+}
+
+test "the card menu acts on the open note through its own save" {
+    let st = six_notes()
+    ask(mut st, "a")
+    let pin = send(mut st, Msg.PickMenu { row: .Pin }, 2_000i64)
+    assert pin.len() == 1u64 && pin[0u64] is .SaveNote { meta, .. } && meta.pinned
+    ask(mut st, "a")
+    let gone = send(mut st, Msg.PickMenu { row: .Delete }, 2_000i64)
+    // Deleting what is open moves on to its neighbour, as the Delete command does.
+    assert gone[0u64] is .DeleteNote { id } && id == "a"
+    assert gone[1u64] is .OpenNote { .. } && !st.is_open
+}
+
+test "New folder in the card menu asks for a name for that note" {
+    let st = six_notes()
+    ask(mut st, "d")
+    let _ = send(mut st, Msg.PickMenu { row: .Folders }, 2_000i64)
+    let _ = send(mut st, Msg.PickMenu { row: .NewFolder }, 2_000i64)
+    assert st.overlay is .CommandPalette && st.palette_mode is .MoveToFolder && st.context_menu is .None
+    let _ = send(mut st, Msg.Type { text: "Travel" }, 2_000i64)
+    let cmds = key(mut st, .Enter, PLAIN)
+    assert cmds[0u64] is .UpdateNoteMeta { id, folder: .Some(name), .. } && id == "d" && name == "Travel"
+    assert st.meta.folder == "Notes"
+    // The shortcut still asks about the open note.
+    let _ = send(mut st, Msg.Run { command: .MoveToFolder }, 2_000i64)
+    let _ = send(mut st, Msg.Type { text: "Travel" }, 2_000i64)
+    assert key(mut st, .Enter, PLAIN)[0u64] is .SaveNote { .. }
+    assert st.meta.folder == "Travel"
+}
+
+test "an open menu keeps the keyboard, and Escape or a shortcut closes it" {
+    let st = six_notes()
+    st.focus = .Editor
+    ask(mut st, "b")
+    let _ = send(mut st, Msg.Type { text: "x" }, 2_000i64)
+    let _ = key(mut st, .Backspace, PLAIN)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.rope.to_string() == "# mango" && st.context_menu is .Some
+    let _ = key(mut st, .Escape, PLAIN)
+    assert st.context_menu is .None && st.focus is .Editor
+    let _ = send(mut st, Msg.ToggleSortMenu, 2_000i64)
+    assert st.sort_menu
+    let _ = key(mut st, .Escape, PLAIN)
+    assert !st.sort_menu && st.focus is .Editor
+    ask(mut st, "b")
+    let _ = key(mut st, ch(107u32), CMD)
+    assert st.context_menu is .None && st.overlay is .CommandPalette
+    // Opening one menu closes the other, and a menu goes with its note.
+    let _ = key(mut st, .Escape, PLAIN)
+    let _ = send(mut st, Msg.ToggleSortMenu, 2_000i64)
+    ask(mut st, "b")
+    assert !st.sort_menu && st.context_menu is .Some
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes: [st.meta.clone()], folders: [], tags: [] }, 2_000i64)
+    assert st.context_menu is .None
+}
+
+test "the card menu stays inside the window and scrolls a long list of folders" {
+    let st = six_notes()
+    let folders: Vec<bloodnote.storage.FolderCount> = []
+    for i in 0u64..40u64 { folders.push(bloodnote.storage.FolderCount { name: "F${i}", count: 1u64 }) }
+    st.folders = folders
+    for size in [(760.0f32, 480.0f32), (760.0f32, 260.0f32), (1_728.0f32, 1_117.0f32)] {
+        let _ = send(mut st, Msg.Resize { w: size.0, h: size.1 }, 2_000i64)
+        for at in [(0.0f32, 0.0f32), (size.0 - 1.0, size.1 - 1.0), (300.0f32, size.1 - 1.0)] {
+            let _ = send(mut st, Msg.OpenCardMenu { id: "b", x: at.0, y: at.1 }, 2_000i64)
+            for _i in 0u64..2u64 {
+                let .Some(r) = menu_rect(st) else { assert false; return }
+                assert r.x >= MENU_MARGIN && r.y >= MENU_MARGIN && r.x + r.w <= size.0 - MENU_MARGIN && r.y + r.h <= size.1 - MENU_MARGIN
+                let _ = send(mut st, Msg.PickMenu { row: .Folders }, 2_000i64)
+            }
+        }
+    }
+    let _ = send(mut st, Msg.PickMenu { row: .Folders }, 2_000i64)
+    assert menu_rows(st)[2u64] == MenuRow.Folder { name: "F0" }
+    let _ = send(mut st, Msg.ScrollMenu { dy: MENU_ROW_H * 3.0 }, 2_000i64)
+    assert menu_rows(st)[2u64] == MenuRow.Folder { name: "F3" }
+    let _ = send(mut st, Msg.ScrollMenu { dy: 90_000.0 }, 2_000i64)
+    let rows = menu_rows(st)
+    assert rows[rows.len() - 5u64] == MenuRow.Folder { name: "F39" } && rows[rows.len() - 4u64] == MenuRow.NewFolder
+}
+
+test "long names are cut between characters" {
+    assert short_label("Café", 4u64) == "Café"
+    assert short_label("Cafe\u{301} noir", 4u64) == "Cafe\u{301}…"
+    assert short_label("one two", 4u64) == "one…"
+    assert short_label("", 4u64) == ""
+}
+
+// --- Changes on their way to disk ------------------------------------------------------------
+
+test "a change made from the list survives a note load and a library already on their way" {
+    let st = six_notes()
+    let before = st.notes.clone()
+    let _ = send(mut st, Msg.SelectNote { id: "b" }, 2_000i64)
+    ask(mut st, "b")
+    let _ = send(mut st, Msg.PickMenu { row: .Pin }, 2_000i64)
+    assert st.meta_edits.len() == 1u64
+    // Both were read before the pin reached the file.
+    let _ = reduce_event(mut st, WorkerEvent.Library { notes: before.clone(), folders: [], tags: [] }, 2_001i64)
+    assert st.notes[1u64].pinned
+    let rope = bloodnote.rope.Rope.from_str("# Banana")
+    let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+    let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: before[1u64].clone(), rope, outline, words: 1u64 }, 2_002i64)
+    assert st.meta.id == "b" && st.meta.pinned && st.notes[1u64].pinned
+    let _ = reduce_event(mut st, WorkerEvent.NoteMetaUpdated { id: "b", problem: .None }, 2_003i64)
+    assert st.meta_edits.len() == 0u64 && st.meta.pinned
+}
+
+test "each confirmation settles one change, and a refused one is reported" {
+    let st = six_notes()
+    for name in ["Notes", "Travel"] {
+        ask(mut st, "b")
+        let _ = send(mut st, Msg.PickMenu { row: .Folder { name: name.clone() } }, 2_000i64)
+    }
+    assert st.meta_edits.len() == 2u64
+    let _ = reduce_event(mut st, WorkerEvent.NoteMetaUpdated { id: "b", problem: .None }, 2_001i64)
+    assert st.meta_edits.len() == 1u64 && st.meta_edits[0u64].folder == .Some("Travel")
+    let cmds = reduce_event(mut st, WorkerEvent.NoteMetaUpdated { id: "b", problem: .Some("The file is missing.") }, 2_002i64)
+    assert cmds.len() == 0u64 && st.meta_edits.len() == 0u64
+    assert st.toast == "Could not update that note. The file is missing."
+}
+
+/// Header and text of a note in "/v", or an empty id when there is no such file.
+priv fn read_back(id: str) -> (bloodnote.types.NoteMeta, str) needs { std.sys.Fs } {
+    try {
+        let (meta, rope) = bloodnote.storage.load_note_rope(bloodnote.storage.note_path_for("/v", id))?
+        (meta, rope.to_string())
+    } catch { _ => (blank_meta("", 0i64), "") }
+}
+
+test "the worker changes a closed note's header and leaves its text alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        let w = Worker.new("/v")
+        w.push(WorkerCmd.Start)
+        let _ = w.serve(slot)
+        let text = "# Quill\n\nfeather and ink\n"
+        let meta = blank_meta("q", 5i64)
+        meta.tags = ["old"]
+        w.push(WorkerCmd.SaveNote { meta, rope: bloodnote.rope.Rope.from_str(text), revision: 1u64, refresh: true })
+        let _ = w.serve(slot)
+
+        w.push(WorkerCmd.UpdateNoteMeta { id: "q", path: "", folder: .Some("Work"), pinned: .None })
+        let moved = w.serve(slot)
+        assert moved[0u64] is .Library { notes, folders, .. } && notes[0u64].folder == "Work" && folders.len() == 1u64 && folders[0u64].name == "Work" && folders[0u64].count == 1u64
+        assert moved[moved.len() - 1u64] is .NoteMetaUpdated { id, problem: .None } && id == "q"
+        w.push(WorkerCmd.UpdateNoteMeta { id: "q", path: "/v/notes/q.md", folder: .None, pinned: .Some(true), tags: .Some(["new"]) })
+        let _ = w.serve(slot)
+
+        // On disk: each change kept the ones before it, and every byte of the text.
+        let (on_disk, body) = read_back("q")
+        assert on_disk.folder == "Work" && on_disk.pinned && on_disk.tags == ["new"] && on_disk.title == "Quill" && on_disk.created_at == 5i64
+        assert body == text
+        let indexed: Option<bloodnote.types.NoteMeta> = try { bloodnote.storage.get_note_meta("q")? } catch { _ => .None }
+        assert indexed is .Some(m) && m.folder == "Work" && m.pinned
+        w.push(WorkerCmd.Search { gen: 1u64, query: "feather", now_ms: 6i64 })
+        assert w.serve(slot)[0u64] is .SearchDone { hits, .. } && hits.len() == 1u64
+
+        // A missing file is reported, and the list is sent again as it really is.
+        w.push(WorkerCmd.UpdateNoteMeta { id: "gone", path: "", folder: .Some("Work"), pinned: .None })
+        let lost = w.serve(slot)
+        assert lost[0u64] is .NoteMetaUpdated { problem: .Some(_), .. } && lost[1u64] is .Library { .. }
+        assert read_back("gone").0.id == ""
+
+        // Text still waiting for a retry is newer than the file, so that is what gets written.
+        w.unsaved.push(WorkerCmd.SaveNote { meta: on_disk, rope: bloodnote.rope.Rope.from_str("# Quill\n\nnewer"), revision: 2u64, refresh: false })
+        w.push(WorkerCmd.UpdateNoteMeta { id: "q", path: "", folder: .Some("Home"), pinned: .None })
+        let _ = w.serve(slot)
+        assert w.unsaved.len() == 0u64
+        let (last, newer) = read_back("q")
+        assert last.folder == "Home" && last.pinned && newer == "# Quill\n\nnewer"
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+test "the queue keeps every header change, in order with saves" {
+    let w = Worker.new("/v")
+    let rope = bloodnote.rope.Rope.from_str("x")
+    w.push(WorkerCmd.SaveNote { meta: blank_meta("a", 0i64), rope, revision: 1u64, refresh: false })
+    w.push(WorkerCmd.UpdateNoteMeta { id: "a", path: "", folder: .Some("One"), pinned: .None })
+    w.push(WorkerCmd.UpdateNoteMeta { id: "a", path: "", folder: .None, pinned: .Some(true) })
+    w.push(WorkerCmd.OpenNote { id: "a", path: "" })
+    assert w.queue.len() == 4u64
+    assert w.queue[0u64] is .SaveNote { .. } && w.queue[1u64] is .UpdateNoteMeta { folder: .Some(_), .. } && w.queue[2u64] is .UpdateNoteMeta { pinned: .Some(true), .. }
+}
+
+// --- Cards and menus through the drawn window --------------------------------------------------
+
+/// The middle of card `i`, in window points.
+priv fn card_mid(st: AppState, i: u64) -> (f32, f32) {
+    (RAIL_W + LIST_W / 2.0, TOOLBAR_H + 1.0 + (i.to_f64() * NOTE_ROW_H - st.list_scroll + 8.0 + NOTE_ROW_H / 2.0).to_f32())
+}
+
+/// The middle of the context menu's row `i`.
+priv fn menu_mid(st: AppState, i: u64) -> (f32, f32) {
+    let .Some(r) = menu_rect(st) else { return (0.0, 0.0) }
+    let y = r.y + MENU_PAD
+    let rows = menu_rows(st)
+    for k in 0u64..i { y = y + (if rows[k] is .Rule { MENU_RULE_H } else { MENU_ROW_H }) }
+    (r.x + r.w / 2.0, y + MENU_ROW_H / 2.0)
+}
+
+priv fn click(mut scene: ui.Scene<Msg>, mut app: App, mut shell: ui.FakeShell, at: (f32, f32)) needs { TextMeasure } {
+    drive(mut scene, mut app, mut shell, .Down { x: at.0, y: at.1 })
+    drive(mut scene, mut app, mut shell, .Up { x: at.0, y: at.1 })
+}
+
+/// A press and release as the window sends them, with a button and modifiers.
+priv fn press(mut scene: ui.Scene<Msg>, mut app: App, mut shell: ui.FakeShell, sh: ui.Window, at: (f32, f32), bits: u32) needs { TextMeasure, ui.WindowHost } {
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: bits, a: (at.0 * 16.0).to_i32(), b: (at.1 * 16.0).to_i32(), t_ns: 1_000_000u64 }
+        assert sh.route_event_with(ev, mut scene, mut app, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, 2_000i64))
+        let _ = prepare_frame(mut app.st)
+        scene.invalidate()
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+    }
+}
+
+priv const RIGHT_BUTTON: u32 = 65_536u32
+priv const CTRL_KEY: u32 = 8u32
+
+test "rail rows are exactly where drops are looked for" {
+    provide { GridMeasure } {
+        for scroll in [0.0f64, 47.0, 400.0] {
+            let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+            let folders: Vec<bloodnote.storage.FolderCount> = []
+            for i in 0u64..40u64 { folders.push(bloodnote.storage.FolderCount { name: "F${i}", count: 1u64 }) }
+            app.st.folders = folders
+            app.st.rail_scroll = scroll
+            let _ = prepare_frame(mut app.st)
+            let shell = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+            // A click near the top and the bottom of every visible row shows the scope a drop there would find.
+            let tried: u64 = 0u64
+            for i in 0u64..rail_len(app.st) {
+                for part in [2.0f32, 26.0] {
+                    let y = RAIL_TOP + (rail_row_top(app.st, i) - scroll).to_f32() + part
+                    if rail_row_at(app.st, 100.0, y) != .Some(i) { continue }
+                    click(mut scene, mut app, mut shell, (100.0, y))
+                    if app.st.scope != rail_scope(app.st, i) { assert y >= app.st.win_h - UTILITY_H - 1.0; continue }
+                    tried += 1u64
+                }
+            }
+            assert tried > 30u64
+            scene.close()
+        }
+    }
+}
+
+test "a card is clicked, or dragged across the columns onto a folder and onto Pinned" {
+    provide { GridMeasure } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+
+        // Shown: e a b f c d. Take "d", the last, for a walk that ends on Work.
+        let (cx, cy) = card_mid(app.st, 5u64)
+        drive(mut scene, mut app, mut shell, .Down { x: cx, y: cy })
+        assert app.st.card_drag is .Some(d) && d.note_id == "d" && (d.start_x - cx).abs() < 0.01 && (d.start_y - cy).abs() < 0.01
+        drive(mut scene, mut app, mut shell, .Move { x: cx - 3.0, y: cy })
+        assert app.st.card_drag is .Some(d) && !d.active
+        // Over the page, then over All notes, then over Work: the pointer stays ours all the way.
+        drive(mut scene, mut app, mut shell, .Move { x: 900.0, y: 300.0 })
+        assert app.st.card_drag is .Some(d) && d.active && d.cur_x == 900.0 && app.st.drop_target is .None
+        let (ax, ay) = rail_mid(app.st, 0u64)
+        drive(mut scene, mut app, mut shell, .Move { x: ax, y: ay })
+        assert app.st.drop_target is .None
+        let (wx, wy) = rail_mid(app.st, 3u64)
+        drive(mut scene, mut app, mut shell, .Move { x: wx, y: wy })
+        assert app.st.drop_target == .Some(Scope.Folder { name: "Work" })
+        drive(mut scene, mut app, mut shell, .Up { x: wx, y: wy })
+        assert app.st.notes[3u64].folder == "Work" && app.st.scope is .All && app.st.opening == ""
+        assert app.outbox.len() == 1u64 && app.outbox[0u64] is .UpdateNoteMeta { .. }
+
+        let at = card_mid(app.st, 3u64)
+        let held = app.st.notes[app.st.shown[3u64]].id.clone()
+        let (px, py) = rail_mid(app.st, 1u64)
+        drive(mut scene, mut app, mut shell, .Down { x: at.0, y: at.1 })
+        drive(mut scene, mut app, mut shell, .Move { x: px, y: py })
+        assert app.st.drop_target == .Some(Scope.Pinned)
+        drive(mut scene, mut app, mut shell, .Up { x: px, y: py })
+        assert app.st.pinned_count == 2u64
+        assert app.outbox.len() == 2u64 && app.outbox[1u64] is .UpdateNoteMeta { id, .. } && id == held
+
+        // A plain click opens the note once and only once.
+        let last = app.st.shown.len() - 1u64
+        let id = app.st.notes[app.st.shown[last]].id.clone()
+        click(mut scene, mut app, mut shell, card_mid(app.st, last))
+        assert app.st.opening == id && app.outbox.len() == 3u64 && app.outbox[2u64] is .OpenNote { .. }
+        // Losing the window mid drag lets go.
+        drive(mut scene, mut app, mut shell, .Down { x: at.0, y: at.1 })
+        drive(mut scene, mut app, mut shell, .Move { x: 900.0, y: 300.0 })
+        drive(mut scene, mut app, mut shell, .Cancel)
+        assert app.st.card_drag is .None
+        scene.close()
+    }
+}
+
+test "the sort control opens its menu, picks an order and closes on a press outside" {
+    provide { GridMeasure } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let pill: (f32, f32) = (RAIL_W + 40.0, 35.0)
+        for i in 0u64..NOTE_SORTS.len {
+            click(mut scene, mut app, mut shell, pill)
+            assert app.st.sort_menu
+            let r = sort_menu_rect(app.st)
+            click(mut scene, mut app, mut shell, (r.x + 40.0, r.y + MENU_PAD + MENU_ROW_H * (i.to_f32() + 0.5)))
+            assert !app.st.sort_menu && app.st.sort == NOTE_SORTS[i]
+        }
+        click(mut scene, mut app, mut shell, pill)
+        // On a card: the menu closes and the card is not opened.
+        click(mut scene, mut app, mut shell, card_mid(app.st, 4u64))
+        assert !app.st.sort_menu && app.st.opening == "" && app.outbox.len() == 0u64
+        // Pressing the control again also closes it.
+        click(mut scene, mut app, mut shell, pill)
+        click(mut scene, mut app, mut shell, pill)
+        assert !app.st.sort_menu
+        scene.close()
+    }
+}
+
+test "a right click or a Control click opens the card menu, and its rows work" {
+    provide { GridMeasure, ui.WindowHost } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+
+        // Shown: e a b f c d.
+        press(mut scene, mut app, mut shell, sh, card_mid(app.st, 2u64), RIGHT_BUTTON)
+        assert app.st.context_menu is .Some(m) && m.note_id == "b"
+        assert app.st.card_drag is .None && app.st.opening == ""
+        // Two clicks file it: Move to folder, then the folder.
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 1u64))
+        assert app.st.context_menu is .Some(m) && m.show_folders
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 2u64))
+        assert app.st.context_menu is .None && app.st.notes[1u64].folder == "Notes"
+        assert app.outbox.len() == 1u64 && app.outbox[0u64] is .UpdateNoteMeta { .. }
+
+        press(mut scene, mut app, mut shell, sh, card_mid(app.st, 5u64), CTRL_KEY)
+        let .Some(m) = app.st.context_menu else { assert false; return }
+        let id = m.note_id.clone()
+        // The padding of the menu is part of it; the page behind is not, and only closes it.
+        let .Some(r) = menu_rect(app.st) else { assert false; return }
+        click(mut scene, mut app, mut shell, (r.x + 2.0, r.y + 2.0))
+        assert app.st.context_menu is .Some
+        let caret = app.st.selection.caret
+        click(mut scene, mut app, mut shell, (1_100.0, 600.0))
+        assert app.st.context_menu is .None && app.st.selection.caret == caret && app.st.opening == ""
+
+        press(mut scene, mut app, mut shell, sh, card_mid(app.st, 5u64), RIGHT_BUTTON)
+        drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.st.context_menu is .None
+
+        press(mut scene, mut app, mut shell, sh, card_mid(app.st, 5u64), RIGHT_BUTTON)
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 4u64))
+        assert note_index(app.st, id) is .None && app.st.is_open && app.st.meta.id == "a"
+        assert app.outbox.len() == 2u64 && app.outbox[1u64] is .DeleteNote { .. }
+        scene.close()
+    }
+}

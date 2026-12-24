@@ -1,0 +1,40 @@
+namespace bloodnote.effects
+
+// Capability contract helpers for BloodNote.
+// All I/O, time, concurrency, and SQLite indexing MUST flow through explicit
+// `needs { ... }` declarations. Only `bloodnote.main` and `*_tests.blood`
+// may bind concrete layers with `provide { ... }`.
+
+/// Returns current monotonic time in nanoseconds via `std.sys.Clock`.
+pub fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// Returns current monotonic time in milliseconds via `std.sys.Clock`.
+pub fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Returns current UTC wall-clock timestamp in Unix milliseconds via `std.sys.Clock`.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Formats an `std.sys.IoError` into a `bloodnote.types.NoteError.IoFailed`.
+pub fn io_err(err: std.sys.IoError) -> bloodnote.types.NoteError {
+    let kind_name = match err.kind {
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .Exists => "exists",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .Invalid => "invalid",
+        .NotEmpty => "not_empty",
+        .TimedOut => "timed_out",
+        .BrokenPipe => "broken_pipe",
+        .UnexpectedEof => "unexpected_eof",
+        .WouldBlock => "would_block",
+        .Other { code } => "os_error_$code",
+    }
+    bloodnote.types.NoteError.IoFailed { path: err.path.clone(), detail: kind_name }
+}

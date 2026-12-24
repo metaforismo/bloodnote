@@ -1,0 +1,288 @@
+/// BloodNote design system: colour, type and measure.
+///
+/// Light is an ivory page set between cool neutral rails. Dark is charcoal with warm off-white
+/// ink. Crimson is the ink the app writes in (accent, caret, margin rule); amber marks what you
+/// have found or selected. Nothing else is coloured.
+namespace bloodnote.ui
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+pub fn ThemeMode.toggled(m: ThemeMode) -> ThemeMode {
+    match m {
+        .Light => ThemeMode.Dark,
+        .Dark => ThemeMode.Light,
+    }
+}
+
+/// The `pkg/ui` base theme a mode sits on.
+pub fn ThemeMode.base(m: ThemeMode) -> ui.tokens.Theme {
+    match m {
+        .Light => ui.tokens.Theme.Light,
+        .Dark => ui.tokens.Theme.Dark,
+    }
+}
+
+/// Every colour the interface may use.
+@derive(Copy)
+pub struct Palette {
+    /// Editor page.
+    pub paper: ui.Color,
+    /// Folders and tags rail.
+    pub rail: ui.Color,
+    /// Note list and outline.
+    pub list: ui.Color,
+    /// Floating sheets, find bar.
+    pub raised: ui.Color,
+    /// Text fields inside sheets and rails.
+    pub well: ui.Color,
+    /// Primary text.
+    pub ink: ui.Color,
+    /// Secondary text.
+    pub ink_soft: ui.Color,
+    /// Captions, counts, Markdown syntax marks.
+    pub ink_faint: ui.Color,
+    /// One point rules between surfaces.
+    pub hairline: ui.Color,
+    /// Row hover.
+    pub hover: ui.Color,
+    /// Row pressed or quietly selected.
+    pub pressed: ui.Color,
+    /// Crimson ink.
+    pub accent: ui.Color,
+    /// Text on a crimson fill.
+    pub on_accent: ui.Color,
+    /// Crimson wash behind the selected row.
+    pub accent_wash: ui.Color,
+    /// The margin rule beside the prose column.
+    pub margin_rule: ui.Color,
+    /// Amber for pins and unsaved work.
+    pub amber: ui.Color,
+    /// Amber dark or light enough to read as text.
+    pub amber_text: ui.Color,
+    /// Text selection.
+    pub selection: ui.Color,
+    /// Every search match.
+    pub found: ui.Color,
+    /// The current search match.
+    pub found_active: ui.Color,
+    /// Text drawn over `found_active`.
+    pub on_found_active: ui.Color,
+    /// Code surfaces.
+    pub code: ui.Color,
+    /// Inline code and code block text.
+    pub code_ink: ui.Color,
+    /// Saved and ready.
+    pub good: ui.Color,
+    /// Dimmed page behind a sheet.
+    pub scrim: ui.Color,
+    /// Shadow strength under sheets.
+    pub shadow: f32,
+}
+
+/// Translucent values look strong on paper and weak here in dark: the window blends in linear
+/// light, where a little pale ink over charcoal goes a long way.
+pub fn palette(mode: ThemeMode) -> Palette {
+    match mode {
+        .Light => Palette {
+            paper: hex(0xFCFAF4u32),
+            rail: hex(0xE8EAEDu32),
+            list: hex(0xF4F5F6u32),
+            raised: hex(0xFFFEFBu32),
+            well: hex(0xEFEFEEu32),
+            ink: hex(0x25221Eu32),
+            ink_soft: hex(0x5C5852u32),
+            ink_faint: hex(0x6F6B64u32),
+            hairline: ui.Color.from_rgb(0x25221Eu32, 0.12),
+            hover: ui.Color.from_rgb(0x25221Eu32, 0.05),
+            pressed: ui.Color.from_rgb(0x25221Eu32, 0.09),
+            accent: hex(0xA81F3Bu32),
+            on_accent: hex(0xFFF9EEu32),
+            accent_wash: ui.Color.from_rgb(0xA81F3Bu32, 0.10),
+            margin_rule: ui.Color.from_rgb(0xA81F3Bu32, 0.22),
+            amber: hex(0xD98A1Cu32),
+            amber_text: hex(0x865206u32),
+            selection: ui.Color.from_rgb(0xE9A93Au32, 0.34),
+            found: ui.Color.from_rgb(0xF2B441u32, 0.42),
+            found_active: hex(0xF0A22Eu32),
+            on_found_active: hex(0x25221Eu32),
+            code: hex(0xF2EEE4u32),
+            code_ink: hex(0x4A2B33u32),
+            good: hex(0x3F7A56u32),
+            scrim: ui.Color.from_rgb(0x2A2724u32, 0.22),
+            shadow: 0.22,
+        },
+        .Dark => Palette {
+            paper: hex(0x1C1D1Fu32),
+            rail: hex(0x26272Bu32),
+            list: hex(0x212226u32),
+            raised: hex(0x2C2D32u32),
+            well: hex(0x37383Eu32),
+            ink: hex(0xEDE6D9u32),
+            ink_soft: hex(0xB9B3A8u32),
+            ink_faint: hex(0x9E998Fu32),
+            hairline: ui.Color.from_rgb(0xEDE6D9u32, 0.042),
+            hover: ui.Color.from_rgb(0xEDE6D9u32, 0.018),
+            pressed: ui.Color.from_rgb(0xEDE6D9u32, 0.036),
+            accent: hex(0xF08A85u32),
+            on_accent: hex(0x2A1216u32),
+            accent_wash: ui.Color.from_rgb(0xF08A85u32, 0.065),
+            margin_rule: ui.Color.from_rgb(0xF08A85u32, 0.11),
+            amber: hex(0xE3AE5Bu32),
+            amber_text: hex(0xE3AE5Bu32),
+            selection: ui.Color.from_rgb(0xE3AE5Bu32, 0.14),
+            found: ui.Color.from_rgb(0xE3AE5Bu32, 0.17),
+            found_active: hex(0xEDB04Bu32),
+            on_found_active: hex(0x25221Eu32),
+            code: hex(0x27282Cu32),
+            code_ink: hex(0xEBC4BEu32),
+            good: hex(0x8FBF9Fu32),
+            scrim: ui.Color.from_rgb(0x0E0F11u32, 0.46),
+            shadow: 0.50,
+        },
+    }
+}
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// WCAG relative luminance contrast of `fg` over an opaque `bg`, from 1 to 21.
+pub fn contrast(fg: ui.Color, bg: ui.Color) -> f64 {
+    let a = luminance(flatten(fg, bg)) + 0.05
+    let b = luminance(bg) + 0.05
+    if a >= b { a / b } else { b / a }
+}
+
+/// `fg` composited over an opaque `bg`, in linear light as the window does it.
+pub fn flatten(fg: ui.Color, bg: ui.Color) -> ui.Color {
+    let k = 1.0 - fg.a
+    ui.Color { r: fg.r * fg.a + bg.r * k, g: fg.g * fg.a + bg.g * k, b: fg.b * fg.a + bg.b * k, a: 1.0 }
+}
+
+priv fn luminance(c: ui.Color) -> f64 {
+    0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64()
+}
+
+// ---------------------------------------------------------------------------
+// Type
+// ---------------------------------------------------------------------------
+
+/// Slots registered with the window at launch (`load_faces`).
+pub const FACE_ITALIC: u8 = 16u8
+pub const FACE_BOLD_ITALIC: u8 = 17u8
+pub const FACE_MONO_BOLD: u8 = 18u8
+
+/// Body copy: size and line height in points.
+pub const BODY_PT: f32 = 16.0
+pub const BODY_LINE: f64 = 26.0
+pub const CODE_PT: f32 = 13.5
+pub const CODE_LINE: f64 = 21.0
+pub const INLINE_CODE_PT: f32 = 14.0
+
+/// Type size of heading `level` (1 to 6).
+pub fn heading_pt(level: u8) -> f32 {
+    match level {
+        1u8 => 30.0,
+        2u8 => 23.5,
+        3u8 => 19.5,
+        4u8 => 17.0,
+        5u8 => 16.0,
+        _ => 14.5,
+    }
+}
+
+/// Line height of heading `level`.
+pub fn heading_line(level: u8) -> f64 {
+    match level {
+        1u8 => 38.0,
+        2u8 => 31.0,
+        3u8 => 28.0,
+        _ => 27.0,
+    }
+}
+
+/// White space above a heading, which binds it to the text it introduces.
+pub fn heading_space(level: u8) -> f64 {
+    match level {
+        1u8 => 8.0,
+        2u8 => 10.0,
+        3u8 => 6.0,
+        4u8 => 4.0,
+        _ => 2.0,
+    }
+}
+
+pub fn heading_face(level: u8) -> u8 {
+    if level <= 2u8 { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD }
+}
+
+// ---------------------------------------------------------------------------
+// Measure
+// ---------------------------------------------------------------------------
+
+pub const TOOLBAR_H: f32 = 52.0
+/// Room beside the traffic lights when nothing but a toolbar sits under them. They keep to a
+/// 28 point strip at the top left of the window, and leave with it in full screen.
+pub const LIGHTS_W: f32 = 76.0
+/// Room under them at the top of the rail.
+pub const LIGHTS_H: f32 = 36.0
+pub const RAIL_W: f32 = 212.0
+pub const LIST_W: f32 = 296.0
+pub const OUTLINE_W: f32 = 236.0
+/// Longest line of prose: about 72 characters of body text.
+pub const PROSE_W: f32 = 660.0
+/// The same in a very wide window, where 72 characters start to look lost.
+pub const PROSE_WIDE_W: f32 = 760.0
+/// Margin left of the prose that holds the fold chevrons and the rule.
+pub const GUTTER_W: f32 = 44.0
+/// How far in from the right edge a scrollbar takes the pointer. The thumb itself is slimmer.
+pub const SCROLLBAR_W: f32 = 16.0
+pub const PROSE_TOP: f64 = 26.0
+pub const PROSE_BOTTOM: f64 = 160.0
+pub const NOTE_ROW_H: f64 = 92.0
+pub const OUTLINE_ROW_H: f64 = 28.0
+
+/// Width of the prose column in a page `view_w` wide. It holds at `PROSE_W` until the page has
+/// margins to spare, then takes a quarter of what is added, up to `PROSE_WIDE_W`.
+pub fn prose_width(view_w: f32) -> f32 {
+    let wide = PROSE_W + std.num.max<f32>(view_w - 900.0, 0.0) * 0.25
+    let most = std.num.min<f32>(wide, PROSE_WIDE_W)
+    // Whole points, so a resize by a hair does not wrap the page again.
+    std.f32.floor(std.num.max<f32>(std.num.min<f32>(most, view_w - GUTTER_W * 2.0), 160.0))
+}
+
+// ---------------------------------------------------------------------------
+// Style shorthands
+// ---------------------------------------------------------------------------
+
+pub fn ink_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+/// A flat fill with rounded corners.
+pub fn fill_style(bg: ui.Color, radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(bg), radius }
+}
+
+/// A control that is clear until the pointer is over it.
+pub fn ghost_style(p: Palette, radius: f32) -> ui.Style {
+    ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius }
+}
+
+/// A floating sheet.
+pub fn sheet_style(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised),
+        radius: 14.0,
+        border_w: 1.0,
+        border: .Some(p.hairline),
+        shadow_blur: 40.0,
+        shadow_dy: 16.0,
+        shadow_alpha: p.shadow,
+        clip_children: true,
+        overlay: true,
+        blocks_input: false,
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bloodnote"
+    version: "0.1.0"
+    entry: "bloodnote.main"
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    deps: [Dep { name: "fuzzy", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "cache", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "sql", source: .Blood, caps: [.Clock] }, Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

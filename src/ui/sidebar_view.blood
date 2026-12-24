@@ -281,6 +281,7 @@ priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, m: bloodnote.ty
             .Move => if dragging { .Send(Msg.CardMove { x, y }) } else { .Pass },
             .Up { .. } => if dragging { .Send(Msg.CardUp { x, y }) } else { .Take },
             .Cancel => if dragging { .Send(Msg.CardCancel) } else { .Pass },
+            .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
             _ => .Pass,
         }
     })

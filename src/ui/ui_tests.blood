@@ -1908,3 +1908,34 @@ test "a right click or a Control click opens the card menu, and its rows work" {
         scene.close()
     }
 }
+
+test "trackpad wheel over a note card scrolls the note list" {
+    provide { GridMeasure } {
+        let st = AppState.new(.Light, "v", 1_000i64)
+        let notes: Vec<bloodnote.types.NoteMeta> = Vec.new()
+        for i in 0u64..40u64 {
+            let m = blank_meta("n_$i", 1_000i64 + i.to_i64())
+            m.title = "Note $i"
+            notes.push(m)
+        }
+        let _ = reduce_event(mut st, WorkerEvent.Library { notes, folders: [], tags: [] }, 1_000i64)
+        let app = App { st, outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+
+        assert app.st.list_scroll == 0.0
+        let (cx, cy) = card_mid(app.st, 1u64)
+        drive(mut scene, mut app, mut shell, ui.Input.Wheel {
+            x: cx, y: cy, dy: 120.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true,
+        })
+        assert app.st.list_scroll == 120.0
+        drive(mut scene, mut app, mut shell, ui.Input.Wheel {
+            x: cx, y: cy, dy: -40.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true,
+        })
+        assert app.st.list_scroll == 80.0
+        scene.close()
+    }
+}

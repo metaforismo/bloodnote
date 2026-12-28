@@ -2,6 +2,48 @@
 /// Overlays, the find bar and the palette prompts all edit through it.
 namespace bloodnote.ui
 
+// ---------------------------------------------------------------------------
+// Safe text positions
+// ---------------------------------------------------------------------------
+//
+// A `str` slice off a character boundary, or past the end, stops the program. Offsets here come
+// from searches, saved results and earlier versions of a text, so every slice goes through these.
+
+/// The character boundary at or before `at`, never past the end.
+pub fn clamp_char_boundary_down(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let b = at
+    while b > 0u64 && is_continuation(s.byte(b)) { b -= 1u64 }
+    b
+}
+
+/// The character boundary at or after `at`, never past the end.
+pub fn clamp_char_boundary_up(s: str, at: u64) -> u64 {
+    let b = at
+    while b < s.len() && is_continuation(s.byte(b)) { b += 1u64 }
+    if b > s.len() { s.len() } else { b }
+}
+
+/// `s[start..end]` for any two numbers. Both ends move down to a character boundary, so slices
+/// that meet at one offset still meet, and a range that is reversed or past the end is empty.
+pub fn safe_slice(s: str, start: u64, end: u64) -> view str {
+    let b = clamp_char_boundary_down(s, end)
+    let a = clamp_char_boundary_down(s, start)
+    s[(if a < b { a } else { b })..b]
+}
+
+/// One grapheme to the right of `at`, or the end.
+pub fn next_stop(s: str, at: u64) -> u64 {
+    let b = clamp_char_boundary_down(s, at)
+    if b >= s.len() { s.len() } else { s.next_grapheme(b) }
+}
+
+/// One grapheme to the left of `at`, or the start.
+pub fn prev_stop(s: str, at: u64) -> u64 {
+    let b = clamp_char_boundary_down(s, at)
+    if b == 0u64 { 0u64 } else { s.prev_grapheme(b) }
+}
+
 pub struct LineInput {
     pub text: str,
     pub caret: u64,
@@ -22,29 +64,32 @@ pub fn LineInput.set(mut f: LineInput, text: str) {
 
 pub fn LineInput.clear(mut f: LineInput) { f.set("") }
 
+/// The selection in order, always on character boundaries inside the text.
 pub fn LineInput.range(f: LineInput) -> (u64, u64) {
-    if f.caret < f.anchor { (f.caret, f.anchor) } else { (f.anchor, f.caret) }
+    let (a, b) = (clamp_char_boundary_down(f.text, f.anchor), clamp_char_boundary_down(f.text, f.caret))
+    if b < a { (b, a) } else { (a, b) }
 }
 
 pub fn LineInput.selected(f: LineInput) -> str {
     let (a, b) = f.range()
-    f.text[a..b].clone()
+    safe_slice(f.text, a, b).to_owned()
 }
 
-/// Types `text` over the selection. Line breaks become spaces.
-pub fn LineInput.insert(mut f: LineInput, text: str) {
+/// Types `text` over the selection. Each line break, however it is written, becomes one space.
+pub fn LineInput.insert(mut f: LineInput, raw: str) {
+    let text = clean_text(raw)
     let (a, b) = f.range()
-    let out = f.text[0u64..a].clone()
+    let out = safe_slice(f.text, 0u64, a).to_owned()
     for i in 0u64..text.len() {
-        if text.byte(i) == 10u8 || text.byte(i) == 13u8 || text.byte(i) == 9u8 { out.push(" ") }
+        if text.byte(i) == 10u8 || text.byte(i) == 9u8 { out.push(" ") }
         else if !is_continuation(text.byte(i)) {
             let e = i + 1u64
             while e < text.len() && is_continuation(text.byte(e)) { e += 1u64 }
-            out.push(text[i..e])
+            out.push(safe_slice(text, i, e))
         }
     }
     let at = out.len()
-    out.push(f.text[b..f.text.len()])
+    out.push(safe_slice(f.text, b, f.text.len()))
     f.text = out
     f.caret = at
     f.anchor = at
@@ -55,9 +100,10 @@ pub fn LineInput.insert(mut f: LineInput, text: str) {
 pub fn LineInput.move_caret(mut f: LineInput, motion: Motion, extend: bool) {
     let (a, b) = f.range()
     let n = f.text.len()
+    f.anchor = clamp_char_boundary_down(f.text, f.anchor)
     let to = match motion {
-        .Left => if !extend && a != b { a } else if f.caret > 0u64 { f.text.prev_grapheme(f.caret) } else { 0u64 },
-        .Right => if !extend && a != b { b } else if f.caret < n { f.text.next_grapheme(f.caret) } else { n },
+        .Left => if !extend && a != b { a } else { prev_stop(f.text, f.caret) },
+        .Right => if !extend && a != b { b } else { next_stop(f.text, f.caret) },
         .WordLeft => word_left(f.text, f.caret),
         .WordRight => word_right(f.text, f.caret),
         .LineStart | .DocStart | .Up | .PageUp => 0u64,
@@ -71,10 +117,9 @@ pub fn LineInput.move_caret(mut f: LineInput, motion: Motion, extend: bool) {
 pub fn LineInput.erase(mut f: LineInput, erase: Erase) {
     let (a, b) = f.range()
     if a == b {
-        let n = f.text.len()
         f.anchor = match erase {
-            .Back => if f.caret > 0u64 { f.text.prev_grapheme(f.caret) } else { 0u64 },
-            .Forward => if f.caret < n { f.text.next_grapheme(f.caret) } else { n },
+            .Back => prev_stop(f.text, f.caret),
+            .Forward => next_stop(f.text, f.caret),
             .WordBack => word_left(f.text, f.caret),
             .WordForward => word_right(f.text, f.caret),
             .LineBack => 0u64,
@@ -94,28 +139,79 @@ pub enum Motion { Left, Right, Up, Down, WordLeft, WordRight, LineStart, LineEnd
 @derive(Copy, Eq, Show, Hash)
 pub enum Erase { Back, Forward, WordBack, WordForward, LineBack }
 
-/// Letters, digits, underscore and everything outside ASCII form words.
-pub fn is_word(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+priv fn within(c: u32, lo: u32, hi: u32) -> bool { c >= lo && c <= hi }
+
+/// Whether the code point `c` is part of a word: letters of any script, digits and underscore.
+/// Outside ASCII everything is, except the spaces, punctuation, symbols and emoji listed here.
+pub fn is_word(c: u32) -> bool {
+    if c < 0x80u32 { return within(c, 48u32, 57u32) || within(c, 65u32, 90u32) || within(c, 97u32, 122u32) || c == 95u32 }
+    if c < 0xC0u32 {
+        // C1 controls, no-break space, Latin-1 marks and soft hyphen. What is left is the ordinals
+        // of "1ª" and "2º", the micro sign, superscript digits and fractions.
+        return c == 0xAAu32 || c == 0xB2u32 || c == 0xB3u32 || c == 0xB5u32 || c == 0xB9u32 || c == 0xBAu32 || within(c, 0xBCu32, 0xBEu32)
+    }
+    // Accented Latin, the common case, has two symbols in it: × and ÷.
+    if c < 0x1680u32 { return c != 0xD7u32 && c != 0xF7u32 }
+    let mark = c == 0x1680u32
+        || within(c, 0x2000u32, 0x206Fu32)   // spaces, dashes, curly quotes, line separators, bidi marks
+        || within(c, 0x20A0u32, 0x20CFu32)   // currency
+        || within(c, 0x2190u32, 0x2BFFu32)   // arrows, mathematics, box drawing, shapes, dingbats
+        || within(c, 0x2E00u32, 0x2E7Fu32)   // more punctuation
+        || (within(c, 0x3000u32, 0x3020u32) && !within(c, 0x3005u32, 0x3007u32)) || c == 0x3030u32 || c == 0x30FBu32
+        || within(c, 0xE000u32, 0xF8FFu32)   // private use, such as the Apple logo
+        || within(c, 0xFE00u32, 0xFE1Fu32) || within(c, 0xFE30u32, 0xFE6Fu32) || c == 0xFEFFu32
+        || within(c, 0xFF01u32, 0xFF0Fu32) || within(c, 0xFF1Au32, 0xFF20u32) || within(c, 0xFF3Bu32, 0xFF3Eu32)
+        || c == 0xFF40u32 || within(c, 0xFF5Bu32, 0xFF65u32) || within(c, 0xFFE0u32, 0xFFFFu32)
+        || within(c, 0x1F000u32, 0x1FBFFu32) // emoji and pictographs
+        || c >= 0xE0000u32
+    !mark
 }
 
+/// Whether the character starting at byte `at` is part of a word. An accent typed as its own code
+/// point, or an emoji's modifiers, go with the character they follow.
+priv fn word_at_byte(s: str, at: u64) -> bool { at < s.len() && is_word(std.text.decode_char(s, at).c) }
+
+/// The start of the word before `from`, past any spaces and punctuation in between.
 pub fn word_left(s: str, from: u64) -> u64 {
-    let i = from
-    while i > 0u64 && !is_word(s.byte(i - 1u64)) { i -= 1u64 }
-    while i > 0u64 && is_word(s.byte(i - 1u64)) { i -= 1u64 }
+    let i = clamp_char_boundary_down(s, from)
+    while i > 0u64 && !word_at_byte(s, prev_stop(s, i)) { i = prev_stop(s, i) }
+    while i > 0u64 && word_at_byte(s, prev_stop(s, i)) { i = prev_stop(s, i) }
     i
 }
 
+/// The end of the word after `from`, past any spaces and punctuation in between.
 pub fn word_right(s: str, from: u64) -> u64 {
-    let i = from
-    let n = s.len()
-    while i < n && !is_word(s.byte(i)) { i += 1u64 }
-    while i < n && is_word(s.byte(i)) { i += 1u64 }
+    let i = clamp_char_boundary_down(s, from)
+    while i < s.len() && !word_at_byte(s, i) { i = next_stop(s, i) }
+    while i < s.len() && word_at_byte(s, i) { i = next_stop(s, i) }
     i
+}
+
+/// The word touching `at`, for a double click. Empty when there is none.
+pub fn word_around(s: str, at: u64) -> (u64, u64) {
+    let mid = clamp_char_boundary_down(s, at)
+    let (a, b) = (mid, mid)
+    while a > 0u64 && word_at_byte(s, prev_stop(s, a)) { a = prev_stop(s, a) }
+    while b < s.len() && word_at_byte(s, b) { b = next_stop(s, b) }
+    (a, b)
+}
+
+/// How far a wheel event scrolls, or `.None` when it does not. A trackpad also reports the start
+/// and end of each gesture and of its momentum, as events that move nothing.
+pub fn wheel_step(dy: f32, precise: bool) -> Option<f32> {
+    if dy == 0.0 { return .None }
+    .Some(if precise { dy } else { dy * 3.0 })
+}
+
+priv fn same_bytes(a: str, at: u64, b: str, from: u64, n: u64) -> bool {
+    if at + n > a.len() || from + n > b.len() { return false }
+    for i in 0u64..n { if a.byte(at + i) != b.byte(from + i) { return false } }
+    true
 }
 
 /// A fuzzy match of `query` in `text`: a score, higher is better, and the matched spans.
 /// Word starts and unbroken runs score most, so `ntn` finds "New note" before "Unfold sections".
+/// Whole characters are compared, never single bytes, so a span cannot split an accented letter.
 pub fn fuzzy_label(query: str, text: str) -> Option<(i64, Vec<bloodnote.types.HighlightSpan>)> {
     let spans: Vec<bloodnote.types.HighlightSpan> = Vec.new()
     let q = std.text.ascii_lower_str(std.text.trim(query))
@@ -130,30 +226,34 @@ pub fn fuzzy_label(query: str, text: str) -> Option<(i64, Vec<bloodnote.types.Hi
     }
     let score: i64 = 0i64
     let i: u64 = 0u64
+    // Where the previous match ended.
     let last: Option<u64> = .None
-    for k in 0u64..q.len() {
-        let c = q.byte(k)
-        if c == 32u8 { continue }
+    let k: u64 = 0u64
+    while k < q.len() {
+        let from = k
+        k = clamp_char_boundary_up(q, from + 1u64)
+        let size = k - from
+        if q.byte(from) == 32u8 { continue }
         // Prefer the next word start that matches, then any later position.
         let j = i
         let word: Option<u64> = .None
         let any: Option<u64> = .None
         while j < t.len() {
-            if t.byte(j) == c {
+            if same_bytes(t, j, q, from, size) {
                 if any is .None { any = .Some(j) }
-                if j == 0u64 || !is_word(t.byte(j - 1u64)) { word = .Some(j); break }
+                if j == 0u64 || !word_at_byte(t, clamp_char_boundary_down(t, j - 1u64)) { word = .Some(j); break }
             }
             j += 1u64
         }
-        let adjacent = last is .Some(p) && any == .Some(p + 1u64)
+        let adjacent = last is .Some(p) && any == .Some(p)
         let pick = if adjacent { any } else if word is .Some { word } else { any }
         let .Some(at) = pick else { return .None }
         score += if adjacent { 12i64 } else if word == pick { 20i64 } else { 2i64 }
         let n = spans.len()
-        if adjacent && n > 0u64 { spans[n - 1u64].end = at + 1u64 }
-        else { spans.push(bloodnote.types.HighlightSpan { start: at, end: at + 1u64 }) }
-        last = .Some(at)
-        i = at + 1u64
+        if adjacent && n > 0u64 { spans[n - 1u64].end = at + size }
+        else { spans.push(bloodnote.types.HighlightSpan { start: at, end: at + size }) }
+        last = .Some(at + size)
+        i = at + size
     }
     .Some((score - t.len().to_i64() / 4i64, spans))
 }

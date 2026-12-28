@@ -89,11 +89,22 @@ priv fn strip_trailing_cr(line: [u8]) -> [u8] {
     }
 }
 
+priv fn abs_neg_i64(delta: i64) -> u64 {
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    if delta == i64_min {
+        9223372036854775808u64
+    } else {
+        (0i64 - delta).to_u64()
+    }
+}
+
 priv fn shift_u64(val: u64, delta: i64) -> u64 {
     if delta >= 0i64 {
-        val + delta.to_u64()
+        let add = delta.to_u64()
+        let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+        if add > u64_max - val { u64_max } else { val + add }
     } else {
-        let d = (0i64 - delta).to_u64()
+        let d = abs_neg_i64(delta)
         if val >= d { val - d } else { 0u64 }
     }
 }
@@ -744,6 +755,16 @@ pub fn OutlineIndex.update_after_edit(
         return
     }
 
+    let max_i64_u64: u64 = 9_223_372_036_854_775_807u64
+    if clamped_new_end > max_i64_u64
+        || old_end_line > max_i64_u64
+        || new_total_bytes > max_i64_u64
+        || o.total_bytes > max_i64_u64
+    {
+        o = OutlineIndex.from_rope(rope)
+        return
+    }
+
     let delta_lines: i64 = clamped_new_end.to_i64() - old_end_line.to_i64()
     let delta_bytes: i64 = new_total_bytes.to_i64() - o.total_bytes.to_i64()
 
@@ -1069,14 +1090,15 @@ pub fn FoldState.logical_to_visible(f: FoldState, logical_line: u64) -> Option<u
         }
     }
     if lo == k {
-        return .Some(logical_line - f.prefix_hidden[k - 1u64])
+        let total_hidden = f.prefix_hidden[k - 1u64]
+        return .Some(if logical_line >= total_hidden { logical_line - total_hidden } else { 0u64 })
     }
     let r = f.active_ranges[lo]
     if logical_line >= r.start_line {
         return .None
     }
     let prev_hidden = if lo == 0u64 { 0u64 } else { f.prefix_hidden[lo - 1u64] }
-    .Some(logical_line - prev_hidden)
+    .Some(if logical_line >= prev_hidden { logical_line - prev_hidden } else { 0u64 })
 }
 
 /// Shifts collapsed heading positions after an edit at `edit_line` that changed
@@ -1098,10 +1120,10 @@ pub fn FoldState.adjust_after_edit(
             mapped = hl
         } else if delta_lines >= 0i64 {
             keep = true
-            mapped = hl + delta_lines.to_u64()
+            mapped = shift_u64(hl, delta_lines)
         } else {
-            let del = (0i64 - delta_lines).to_u64()
-            if hl > edit_line + del {
+            let del = abs_neg_i64(delta_lines)
+            if hl > edit_line && (hl - edit_line) > del {
                 keep = true
                 mapped = hl - del
             }

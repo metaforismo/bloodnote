@@ -1,0 +1,316 @@
+namespace bloodnote.search
+
+// Regression tests for chunk-boundary UTF-8 safety, smart accent/punctuation folding,
+// exact byte/line/col mapping, and regex hardening in `search_in_note`.
+
+priv fn verify_all_matches_valid(rope: bloodnote.rope.Rope, matches: [bloodnote.types.InNoteMatch]) {
+    let total = rope.byte_len()
+    let i: u64 = 0u64
+    while i < matches.len {
+        let m = matches[i]
+        assert m.byte_start <= m.byte_end
+        assert m.byte_end <= total
+        assert rope.is_char_boundary(m.byte_start)
+        assert rope.is_char_boundary(m.byte_end)
+        let line_res: std.Result<u64, bloodnote.types.NoteError> = try { rope.byte_to_line(m.byte_start)? }
+        match line_res {
+            .Ok(expected_line) => assert m.line == expected_line,
+            .Err(_) => assert false,
+        }
+        let line_start_res: std.Result<u64, bloodnote.types.NoteError> = try { rope.line_to_byte(m.line)? }
+        match line_start_res {
+            .Ok(ls) => assert m.col == m.byte_start - ls,
+            .Err(_) => assert false,
+        }
+        // Slice must succeed without trapping or InvalidUtf8 error
+        let slice_res: std.Result<str, bloodnote.types.NoteError> = try { rope.slice(m.byte_start, m.byte_end)? }
+        assert slice_res is .Ok(_)
+        i += 1u64
+    }
+}
+
+priv fn build_multichunk_utf8_doc() -> str {
+    // > 20 KB document packed with 2-byte (è, à, ò, ù, é, ç, ñ),
+    // 3-byte (’, ‘, “, ”, —, –, €), and 4-byte (❤️, 🚀) UTF-8 chars so
+    // every 3840-byte / 4096-byte Rope leaf boundary lands directly beside multi-byte chars.
+    let out: str = std.text.with_capacity(28_000u64)
+    let unit = "Perché l’intero caffè — così tanta qualità “locale” €12 con ❤️ e 🚀 a città ñ ç è à ò ù!\n"
+    let i: u64 = 0u64
+    while out.len() < 24_000u64 {
+        out.push(unit)
+        i += 1u64
+    }
+    // Add one long unbroken multi-byte run (> 8 KB) with no ASCII spaces or newlines
+    let long_run = "èàòùéçñ—‘’“”€❤️🚀"
+    while out.len() < 34_000u64 {
+        out.push(long_run)
+    }
+    out.push("\n")
+    out
+}
+
+test "in-note search: multi-chunk UTF-8 boundary stress (lengths 1,2,3,5,11,25,64)" {
+    let doc = build_multichunk_utf8_doc()
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 8u64
+
+    // Needles of exact byte lengths 1, 2, 3, 5, 11, 25, 64 (ASCII + multi-byte)
+    let needles: Vec<str> = [
+        "a",                                                              // 1
+        "è",                                                              // 2
+        "—",                                                              // 3
+        "l’i",                                                            // 5 (1+3+1)
+        "caffè — c",                                                      // 11
+        "perché l'intero caffe - ",                                       // 25 (approx; smart folded)
+        "Perché l’intero caffè — così tanta qualità “locale” €12",        // > 60 bytes
+        "🚀",                                                             // 4-byte emoji
+        "❤️",                                                             // emoji + VS16 (6 bytes)
+        "€12",                                                            // 3-byte euro + ASCII
+        "1234567890123456789012345678901234567890123456789012345678901234", // 64 (absent)
+    ]
+
+    let idx: u64 = 0u64
+    while idx < needles.len() {
+        let needle = needles[idx]
+
+        // Case-insensitive literal
+        let res_ci = search_in_note(rope, needle, InNoteOptions.default())?
+        verify_all_matches_valid(rope, res_ci.matches.view_of())
+
+        // Case-sensitive literal
+        let res_cs = search_in_note(
+            rope,
+            needle,
+            InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 100_000u64 },
+        )?
+        verify_all_matches_valid(rope, res_cs.matches.view_of())
+
+        idx += 1u64
+    }
+
+    // Also test regex mode across all multi-byte chunk boundaries
+    let rx_patterns: Vec<str> = [
+        "perché",
+        "l’intero",
+        "—",
+        "€[0-9]+",
+        "🚀",
+        "èàòù",
+        "caff[eéè]",
+    ]
+    let r_idx: u64 = 0u64
+    while r_idx < rx_patterns.len() {
+        let pat = rx_patterns[r_idx]
+        let rx_ci = search_in_note(
+            rope,
+            pat,
+            InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 100_000u64 },
+        )?
+        assert rx_ci.matches.len() > 0u64
+        verify_all_matches_valid(rope, rx_ci.matches.view_of())
+
+        let rx_cs = search_in_note(
+            rope,
+            pat,
+            InNoteOptions { case_sensitive: true, use_regex: true, max_matches: 100_000u64 },
+        )?
+        verify_all_matches_valid(rope, rx_cs.matches.view_of())
+        r_idx += 1u64
+    }
+}
+
+test "in-note search: exact byte slicing around chunk boundary with tail lengths 1..64" {
+    // Place accented & curly chars right across the first leaf boundary (~3840 B)
+    let prefix: str = std.text.with_capacity(4000u64)
+    while prefix.len() < 3837u64 {
+        prefix.push("x")
+    }
+    let marker = "perché l’intero caffè — “prova” ñ ç àèìòù\n"
+    let suffix: str = std.text.with_capacity(4200u64)
+    while suffix.len() < 4200u64 {
+        suffix.push("y")
+    }
+    let doc = std.text.with_capacity(prefix.len() + marker.len() + suffix.len())
+    doc.push(prefix)
+    let marker_start = doc.len()
+    doc.push(marker)
+    doc.push(suffix)
+
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 2u64
+
+    // Smart query with ASCII 'e', straight apostrophe, hyphen, and straight quotes
+    let q = "perche l'intero caffe - \"prova\" n c aeiou"
+    let res = search_in_note(rope, q, InNoteOptions.default())?
+    assert res.matches.len() == 1u64
+    let m = res.matches[0u64]
+    verify_all_matches_valid(rope, res.matches.view_of())
+    assert m.byte_start == marker_start
+    let sliced = rope.slice(m.byte_start, m.byte_end)?
+    assert sliced == "perché l’intero caffè — “prova” ñ ç àèìòù"
+
+    // Reverse: search with accented/curly query against plain ASCII document
+    let plain_doc = "perche l'intero caffe - \"prova\" n c aeiou\n"
+    let plain_rope = bloodnote.rope.Rope.from_str(plain_doc)
+    let res_rev = search_in_note(
+        plain_rope,
+        "PERCHÉ l’intero CAFFÈ — “PROVA” Ñ Ç ÀÈÌÒÙ",
+        InNoteOptions.default(),
+    )?
+    assert res_rev.matches.len() == 1u64
+    let mr = res_rev.matches[0u64]
+    assert plain_rope.slice(mr.byte_start, mr.byte_end)? == "perche l'intero caffe - \"prova\" n c aeiou"
+
+    // Test exact case-sensitive search spanning the chunk boundary directly
+    let res_cs = search_in_note(
+        rope,
+        "xxperché l’intero",
+        InNoteOptions { case_sensitive: true, use_regex: false, max_matches: 10u64 },
+    )?
+    assert res_cs.matches.len() == 1u64
+    let mc = res_cs.matches[0u64]
+    assert rope.slice(mc.byte_start, mc.byte_end)? == "xxperché l’intero"
+}
+
+test "in-note search: smart folding covers all Latin accents and curly punctuation" {
+    let doc = "ÀÁÂÃÄ àáâãä ÈÉÊË èéêë ÌÍÎÏ ìíîï ÒÓÔÕÖ òóôõö ÙÚÛÜ ùúûü Çç Ññ ‘a’ “b” –—\n"
+    let rope = bloodnote.rope.Rope.from_str(doc)
+
+    let pairs: Vec<(str, str)> = [
+        ("aaaaa", "ÀÁÂÃÄ"),
+        ("eeee", "ÈÉÊË"),
+        ("iiii", "ÌÍÎÏ"),
+        ("ooooo", "ÒÓÔÕÖ"),
+        ("uuuu", "ÙÚÛÜ"),
+        ("cc", "Çç"),
+        ("nn", "Ññ"),
+        ("'a'", "‘a’"),
+        ("\"b\"", "“b”"),
+        ("--", "–—"),
+    ]
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (needle, first_expected) = pairs[i]
+        let res = search_in_note(rope, needle, InNoteOptions.default())?
+        assert res.matches.len() >= 1u64
+        verify_all_matches_valid(rope, res.matches.view_of())
+        let s0 = rope.slice(res.matches[0u64].byte_start, res.matches[0u64].byte_end)?
+        assert s0 == first_expected
+        i += 1u64
+    }
+}
+
+test "in-note search: multi-chunk curly apostrophe & accent right on boundary without trap" {
+    // Repeat a 19-byte snippet with multiple curly apostrophes so tail capacity must track characters, not just bytes
+    let doc: str = std.text.with_capacity(12_000u64)
+    let chunk = "l’’’’’i "
+    while doc.len() < 12_000u64 {
+        doc.push(chunk)
+    }
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 3u64
+
+    let res = search_in_note(rope, "l'''''i", InNoteOptions.default())?
+    assert res.matches.len() == doc.len() / chunk.len()
+    verify_all_matches_valid(rope, res.matches.view_of())
+    let first = rope.slice(res.matches[0u64].byte_start, res.matches[0u64].byte_end)?
+    assert first == "l’’’’’i"
+}
+
+test "in-note search: empty doc, empty query, zero max_matches, and giant single-line regex" {
+    let empty = bloodnote.rope.Rope.new()
+    let r1 = search_in_note(empty, "abc", InNoteOptions.default())?
+    assert r1.matches.len() == 0u64 && !r1.truncated
+
+    let doc = bloodnote.rope.Rope.from_str("caffè")
+    let r2 = search_in_note(doc, "", InNoteOptions.default())?
+    assert r2.matches.len() == 0u64
+    let r3 = search_in_note(
+        doc,
+        "a",
+        InNoteOptions { case_sensitive: false, use_regex: false, max_matches: 0u64 },
+    )?
+    assert r3.matches.len() == 0u64
+
+    // Giant single line with no newlines spanning multiple chunks in regex mode
+    let giant: str = std.text.with_capacity(16_000u64)
+    while giant.len() < 15_000u64 {
+        giant.push("parola_è_test_")
+    }
+    let grope = bloodnote.rope.Rope.from_str(giant)
+    assert grope.leaf_count() >= 4u64
+    let gr = search_in_note(
+        grope,
+        "parola_è_test",
+        InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 5000u64 },
+    )?
+    assert gr.matches.len() > 100u64
+    verify_all_matches_valid(grope, gr.matches.view_of())
+}
+
+test "in-note search: malformed, empty-matching, and huge regex patterns never trap or loop" {
+    let doc = "alpha café 🚀\nbeta gamma\n\n"
+    let rope = bloodnote.rope.Rope.from_str(doc)
+
+    // Malformed regexes must return NoteError.RegexFailed cleanly (never trap)
+    let bad_patterns: Vec<str> = [
+        "[",
+        "(",
+        "*",
+        "\\",
+        "[a-z",
+        "(?invalid)",
+        ")(",
+        "+",
+        "{2,1}",
+        "(?P<bad",
+    ]
+    let i: u64 = 0u64
+    while i < bad_patterns.len() {
+        let pat = bad_patterns[i]
+        let res: std.Result<InNoteSearchResult, bloodnote.types.NoteError> = try {
+            search_in_note(
+                rope,
+                pat,
+                InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 100u64 },
+            )?
+        }
+        assert res is .Err(bloodnote.types.NoteError.RegexFailed { .. })
+        i += 1u64
+    }
+
+    // Zero-width / match-all regexes must terminate cleanly and stay bounded by max_matches
+    let zw_patterns: Vec<str> = ["^", "$", ".*", "a*", "(?:)", "\\b"]
+    let j: u64 = 0u64
+    while j < zw_patterns.len() {
+        let pat = zw_patterns[j]
+        let res = search_in_note(
+            rope,
+            pat,
+            InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 50u64 },
+        )?
+        assert res.matches.len() <= 50u64
+        verify_all_matches_valid(rope, res.matches.view_of())
+        j += 1u64
+    }
+
+    // Huge 5 KB literal and regex pattern must never trap
+    let huge: str = std.text.with_capacity(5200u64)
+    while huge.len() < 5120u64 {
+        huge.push("ab")
+    }
+    let h_lit = search_in_note(rope, huge, InNoteOptions.default())?
+    assert h_lit.matches.len() == 0u64
+    let h_rx: std.Result<InNoteSearchResult, bloodnote.types.NoteError> = try {
+        search_in_note(
+            rope,
+            huge,
+            InNoteOptions { case_sensitive: false, use_regex: true, max_matches: 10u64 },
+        )?
+    }
+    match h_rx {
+        .Ok(r) => assert r.matches.len() == 0u64,
+        .Err(bloodnote.types.NoteError.RegexFailed { .. }) => (),
+        .Err(_) => assert false,
+    }
+}

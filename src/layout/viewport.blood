@@ -37,7 +37,7 @@ priv fn highest_pow2_le(n: u64) -> u64 {
 }
 
 priv fn ceil_nonneg_u64(x: f64) -> u64 {
-    if x <= 0.0 {
+    if !(x > 0.0) {
         return 0u64
     }
     let truncated = x.to_u64()
@@ -192,8 +192,9 @@ priv fn apply_sparse_delta(
 ) -> (u64, Vec<SparseEntry>) {
     let m = sparse.len
     if delta_rows > 0i64 {
+        let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
         let add = delta_rows.to_u64()
-        let new_n = old_n + add
+        let new_n = if add > u64_max - old_n { u64_max } else { old_n + add }
         let next: Vec<SparseEntry> = Vec.with_capacity(m)
         for i in 0u64..m {
             let e = sparse[i]
@@ -206,7 +207,8 @@ priv fn apply_sparse_delta(
     }
     let del = abs_del_u64(delta_rows)
     let new_n = if del >= old_n { 0u64 } else { old_n - del }
-    let del_end = edit_row + del
+    let has_tail = edit_row < old_n && del < (old_n - edit_row)
+    let del_end = if has_tail { edit_row + del } else { old_n }
     let next: Vec<SparseEntry> = Vec.with_capacity(m)
     for i in 0u64..m {
         let e = sparse[i]
@@ -214,7 +216,7 @@ priv fn apply_sparse_delta(
             if e.row < new_n {
                 next.push(e)
             }
-        } else if e.row >= del_end {
+        } else if has_tail && e.row >= del_end {
             let new_row = e.row - del
             if new_row != edit_row && new_row < new_n {
                 next.push(SparseEntry { row: new_row, delta: e.delta })
@@ -325,7 +327,7 @@ pub fn LineHeightCache.total_height(c: LineHeightCache) -> f64 {
 /// Maps a Y pixel coordinate to `(row_idx, y_within_row)` in `O(log m)` sparse / `O(log n)` dense.
 pub fn LineHeightCache.row_at_y(c: LineHeightCache, y: f64) -> (u64, f64) {
     let n = c.row_count_val
-    if n == 0u64 || y <= 0.0 {
+    if n == 0u64 || !(y > 0.0) {
         return (0u64, 0.0)
     }
     let total = c.total_height()
@@ -381,7 +383,11 @@ pub fn LineHeightCache.row_at_y(c: LineHeightCache, y: f64) -> (u64, f64) {
                     let rel = if y > gap_start_y { y - gap_start_y } else { 0.0 }
                     let off = (rel / d).to_u64()
                     let raw = gap_start + off
-                    if raw >= e.row { e.row - 1u64 } else { raw }
+                    if raw >= e.row {
+                        if e.row > 0u64 { e.row - 1u64 } else { 0u64 }
+                    } else {
+                        raw
+                    }
                 }
             } else {
                 let last_e = c.sparse[m - 1u64]
@@ -474,7 +480,9 @@ pub fn LineHeightCache.invalidate_row(mut c: LineHeightCache, row: u64)
     if c.dense {
         if c.measured[row] != 0u8 {
             c.measured[row] = 0u8
-            c.measured_total = c.measured_total - 1u64
+            if c.measured_total > 0u64 {
+                c.measured_total = c.measured_total - 1u64
+            }
         }
         let old_delta = c.deltas[row]
         if old_delta != 0.0 {
@@ -493,7 +501,9 @@ pub fn LineHeightCache.invalidate_row(mut c: LineHeightCache, row: u64)
             shift = shift + 1u64
         }
         pop_sparse_entry(mut c.sparse)
-        c.measured_total = c.measured_total - 1u64
+        if c.measured_total > 0u64 {
+            c.measured_total = c.measured_total - 1u64
+        }
         sparse_rebuild_prefix_from(c.sparse.view_of(), mut c.sparse_prefix, idx)
     }
 }
@@ -547,8 +557,10 @@ pub fn LineHeightCache.apply_line_delta(mut c: LineHeightCache, edit_row: u64, d
         return
     }
 
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
     let new_n = if delta_rows > 0i64 {
-        old_n + delta_rows.to_u64()
+        let add = delta_rows.to_u64()
+        if add > u64_max - old_n { u64_max } else { old_n + add }
     } else {
         let del = abs_del_u64(delta_rows)
         if del >= old_n { 0u64 } else { old_n - del }
@@ -568,8 +580,8 @@ pub fn LineHeightCache.apply_line_delta(mut c: LineHeightCache, edit_row: u64, d
             }
         }
         for r in split..old_n {
-            let dst = r + add
-            if dst < new_n {
+            if add < new_n && r < new_n - add {
+                let dst = r + add
                 new_deltas[dst] = c.deltas[r]
                 new_measured[dst] = c.measured[r]
                 if new_measured[dst] != 0u8 {
@@ -588,8 +600,8 @@ pub fn LineHeightCache.apply_line_delta(mut c: LineHeightCache, edit_row: u64, d
                 new_measured_total = new_measured_total + 1u64
             }
         }
-        let tail_start = edit_row + del
-        if tail_start < old_n {
+        if edit_row < old_n && del < old_n - edit_row {
+            let tail_start = edit_row + del
             for r in tail_start..old_n {
                 let dst = r - del
                 if dst < new_n {
@@ -606,7 +618,9 @@ pub fn LineHeightCache.apply_line_delta(mut c: LineHeightCache, edit_row: u64, d
     if edit_row < new_n {
         if new_measured[edit_row] != 0u8 {
             new_measured[edit_row] = 0u8
-            new_measured_total = new_measured_total - 1u64
+            if new_measured_total > 0u64 {
+                new_measured_total = new_measured_total - 1u64
+            }
         }
         new_deltas[edit_row] = 0.0
     }
@@ -636,10 +650,10 @@ pub fn LineHeightCache.invalidate_all(mut c: LineHeightCache, new_row_count: u64
 /// Adjusts `scroll_y` when a row above the viewport changes height during lazy
 /// measurement so visible text never jumps while scrolling upward.
 pub fn scroll_y_after_height_delta(scroll_y: f64, row_top_y: f64, height_delta: f64) -> f64 {
-    let base = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let base = if !(scroll_y > 0.0) { 0.0 } else { scroll_y }
     if row_top_y < base && height_delta != 0.0 {
         let adjusted = base + height_delta
-        if adjusted < 0.0 { 0.0 } else { adjusted }
+        if !(adjusted > 0.0) { 0.0 } else { adjusted }
     } else {
         base
     }
@@ -684,7 +698,7 @@ pub fn compute_viewport_range(
         }
     }
     let total = cache.total_height()
-    let clamped_scroll = if scroll_y < 0.0 {
+    let clamped_scroll = if !(scroll_y > 0.0) {
         0.0
     } else if scroll_y > total {
         total
@@ -876,7 +890,7 @@ priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
 
 priv fn find_repeated_byte(bytes: [u8], start: u64, needle: u8, count: u64) -> Option<u64> {
     let n = bytes.len
-    if count == 0u64 || start + count > n {
+    if count == 0u64 || start > n || count > n - start {
         return .None
     }
     let limit = n - count + 1u64
@@ -1372,6 +1386,149 @@ priv struct LocalMatch {
     priv active: bool,
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    if b > u64_max - a { u64_max } else { a + b }
+}
+
+priv fn text_floor_char_boundary(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let pos = if at > n { n } else { at }
+    while pos > 0u64 && !text.is_char_boundary(pos) {
+        pos = pos - 1u64
+    }
+    pos
+}
+
+priv fn text_ceil_char_boundary(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let pos = if at > n { n } else { at }
+    while pos < n && !text.is_char_boundary(pos) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn apply_local_matches(runs: [StyledRun], local: [LocalMatch], max_end: u64) -> Vec<StyledRun> {
+    if local.len == 0u64 {
+        let copy: Vec<StyledRun> = Vec.with_capacity(runs.len)
+        for i in 0u64..runs.len {
+            let r = runs[i]
+            let s = if r.byte_start < max_end { r.byte_start } else { max_end }
+            let e = if r.byte_end < max_end { r.byte_end } else { max_end }
+            if e > s {
+                copy.push(StyledRun {
+                    byte_start: s,
+                    byte_end: e,
+                    style: r.style,
+                    is_search_match: r.is_search_match,
+                    is_active_match: r.is_active_match,
+                })
+            }
+        }
+        return copy
+    }
+
+    let out: Vec<StyledRun> = Vec.with_capacity(runs.len + local.len * 2u64)
+    let m_idx: u64 = 0u64
+    let m_len = local.len
+
+    for i in 0u64..runs.len {
+        let r = runs[i]
+        let r_start = if r.byte_start < max_end { r.byte_start } else { max_end }
+        let r_end = if r.byte_end < max_end { r.byte_end } else { max_end }
+        let cursor: u64 = r_start
+        while cursor < r_end {
+            while m_idx < m_len && local[m_idx].end <= cursor {
+                m_idx = m_idx + 1u64
+            }
+            if m_idx >= m_len || local[m_idx].start >= r_end {
+                out.push(StyledRun {
+                    byte_start: cursor,
+                    byte_end: r_end,
+                    style: r.style,
+                    is_search_match: r.is_search_match,
+                    is_active_match: r.is_active_match,
+                })
+                break ()
+            }
+            let lm = local[m_idx]
+            if cursor < lm.start {
+                let plain_end = if lm.start < r_end { lm.start } else { r_end }
+                out.push(StyledRun {
+                    byte_start: cursor,
+                    byte_end: plain_end,
+                    style: r.style,
+                    is_search_match: r.is_search_match,
+                    is_active_match: r.is_active_match,
+                })
+                cursor = plain_end
+            }
+            if cursor < r_end {
+                let hit_end = if lm.end < r_end { lm.end } else { r_end }
+                if hit_end > cursor {
+                    out.push(StyledRun {
+                        byte_start: cursor,
+                        byte_end: hit_end,
+                        style: r.style,
+                        is_search_match: true,
+                        is_active_match: lm.active,
+                    })
+                    cursor = hit_end
+                } else {
+                    break ()
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Splits `runs` at search match boundaries for matches intersecting this line only,
+/// clamping endpoints to `<= text.len()` and valid UTF-8 character boundaries.
+/// Never traps on truncated giant lines or out-of-range/misaligned match spans.
+pub fn overlay_search_matches_utf8(
+    runs: [StyledRun],
+    text: str,
+    line_byte_start: u64,
+    matches: [bloodnote.types.InNoteMatch],
+    active_match_byte: Option<u64>,
+) -> Vec<StyledRun> {
+    if runs.len == 0u64 {
+        return Vec.new()
+    }
+    let text_len = text.len()
+    let raw_line_len = runs[runs.len - 1u64].byte_end
+    let line_len = if raw_line_len < text_len { raw_line_len } else { text_len }
+    if line_len == 0u64 {
+        return Vec.new()
+    }
+    if matches.len == 0u64 {
+        return apply_local_matches(runs, [], line_len)
+    }
+
+    let line_byte_end = saturating_add_u64(line_byte_start, line_len)
+    let local: Vec<LocalMatch> = Vec.new()
+    for i in 0u64..matches.len {
+        let m = matches[i]
+        if m.byte_end > m.byte_start && m.byte_end > line_byte_start && m.byte_start < line_byte_end {
+            let raw_ls = if m.byte_start > line_byte_start { m.byte_start - line_byte_start } else { 0u64 }
+            let raw_le = if m.byte_end < line_byte_end { m.byte_end - line_byte_start } else { line_len }
+            let ls = text_ceil_char_boundary(text, if raw_ls < line_len { raw_ls } else { line_len })
+            let le = text_floor_char_boundary(text, if raw_le < line_len { raw_le } else { line_len })
+            if le > ls {
+                let is_active = match active_match_byte {
+                    .Some(ab) => ab == m.byte_start,
+                    .None => false,
+                }
+                local.push(LocalMatch { start: ls, end: le, active: is_active })
+            }
+        }
+    }
+
+    apply_local_matches(runs, local.view_of(), line_len)
+}
+
 /// Splits `runs` at search match boundaries for matches intersecting this line only.
 pub fn overlay_search_matches(
     runs: [StyledRun],
@@ -1382,20 +1539,16 @@ pub fn overlay_search_matches(
     if runs.len == 0u64 {
         return Vec.new()
     }
-    if matches.len == 0u64 {
-        let copy: Vec<StyledRun> = Vec.with_capacity(runs.len)
-        for i in 0u64..runs.len {
-            copy.push(runs[i])
-        }
-        return copy
+    let line_len = runs[runs.len - 1u64].byte_end
+    if line_len == 0u64 || matches.len == 0u64 {
+        return apply_local_matches(runs, [], line_len)
     }
 
-    let line_len = runs[runs.len - 1u64].byte_end
-    let line_byte_end = line_byte_start + line_len
+    let line_byte_end = saturating_add_u64(line_byte_start, line_len)
     let local: Vec<LocalMatch> = Vec.new()
     for i in 0u64..matches.len {
         let m = matches[i]
-        if m.byte_end > line_byte_start && m.byte_start < line_byte_end {
+        if m.byte_end > m.byte_start && m.byte_end > line_byte_start && m.byte_start < line_byte_end {
             let ls = if m.byte_start > line_byte_start { m.byte_start - line_byte_start } else { 0u64 }
             let raw_le = if m.byte_end < line_byte_end { m.byte_end - line_byte_start } else { line_len }
             if raw_le > ls {
@@ -1408,58 +1561,7 @@ pub fn overlay_search_matches(
         }
     }
 
-    if local.is_empty() {
-        let copy: Vec<StyledRun> = Vec.with_capacity(runs.len)
-        for i in 0u64..runs.len {
-            copy.push(runs[i])
-        }
-        return copy
-    }
-
-    let out: Vec<StyledRun> = Vec.with_capacity(runs.len + local.len() * 2u64)
-    let m_idx: u64 = 0u64
-    let m_len = local.len()
-
-    for i in 0u64..runs.len {
-        let r = runs[i]
-        let cursor: u64 = r.byte_start
-        while cursor < r.byte_end {
-            while m_idx < m_len && local[m_idx].end <= cursor {
-                m_idx = m_idx + 1u64
-            }
-            if m_idx >= m_len || local[m_idx].start >= r.byte_end {
-                out.push(StyledRun {
-                    byte_start: cursor,
-                    byte_end: r.byte_end,
-                    style: r.style,
-                    is_search_match: r.is_search_match,
-                    is_active_match: r.is_active_match,
-                })
-                break ()
-            }
-            let lm = local[m_idx]
-            if cursor < lm.start {
-                out.push(StyledRun {
-                    byte_start: cursor,
-                    byte_end: lm.start,
-                    style: r.style,
-                    is_search_match: r.is_search_match,
-                    is_active_match: r.is_active_match,
-                })
-                cursor = lm.start
-            }
-            let hit_end = if lm.end < r.byte_end { lm.end } else { r.byte_end }
-            out.push(StyledRun {
-                byte_start: cursor,
-                byte_end: hit_end,
-                style: r.style,
-                is_search_match: true,
-                is_active_match: lm.active,
-            })
-            cursor = hit_end
-        }
-    }
-    out
+    apply_local_matches(runs, local.view_of(), line_len)
 }
 
 /// Clips `runs` to the byte range `[seg_start, seg_end)`.
@@ -1542,7 +1644,7 @@ pub fn layout_viewport_rows_anchored(
     let count = range.render_end - range.render_start
     let rows: Vec<ViewportRow> = Vec.with_capacity(count)
     let in_code_fence: bool = initial_in_code_fence
-    let cur_scroll_y: f64 = if scroll_y < 0.0 { 0.0 } else { scroll_y }
+    let cur_scroll_y: f64 = if !(scroll_y > 0.0) { 0.0 } else { scroll_y }
     let scroll_y_delta: f64 = 0.0
 
     for vis_row in range.render_start..range.render_end {
@@ -1593,8 +1695,9 @@ pub fn layout_viewport_rows_anchored(
             (br, hl, ir, code_blk)
         }
 
-        let styled_runs = overlay_search_matches(
+        let styled_runs = overlay_search_matches_utf8(
             base_runs.view_of(),
+            text,
             line_range.start,
             matches,
             active_match_byte,
@@ -1624,7 +1727,8 @@ pub fn layout_viewport_rows_anchored(
             .Some(_) => cfg.image_placeholder_height,
             .None => 0.0,
         }
-        let row_h = base_h + head_extra + img_extra
+        let raw_row_h = base_h + head_extra + img_extra
+        let row_h = if raw_row_h > 0.0 { raw_row_h } else { cfg.line_height_px }
         let y = cache.y_offset_for_row(vis_row)
         let delta = cache.set_measured_height(vis_row, row_h)
         let next_scroll_y = scroll_y_after_height_delta(cur_scroll_y, y, delta)
@@ -1772,8 +1876,9 @@ pub fn style_single_viewport_row(
         }
         (br, hl, ir, code_blk)
     }
-    let styled_runs = overlay_search_matches(
+    let styled_runs = overlay_search_matches_utf8(
         base_runs.view_of(),
+        text,
         line_range.start,
         matches,
         active_match_byte,
@@ -1834,7 +1939,7 @@ pub fn compute_virtual_list(
         }
     }
     let total = item_count.to_f64() * row_height
-    let clamped_scroll = if scroll_y < 0.0 {
+    let clamped_scroll = if !(scroll_y > 0.0) {
         0.0
     } else if scroll_y > total {
         total

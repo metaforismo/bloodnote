@@ -560,3 +560,21 @@ test "property: fold state bijection monotonicity and non-overlap" {
         true
     }
 }
+
+test "outline and fold state handle extreme u64/i64 edit deltas without trap" {
+    let doc = "# One\nline 1\n## Two\nline 2\n"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+
+    // Out-of-range edit bounds fall back cleanly to full rescan
+    o.update_after_edit(r, 0u64, u64_max, 1u64)
+    assert o.len() == 2u64
+
+    // Huge delta_lines in adjust_after_edit saturates safely instead of overflowing u64
+    let f = FoldState.new()
+    f.fold_heading(o, 2u64, r.line_count())
+    f.adjust_after_edit(o, 0u64, i64_max, r.line_count())
+    assert f.active_range_count() == 0u64
+}

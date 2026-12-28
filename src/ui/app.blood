@@ -107,6 +107,7 @@ pub fn run_app(opts: RunOptions) -> u8
         cancel_search(slot)
         std.tasks.Task.join_ok(move task)
     }
+    release_images(mut sh, app.st.drop_textures())
     std.sync.Shared.release_atomic(move inline)
     std.sync.Channel.release(move cmds)
     std.sync.Channel.release(move events)
@@ -156,16 +157,12 @@ priv fn window_loop(
         let before = (app.st.toast.len(), app.st.save_state.clone())
         let due = reduce_msg(mut app.st, Msg.Tick, now)
         if due.len() > 0u64 || before.0 != app.st.toast.len() || before.1 != app.st.save_state { queue(mut app, move due) }
-        if !app.st.typing_place() { app.st.caret_on = true } else if now >= app.blink_at {
-            app.st.caret_on = !app.st.caret_on
-            app.dirty = true
-            app.blink_at = now + BLINK_MS
-        }
+        blink(mut app, now)
 
         // The window's own chores.
         serve_requests(mut app, mut sh)
         let (win_w, win_h) = (scene.slab.v.vw, scene.slab.v.vh)
-        if win_w > 0.0 && (win_w != app.st.win_w || win_h != app.st.win_h) {
+        if win_w >= 1.0 && win_h >= 1.0 && (win_w != app.st.win_w || win_h != app.st.win_h) {
             let work = reduce_msg(mut app.st, Msg.Resize { w: win_w, h: win_h }, now)
             queue(mut app, move work)
         }
@@ -221,6 +218,8 @@ priv fn window_loop(
         // Sleep until input, a result or the next timer.
         // A frame the window could not take yet, as while it moves to full screen, is tried again.
         let wait: u64 = if app.dirty { 0u64 } else if scene.wants_frame() || sh.has_pending_submit() { 8u64 } else if opts.screenshot is .Some { 8u64 } else { next_wait(app.st, app.blink_at) }
+        // Only events from this poll may still be in the buffer afterwards.
+        for i in 0u64..EVENTS_PER_POLL { buf[i].kind = 0u32 }
         let open = sh.poll_inputs_with(
             wait, mut std.buf.slice_mut<ui.engine.HostEvent>(mut buf, 0u64, EVENTS_PER_POLL), mut scene, mut app, ui.OutlineText {}, draw_app,
             |mut a, move m, move c| on_msg(mut a, move m, move c, a.now_ms()),
@@ -231,16 +230,43 @@ priv fn window_loop(
             send_work(mut app, cmds, slot)
             break
         }
+        follow_focus(mut app, std.buf.slice<ui.engine.HostEvent>(buf, 0u64, EVENTS_PER_POLL), bloodnote.effects.wall_ms())
     }
+    if !threaded { own.finish(cmds, slot) }
     scene.close()
     code
+}
+
+/// Turns the caret on and off. In a window that is not being typed into it stays off.
+pub fn blink(mut app: App, now: i64) {
+    let show = if !app.st.typing_place() { true } else if !app.st.window_active { false }
+        else if now >= app.blink_at { app.blink_at = now + BLINK_MS; !app.st.caret_on } else { app.st.caret_on }
+    if show == app.st.caret_on { return }
+    app.st.caret_on = show
+    app.dirty = true
+}
+
+/// Tells the state when the window stopped or started being the active one. The toolkit keeps
+/// these events to itself, so they are read from what the last poll returned.
+pub fn follow_focus(mut app: App, events: [ui.engine.HostEvent], now: i64) {
+    for i in 0u64..events.len {
+        let kind = events[i].kind
+        if kind != ui.engine.EV_BLUR && kind != ui.engine.EV_FOCUS { continue }
+        let work = reduce_msg(mut app.st, Msg.WindowFocus { on: kind == ui.engine.EV_FOCUS }, now)
+        queue(mut app, move work)
+        app.blink_at = now + BLINK_MS
+    }
+}
+
+priv fn release_images(mut sh: ui.Window, ids: Vec<ui.ImageId>) needs { ui.WindowHost } {
+    for i in 0u64..ids.len() { sh.release_image(ids[i]) }
 }
 
 /// Milliseconds until something is due.
 priv fn next_wait(st: AppState, blink_at: i64) -> u64 needs { std.sys.Clock } {
     let now = bloodnote.effects.wall_ms()
     let next: i64 = now + 1000i64
-    if st.typing_place() { next = std.num.min<i64>(next, blink_at) }
+    if st.typing_place() && st.window_active { next = std.num.min<i64>(next, blink_at) }
     if st.autosave.dirty { next = std.num.min<i64>(next, now + 120i64) }
     if st.search_due_ms is .Some(due) { next = std.num.min<i64>(next, due) }
     if st.toast.len() > 0u64 { next = std.num.min<i64>(next, st.toast_until_ms) }
@@ -256,8 +282,12 @@ priv fn take_events(mut app: App, mut sh: ui.Window, events: std.sync.Channel<Wo
                 any = true
                 // The reducer never sees pixels, only the handle they were uploaded to.
                 if ev is .ImageDecoded { hash, width, height, rgba } {
-                    let id = sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
-                    app.st.image_ready(hash, id, width, height)
+                    // The upload reads `width * height` pixels, so there must be that many.
+                    let whole = width > 0u32 && height > 0u32 && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+                    if whole { release_images(mut sh, app.st.texture_room()) }
+                    let id = if whole { sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64()) } else { ui.ImageId.none() }
+                    if id.is_none() { let _ = reduce_event(mut app.st, WorkerEvent.ImageFailed { hash: hash.clone() }, bloodnote.effects.wall_ms()) }
+                    else { app.st.image_ready(hash, id, width, height) }
                 }
                 let work = reduce_event(mut app.st, move ev, bloodnote.effects.wall_ms())
                 queue(mut app, move work)
@@ -326,13 +356,18 @@ priv fn sync_window(st: AppState, mut sh: ui.Window, mut title: str, mut ime: Op
     if sh.set_ime_cursor(cursor) { ime = at }
 }
 
-/// Where typed text lands, in window points.
+/// Where typed text lands, in window points. While text can be typed there is always an answer:
+/// without one the window turns its input method off, and with it every Option key symbol
+/// (`#`, `@`, `[` and `{` on an Italian keyboard) and every dead key.
 pub fn ime_rect(st: AppState) -> Option<ui.Rect> {
     match st.focus {
         .Editor => {
-            if !st.is_open { return .None }
-            let .Some(c) = caret_on_page(st) else { return .None }
-            .Some(ui.Rect.new(st.left_w() + c.x, TOOLBAR_H + c.y, 2.0, c.h))
+            // An open menu has the keyboard, and takes no text.
+            if !st.is_open || st.context_menu is .Some || st.sort_menu { return .None }
+            let (_w, h) = st.editor_size()
+            if caret_on_page(st) is .Some(c) && c.y + c.h > 0.0 && c.y < h { return .Some(ui.Rect.new(st.left_w() + c.x, TOOLBAR_H + c.y, 2.0, c.h)) }
+            // The caret is scrolled away: the top of the text column stands in for it.
+            .Some(ui.Rect.new(st.left_w() + std.num.max<f32>(st.frame.column_x, GUTTER_W), TOOLBAR_H + 24.0, 2.0, BODY_LINE.to_f32()))
         },
         .OverlayInput => {
             let wide: f32 = if st.overlay is .GlobalSearch { 720.0 } else { 580.0 }

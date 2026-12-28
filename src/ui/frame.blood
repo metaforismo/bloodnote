@@ -177,7 +177,7 @@ priv fn EditorFrame.park(mut f: EditorFrame, move row: PlacedRow) {
 /// Puts `next` in slot `i` and returns what was there.
 priv fn EditorFrame.swap_slot(mut f: EditorFrame, i: u64, move next: Option<ParkedRow>) -> Option<ParkedRow> {
     let was: Option<ParkedRow> = try { std.Vec.replace(mut f.parked, i, move next)? } catch { _ => .None }
-    if was is .Some(p) { f.held -= p.row.xs.len() }
+    if was is .Some(p) { f.held = if f.held > p.row.xs.len() { f.held - p.row.xs.len() } else { 0u64 } }
     was
 }
 
@@ -249,22 +249,25 @@ pub fn PlacedRow.seg_at(r: PlacedRow, at: u64) -> u64 {
 
 /// X of line-relative byte `at` inside visual line `seg`, from the prose column's left edge.
 pub fn PlacedRow.x_at(r: PlacedRow, seg: u64, at: u64) -> f32 {
+    if r.xs.len() == 0u64 { return 0.0 }
     let top = r.xs.len() - 1u64
     let b = if at < top { at } else { top }
+    if seg >= r.segs.len() { return r.xs[b] }
     let s = r.segs[seg].start
     r.segs[seg].indent + r.xs[b] - r.xs[if s < top { s } else { top }]
 }
 
 /// The line-relative byte nearest `x` in visual line `seg`.
 pub fn PlacedRow.byte_at_x(r: PlacedRow, seg: u64, x: f32) -> u64 {
-    let (start, end) = (r.segs[seg].start, r.segs[seg].end)
+    if seg >= r.segs.len() { return 0u64 }
+    let (start, end) = (clamp_char_boundary_down(r.text, r.segs[seg].start), clamp_char_boundary_down(r.text, r.segs[seg].end))
     // The end of a wrapped line belongs to the next one, so stop one character short.
-    let last = if seg + 1u64 < r.segs.len() && end > start { r.text.prev_grapheme(end) } else { end }
+    let last = if seg + 1u64 < r.segs.len() && end > start { prev_stop(r.text, end) } else { end }
     let best = start
     let best_d = (r.x_at(seg, start) - x).abs()
     let b = start
     while b < last {
-        b = r.text.next_grapheme(b)
+        b = next_stop(r.text, b)
         if b > last { break }
         let d = (r.x_at(seg, b) - x).abs()
         // `<=` steps past hidden marks, so a click lands after them, next to the visible text.
@@ -277,7 +280,7 @@ pub fn PlacedRow.byte_at_x(r: PlacedRow, seg: u64, x: f32) -> u64 {
 pub fn EditorFrame.caret_rect(f: EditorFrame, line: u64, byte: u64) -> Option<RectF> {
     let .Some(i) = f.row_of_line(line) else { return .None }
     let r: view PlacedRow = f.rows[i]
-    if byte < r.byte_start { return .None }
+    if byte < r.byte_start || r.segs.len() == 0u64 { return .None }
     let at = byte - r.byte_start
     let s = r.seg_at(at)
     let h = caret_height(r)
@@ -321,7 +324,8 @@ pub fn EditorFrame.vertical(f: EditorFrame, line: u64, byte: u64, down: bool, go
     }
     if s > 0u64 { return .Some(f.rows[i].byte_start + f.rows[i].byte_at_x(s - 1u64, goal_x)) }
     if i == 0u64 { return .None }
-    let last = f.rows[i - 1u64].segs.len() - 1u64
+    let above = f.rows[i - 1u64].segs.len()
+    let last = if above > 0u64 { above - 1u64 } else { 0u64 }
     .Some(f.rows[i - 1u64].byte_start + f.rows[i - 1u64].byte_at_x(last, goal_x))
 }
 
@@ -359,7 +363,7 @@ priv fn measure_run(host: u64, text: str, start: u64, end: u64, size: f32, face:
     while from < end {
         let to = if end - from > MEASURE_CHUNK { std.text.floor_char_boundary(text, from + MEASURE_CHUNK) } else { end }
         if to <= from { to = end }
-        let part = text[from..to].clone()
+        let part = safe_slice(text, from, to).to_owned()
         let at: Vec<u64> = Vec.with_capacity(to - from)
         for b in 1u64..to - from + 1u64 {
             if b == part.len() || !is_continuation(part.byte(b)) { at.push(b) }
@@ -453,6 +457,9 @@ priv fn build_row(
         && src.segments[0u64].runs[0u64].style == bloodnote.layout.RunStyle.SyntaxDim
     let is_fence = whole_dim && src.heading_level == 0u8 && is_fence_text(text)
     let is_quote = false
+    // Runs must follow one another along the text that was fetched. A line too long to style whole
+    // is cut short, and a match may reach past the cut or start inside a character.
+    let placed: u64 = 0u64
     for s in 0u64..src.segments.len() {
         for i in 0u64..src.segments[s].runs.len() {
             let r = src.segments[s].runs[i]
@@ -464,7 +471,10 @@ priv fn build_row(
                 .HorizontalRule => true,
                 _ => false,
             }
-            runs.push(PlacedRun { start: r.byte_start, end: r.byte_end, style: r.style, hit, hidden })
+            let (from, to) = (std.num.max<u64>(clamp_char_boundary_down(text, r.byte_start), placed), clamp_char_boundary_down(text, r.byte_end))
+            if to <= from { continue }
+            placed = to
+            runs.push(PlacedRun { start: from, end: to, style: r.style, hit, hidden })
         }
     }
     is_quote = !src.is_code_block && src.heading_level == 0u8 && is_quote_text(text)
@@ -561,7 +571,7 @@ pub fn asset_hash(rel_path: str) -> str {
         if rel_path.byte(i) == 46u8 { dot = i }
     }
     if dot < start { dot = rel_path.len() }
-    rel_path[start..dot].clone()
+    safe_slice(rel_path, start, dot).to_owned()
 }
 
 /// Display size of an image: never wider than the column, never enlarged, never taller than
@@ -607,6 +617,7 @@ pub fn prepare_frame(mut st: AppState) -> Vec<WorkerCmd> needs { TextMeasure } {
         st.frame.reset()
         return cmds
     }
+    st.settle_selection()
     let column_w = prose_width(view_w)
     let rewrap = st.frame.column_w != column_w && st.frame.column_w > 0.0
     st.frame.column_x = std.num.max<f32>((view_w - column_w) / 2.0, GUTTER_W)
@@ -650,9 +661,8 @@ priv fn reading_place(st: AppState) -> (u64, f64) {
     let n = st.heights.row_count()
     let (row, off) = st.heights.row_at_y(std.num.max<f64>(st.scroll_y - PROSE_TOP, 0.0))
     if row >= n { return st.anchor }
-    let total = st.rope.line_count()
-    if row >= st.folds.visible_line_count(total) { return st.anchor }
-    (st.folds.visible_to_logical(row, total), off / st.heights.row_height(row))
+    if row >= st.folds.visible_line_count(st.rope.line_count()) { return st.anchor }
+    (st.line_at_row(row), off / st.heights.row_height(row))
 }
 
 /// Scrolls back to a `reading_place` after the heights were reset. The line is measured first,
@@ -661,6 +671,7 @@ priv fn return_to(mut st: AppState, line: u64, part: f64, mut cmds: Vec<WorkerCm
     // At the top of the page the space above the first line counts too.
     if line == 0u64 && part == 0.0 { st.scroll_y = std.num.min<f64>(st.scroll_y, PROSE_TOP); return }
     let .Some(row) = st.folds.logical_to_visible(line) else { return }
+    if row >= st.heights.row_count() { return }
     st.scroll_y = st.heights.y_offset_for_row(row) + PROSE_TOP
     layout_pass(mut st, mut cmds)
     st.scroll_y = st.heights.y_offset_for_row(row) + PROSE_TOP + part * st.heights.row_height(row)
@@ -728,6 +739,7 @@ priv fn layout_pass(mut st: AppState, mut cmds: Vec<WorkerCmd>) needs { TextMeas
 /// Makes the band `[start, end)`. Rows it already had are moved across untouched.
 priv fn slide(mut st: AppState, sig: FrameSig, start: u64, end: u64, mut cmds: Vec<WorkerCmd>) needs { TextMeasure } {
     let total = st.rope.line_count()
+    let visible = std.num.min<u64>(st.folds.visible_line_count(total), st.heights.row_count())
     let shift = total.to_i64() - st.frame.lines.to_i64()
     let old = std.mem.replace(mut st.frame.rows, std.mem.take(mut st.frame.spare))
     while old.len() > 0u64 {
@@ -738,8 +750,8 @@ priv fn slide(mut st: AppState, sig: FrameSig, start: u64, end: u64, mut cmds: V
     if st.frame.sig != .Some(sig) { st.frame.epoch += 1u64; st.frame.sig = .Some(sig) }
     st.frame.lines = total
     st.frame.marks_line = st.marks_line
-    for row in start..end {
-        let line = st.folds.visible_to_logical(row, total)
+    for row in start..std.num.min<u64>(end, visible) {
+        let line = st.line_at_row(row)
         let marks = st.marks_line == .Some(line)
         match move st.frame.unpark(row, line, marks) {
             .Some(r) => st.frame.rows.push(move r),
@@ -751,14 +763,20 @@ priv fn slide(mut st: AppState, sig: FrameSig, start: u64, end: u64, mut cmds: V
     }
     for i in 0u64..st.frame.rows.len() {
         let (row, h) = (st.frame.rows[i].row, st.frame.rows[i].height)
+        if row >= visible || !(h > 0.0) { continue }
         if !st.heights.is_measured(row) || (st.heights.row_height(row) - h).abs() > 0.25 { let _ = st.heights.set_measured_height(row, h) }
     }
-    for i in 0u64..st.frame.rows.len() { st.frame.rows[i].y = st.heights.y_offset_for_row(st.frame.rows[i].row) }
+    for i in 0u64..st.frame.rows.len() {
+        let row = st.frame.rows[i].row
+        if row < visible { st.frame.rows[i].y = st.heights.y_offset_for_row(row) }
+    }
 }
 
 /// Styles, measures and wraps one line that the band did not have.
 priv fn place_line(mut st: AppState, row: u64, line: u64, marks: bool, shift: i64, mut cmds: Vec<WorkerCmd>) -> PlacedRow needs { TextMeasure } {
     let (lo, hi) = bloodnote.search.viewport_match_slice(st.matches.view_of(), line, line)
+    hi = std.num.min<u64>(hi, st.matches.len())
+    lo = std.num.min<u64>(lo, hi)
     // A pattern can match across a line break, so the match before may reach into this line.
     let begin: u64 = try { st.rope.line_byte_range(line)?.start } catch { _ => 0u64 }
     while lo > 0u64 && st.matches[lo - 1u64].byte_end > begin { lo -= 1u64 }

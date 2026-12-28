@@ -5,14 +5,322 @@ namespace bloodnote.search
 // - `quick_switch`: fuzzy title/folder search over `NoteMeta` using `fuzzy.Matcher`
 //   (`fuzzy.CaseMode.Smart`) with zero highlight allocation for non-top-`limit` items.
 // - `search_note_document`: evaluates filters, boolean AND/OR/NOT, phrases, regexes,
-//   ranks Title > Heading > Body (+ pinned + recency tiebreak), and builds multi-line
-//   context snippets with exact `HighlightSpan` byte ranges.
-// - `search_global_indexed`: queries SQLite/FTS5 candidates via `fts_candidate_ids`,
-//   checks `CancelToken` cooperatively, reads only candidate bodies from `std.sys.Fs`,
-//   and returns top `limit` sorted `SearchHit`s.
+//   smart case/accent/curly-punctuation folding (with SIMD fast path for pure ASCII),
+//   tiered relevance ranking (Exact Title > Phrase > Proximity > Per-Term with strict
+//   diminishing returns), and best-snippet selection with exact UTF-8 `HighlightSpan`s.
+// - `search_global_indexed`: queries SQLite/FTS5 phrase-first candidates + general AND
+//   candidates (ordered by `pinned DESC, updated_at DESC`), checks `CancelToken`
+//   cooperatively, falls back gracefully to partial/fuzzy matching when strict AND
+//   returns 0 hits, and returns top `limit` sorted `SearchHit`s.
 // - `search_global_async`: structured concurrency wrapper over `std.tasks.Tasks`.
 // - `SearchCoordinator`: pure generation-guarded state machine for cancelling/dropping
 //   stale search results (verified exhaustively with `pkg/verify`).
+
+// ============================================================================
+// UTF-8 & Smart Folding Helpers
+// ============================================================================
+
+priv fn gs_is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn gs_utf8_width(b: u8) -> u64 {
+    if b < 0x80u8 {
+        1u64
+    } else if (b & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (b & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (b & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+}
+
+priv fn gs_clamp_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    let p = if idx > n { n } else { idx }
+    while p > 0u64 && p < n && gs_is_utf8_cont(s.byte(p)) {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn gs_next_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    if idx >= n {
+        return n
+    }
+    let p = idx + 1u64
+    while p < n && gs_is_utf8_cont(s.byte(p)) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn gs_safe_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if end <= start || start >= n {
+        return ""
+    }
+    let lo = gs_clamp_boundary(s, start)
+    let hi = gs_clamp_boundary(s, end)
+    if hi <= lo {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+/// Folds common Latin-1 accented letters encoded as UTF-8 `0xC3 XX` (U+00C0..U+00FF)
+/// to their base lowercase ASCII byte. Returns `0u8` when not mapped.
+priv fn gs_fold_latin1(b1: u8) -> u8 {
+    if (b1 >= 0x80u8 && b1 <= 0x85u8) || (b1 >= 0xA0u8 && b1 <= 0xA5u8) {
+        0x61u8 // a
+    } else if b1 == 0x87u8 || b1 == 0xA7u8 {
+        0x63u8 // c
+    } else if (b1 >= 0x88u8 && b1 <= 0x8Bu8) || (b1 >= 0xA8u8 && b1 <= 0xABu8) {
+        0x65u8 // e
+    } else if (b1 >= 0x8Cu8 && b1 <= 0x8Fu8) || (b1 >= 0xACu8 && b1 <= 0xAFu8) {
+        0x69u8 // i
+    } else if b1 == 0x91u8 || b1 == 0xB1u8 {
+        0x6Eu8 // n
+    } else if (b1 >= 0x92u8 && b1 <= 0x96u8) || (b1 >= 0xB2u8 && b1 <= 0xB6u8) {
+        0x6Fu8 // o
+    } else if (b1 >= 0x99u8 && b1 <= 0x9Cu8) || (b1 >= 0xB9u8 && b1 <= 0xBCu8) {
+        0x75u8 // u
+    } else if b1 == 0x9Du8 || b1 == 0xBDu8 || b1 == 0xBFu8 {
+        0x79u8 // y
+    } else {
+        0u8
+    }
+}
+
+/// Smart case, accent, and curly-punctuation folding:
+/// - ASCII `A-Z` -> `a-z`
+/// - Curly apostrophes `‘` / `’` -> `'`
+/// - Curly quotes `“` / `”` -> `"`
+/// - En/em dashes `–` / `—` -> `-`
+/// - Latin-1 accented UTF-8 (`0xC3 0x80..0xBF`) -> base lowercase ASCII
+priv fn gs_fold_smart(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1u64
+        } else if b == 0xC3u8 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let f = gs_fold_latin1(b1)
+            if f != 0u8 {
+                out.push_byte(f)
+            } else {
+                out.push_byte(b)
+                out.push_byte(b1)
+            }
+            i += 2u64
+        } else if b == 0xE2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 {
+            let b2 = s.byte(i + 2u64)
+            if b2 == 0x98u8 || b2 == 0x99u8 {
+                out.push_byte(0x27u8) // '
+                i += 3u64
+            } else if b2 == 0x9Cu8 || b2 == 0x9Du8 {
+                out.push_byte(0x22u8) // "
+                i += 3u64
+            } else if b2 == 0x93u8 || b2 == 0x94u8 {
+                out.push_byte(0x2Du8) // -
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                out.push_byte(0x80u8)
+                out.push_byte(b2)
+                i += 3u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn gs_fold_match_at(
+    hay: str,
+    start: u64,
+    hlen: u64,
+    folded_needle: str,
+    nlen: u64,
+) -> Option<u64> {
+    let hp = start
+    let np: u64 = 0u64
+    while np < nlen {
+        if hp >= hlen {
+            return .None
+        }
+        let hb = hay.byte(hp)
+        let nb = folded_needle.byte(np)
+        if hb < 0x80u8 {
+            if std.text.ascii_lower(hb) != nb {
+                return .None
+            }
+            hp += 1u64
+            np += 1u64
+        } else if hb == 0xC3u8 && hp + 1u64 < hlen {
+            let b1 = hay.byte(hp + 1u64)
+            let f = gs_fold_latin1(b1)
+            if f != 0u8 {
+                if f != nb {
+                    return .None
+                }
+                hp += 2u64
+                np += 1u64
+            } else {
+                if np + 1u64 >= nlen || hb != nb || b1 != folded_needle.byte(np + 1u64) {
+                    return .None
+                }
+                hp += 2u64
+                np += 2u64
+            }
+        } else if hb == 0xE2u8 && hp + 2u64 < hlen && hay.byte(hp + 1u64) == 0x80u8 {
+            let b2 = hay.byte(hp + 2u64)
+            if b2 == 0x98u8 || b2 == 0x99u8 {
+                if nb != 0x27u8 {
+                    return .None
+                }
+                hp += 3u64
+                np += 1u64
+            } else if b2 == 0x9Cu8 || b2 == 0x9Du8 {
+                if nb != 0x22u8 {
+                    return .None
+                }
+                hp += 3u64
+                np += 1u64
+            } else if b2 == 0x93u8 || b2 == 0x94u8 {
+                if nb != 0x2Du8 {
+                    return .None
+                }
+                hp += 3u64
+                np += 1u64
+            } else {
+                if np + 2u64 >= nlen
+                    || hb != nb
+                    || folded_needle.byte(np + 1u64) != 0x80u8
+                    || folded_needle.byte(np + 2u64) != b2
+                {
+                    return .None
+                }
+                hp += 3u64
+                np += 3u64
+            }
+        } else {
+            let w = gs_utf8_width(hb)
+            if hp + w > hlen || np + w > nlen {
+                return .None
+            }
+            let k: u64 = 0u64
+            while k < w {
+                if hay.byte(hp + k) != folded_needle.byte(np + k) {
+                    return .None
+                }
+                k += 1u64
+            }
+            hp += w
+            np += w
+        }
+    }
+    .Some(hp)
+}
+
+/// Zero-allocation smart-folded substring search returning exact ORIGINAL UTF-8 byte offsets.
+priv fn gs_fold_find_from(hay: str, from: u64, folded_needle: str) -> Option<(u64, u64)> {
+    let hlen = hay.len()
+    let nlen = folded_needle.len()
+    if nlen == 0u64 || from >= hlen {
+        return .None
+    }
+    let pos = from
+    while pos < hlen && gs_is_utf8_cont(hay.byte(pos)) {
+        pos += 1u64
+    }
+    let n0 = folded_needle.byte(0u64)
+    while pos < hlen {
+        let hb = hay.byte(pos)
+        if hb < 0x80u8 {
+            if std.text.ascii_lower(hb) == n0 {
+                if nlen == 1u64 {
+                    return .Some((pos, pos + 1u64))
+                }
+                if gs_fold_match_at(hay, pos, hlen, folded_needle, nlen) is .Some(end_pos) {
+                    return .Some((pos, end_pos))
+                }
+            }
+            pos += 1u64
+        } else {
+            if gs_fold_match_at(hay, pos, hlen, folded_needle, nlen) is .Some(end_pos) {
+                return .Some((pos, end_pos))
+            }
+            let w = gs_utf8_width(hb)
+            pos = if pos + w <= hlen { pos + w } else { hlen }
+        }
+    }
+    .None
+}
+
+priv fn gs_exact_bytes_eq(hay: str, lo: u64, hi: u64, orig: str) -> bool {
+    let olen = orig.len()
+    if hi < lo || (hi - lo) != olen || hi > hay.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < olen {
+        if hay.byte(lo + k) != orig.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn gs_is_curly_punct_b2(b2: u8) -> bool {
+    b2 == 0x93u8 || b2 == 0x94u8 || b2 == 0x98u8 || b2 == 0x99u8 || b2 == 0x9Cu8 || b2 == 0x9Du8
+}
+
+priv fn gs_is_word_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x5Fu8
+        || b >= 0x80u8
+}
+
+priv fn gs_is_word_boundary(hay: str, lo: u64, hi: u64) -> bool {
+    let n = hay.len()
+    let left_ok = if lo == 0u64 {
+        true
+    } else if lo >= 3u64
+        && hay.byte(lo - 3u64) == 0xE2u8
+        && hay.byte(lo - 2u64) == 0x80u8
+        && gs_is_curly_punct_b2(hay.byte(lo - 1u64))
+    {
+        true
+    } else {
+        !gs_is_word_byte(hay.byte(lo - 1u64))
+    }
+    let right_ok = if hi >= n {
+        true
+    } else if hi + 3u64 <= n
+        && hay.byte(hi) == 0xE2u8
+        && hay.byte(hi + 1u64) == 0x80u8
+        && gs_is_curly_punct_b2(hay.byte(hi + 2u64))
+    {
+        true
+    } else {
+        !gs_is_word_byte(hay.byte(hi))
+    }
+    left_ok && right_ok
+}
 
 // ============================================================================
 // Quick Switcher (Cmd+P)
@@ -61,18 +369,7 @@ priv fn coalesce_byte_positions(positions: [u64], hay: str) -> Vec<bloodnote.typ
         let p = positions[i]
         if p < hlen {
             let b = hay.byte(p)
-            // Advance by full UTF-8 scalar width
-            let width: u64 = if b < 0x80u8 {
-                1u64
-            } else if (b & 0xE0u8) == 0xC0u8 {
-                2u64
-            } else if (b & 0xF0u8) == 0xE0u8 {
-                3u64
-            } else if (b & 0xF8u8) == 0xF0u8 {
-                4u64
-            } else {
-                1u64
-            }
+            let width = gs_utf8_width(b)
             let pe = if p + width <= hlen { p + width } else { hlen }
             if !have {
                 cur_start = p
@@ -125,9 +422,10 @@ pub fn quick_switch(
         return out
     }
 
+    let eff_limit = if limit < notes.len { limit } else { notes.len }
     let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
     let fold = fuzzy.fold_of(fuzzy.CaseMode.Smart, trimmed)
-    let top: Vec<QuickCandidate> = Vec.with_capacity(limit + 1u64)
+    let top: Vec<QuickCandidate> = Vec.with_capacity(eff_limit)
 
     let i: u64 = 0u64
     let n = notes.len
@@ -145,11 +443,9 @@ pub fn quick_switch(
                 })
             }
             .None => {
-                // Only fall back to folder match when title misses completely.
                 match matcher.score_only_folded(trimmed, meta.folder, fold) {
                     .Some(fsc) => {
                         let pinned_bonus: i64 = if meta.pinned { 20i64 } else { 0i64 }
-                        // Penalize folder-only matches so title matches always rank higher.
                         .Some(QuickCandidate {
                             idx: i,
                             score: fsc - 200i64 + pinned_bonus,
@@ -163,12 +459,12 @@ pub fn quick_switch(
         }
         if cand_opt is .Some(cand) {
             let tlen = top.len()
-            if tlen < limit || qc_beats(cand, top[tlen - 1u64]) {
+            if tlen < eff_limit || qc_beats(cand, top[tlen - 1u64]) {
                 let insert_at = tlen
                 while insert_at > 0u64 && qc_beats(cand, top[insert_at - 1u64]) {
                     insert_at -= 1u64
                 }
-                if tlen < limit {
+                if tlen < eff_limit {
                     top.push(cand)
                     let j = tlen
                     while j > insert_at {
@@ -189,7 +485,6 @@ pub fn quick_switch(
         i += 1u64
     }
 
-    // Compute exact title highlights ONLY for the top `limit` winners.
     let out: Vec<QuickSwitchHit> = Vec.with_capacity(top.len())
     let pos_buf: Vec<u64> = Vec.with_capacity(trimmed.len() + 4u64)
     let k: u64 = 0u64
@@ -238,6 +533,8 @@ pub fn GlobalSearchOptions.default() -> GlobalSearchOptions {
 priv struct CompiledTerm {
     priv kind: TermKind,
     priv text: str,
+    priv folded: str,
+    priv folded_is_ascii: bool,
     priv negated: bool,
     priv is_or: bool,
     priv case_sensitive: bool,
@@ -250,42 +547,13 @@ priv struct CompiledTerm {
 pub struct CompiledQuery {
     priv parsed: ParsedQuery,
     priv terms: Vec<CompiledTerm>,
-    priv folder_lower: Vec<str>,
-    priv tag_lower: Vec<str>,
-    priv title_lower: Vec<str>,
+    priv full_phrase: Option<CompiledTerm>,
+    priv positive_count: u64,
+    priv positive_text: str,
+    priv folder_folded: Vec<str>,
+    priv tag_folded: Vec<str>,
+    priv title_folded: Vec<str>,
     priv title_ip: Vec<regex.FastIcasePair>,
-}
-
-priv fn gs_has_upper_ascii(s: str) -> bool {
-    let i: u64 = 0u64
-    let n = s.len()
-    while i < n {
-        let b = s.byte(i)
-        if b >= 0x41u8 && b <= 0x5Au8 {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn gs_escape_regex(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
-    let i: u64 = 0u64
-    let n = raw.len()
-    while i < n {
-        let b = raw.byte(i)
-        let is_meta = b == 0x5Cu8 || b == 0x2Eu8 || b == 0x2Bu8 || b == 0x2Au8
-            || b == 0x3Fu8 || b == 0x28u8 || b == 0x29u8 || b == 0x5Bu8
-            || b == 0x5Du8 || b == 0x7Bu8 || b == 0x7Du8 || b == 0x5Eu8
-            || b == 0x24u8 || b == 0x7Cu8
-        if is_meta {
-            out.push_byte(0x5Cu8)
-        }
-        out.push_byte(b)
-        i += 1u64
-    }
-    try { out.into_str()? } catch { std.Malformed { .. } => raw.clone() }
 }
 
 priv fn gs_compile_rx(pattern: str, case_insensitive: bool) -> regex.Matcher fails { bloodnote.types.NoteError } {
@@ -304,17 +572,52 @@ priv fn gs_compile_rx(pattern: str, case_insensitive: bool) -> regex.Matcher fai
     }
 }
 
+priv fn gs_compile_literal_term(
+    kind: TermKind,
+    text: str,
+    negated: bool,
+    is_or: bool,
+) -> CompiledTerm {
+    let folded = gs_fold_smart(text)
+    let folded_is_ascii = std.bytes.is_ascii(folded)
+    let ip = regex.fast_icase_pair_new(folded)
+    let lp = regex.fast_lit_pair_new(text)
+    CompiledTerm {
+        kind,
+        text: text.clone(),
+        folded,
+        folded_is_ascii,
+        negated,
+        is_or,
+        case_sensitive: false,
+        lp,
+        ip,
+        rx: .None,
+        use_rx: false,
+    }
+}
+
 pub fn compile_query(parsed: ParsedQuery) -> CompiledQuery fails { bloodnote.types.NoteError } {
     let terms: Vec<CompiledTerm> = []
+    let positive_count: u64 = 0u64
+    let positive_text = ""
+    let phrase_eligible_count: u64 = 0u64
+
     let i: u64 = 0u64
     while i < parsed.terms.len() {
         let t = parsed.terms[i]
         match t.kind {
             .Regex { case_insensitive } => {
                 let m = gs_compile_rx(t.text, case_insensitive)?
+                if !t.negated {
+                    positive_count += 1u64
+                }
+                let folded = gs_fold_smart(t.text)
                 terms.push(CompiledTerm {
                     kind: t.kind,
                     text: t.text.clone(),
+                    folded_is_ascii: std.bytes.is_ascii(folded),
+                    folded,
                     negated: t.negated,
                     is_or: t.is_or,
                     case_sensitive: !case_insensitive,
@@ -325,77 +628,75 @@ pub fn compile_query(parsed: ParsedQuery) -> CompiledQuery fails { bloodnote.typ
                 })
             }
             .Word | .Phrase => {
-                let cs = gs_has_upper_ascii(t.text)
-                let ascii = std.bytes.is_ascii(t.text)
-                if !cs && !ascii {
-                    let esc = gs_escape_regex(t.text)
-                    let m = gs_compile_rx(esc, true)?
-                    terms.push(CompiledTerm {
-                        kind: t.kind,
-                        text: t.text.clone(),
-                        negated: t.negated,
-                        is_or: t.is_or,
-                        case_sensitive: false,
-                        lp: regex.fast_lit_pair_new(t.text),
-                        ip: regex.fast_icase_pair_new(t.text),
-                        rx: .Some(m),
-                        use_rx: true,
-                    })
-                } else {
-                    terms.push(CompiledTerm {
-                        kind: t.kind,
-                        text: t.text.clone(),
-                        negated: t.negated,
-                        is_or: t.is_or,
-                        case_sensitive: cs,
-                        lp: regex.fast_lit_pair_new(t.text),
-                        ip: regex.fast_icase_pair_new(t.text),
-                        rx: .None,
-                        use_rx: false,
-                    })
+                if !t.negated {
+                    positive_count += 1u64
+                    if t.text.len() > 0u64 {
+                        if positive_text.len() > 0u64 {
+                            std.text.push(mut positive_text, " ")
+                        }
+                        std.text.push(mut positive_text, t.text)
+                        phrase_eligible_count += 1u64
+                    }
                 }
+                terms.push(gs_compile_literal_term(t.kind, t.text, t.negated, t.is_or))
             }
         }
         i += 1u64
     }
 
-    let folder_lower: Vec<str> = []
+    // Automatically synthesize an implicit full-query phrase for multi-word non-OR queries
+    // so exact contiguous phrase matches ALWAYS outrank scattered/repeated single words.
+    let full_phrase: Option<CompiledTerm> = if !parsed.has_or && phrase_eligible_count >= 2u64 && positive_text.len() > 0u64 {
+        .Some(gs_compile_literal_term(TermKind.Phrase, positive_text, false, false))
+    } else {
+        .None
+    }
+
+    let folder_folded: Vec<str> = []
     let f: u64 = 0u64
     while f < parsed.folder_filters.len() {
-        folder_lower.push(to_lower_ascii(parsed.folder_filters[f]))
+        folder_folded.push(gs_fold_smart(parsed.folder_filters[f]))
         f += 1u64
     }
-    let tag_lower: Vec<str> = []
+    let tag_folded: Vec<str> = []
     let tg: u64 = 0u64
     while tg < parsed.tag_filters.len() {
-        tag_lower.push(to_lower_ascii(parsed.tag_filters[tg]))
+        tag_folded.push(gs_fold_smart(parsed.tag_filters[tg]))
         tg += 1u64
     }
-    let title_lower: Vec<str> = []
+    let title_folded: Vec<str> = []
     let title_ip: Vec<regex.FastIcasePair> = []
     let ti: u64 = 0u64
     while ti < parsed.title_filters.len() {
-        let tl = to_lower_ascii(parsed.title_filters[ti])
+        let tl = gs_fold_smart(parsed.title_filters[ti])
         title_ip.push(regex.fast_icase_pair_new(tl))
-        title_lower.push(tl)
+        title_folded.push(tl)
         ti += 1u64
     }
 
     CompiledQuery {
         parsed: parsed.clone(),
         terms,
-        folder_lower,
-        tag_lower,
-        title_lower,
+        full_phrase,
+        positive_count,
+        positive_text,
+        folder_folded,
+        tag_folded,
+        title_folded,
         title_ip,
     }
 }
 
 // ============================================================================
-// Document Matching, Ranking, and Multi-Line Context Snippets
+// Document Matching, Tiered Ranking, and Smart Best-Snippet Selection
 // ============================================================================
 
-priv fn gs_find_next(term: CompiledTerm, hay: str, from: u64) -> Option<(u64, u64)> {
+priv fn gs_find_next_opt(
+    term: CompiledTerm,
+    hay: str,
+    from: u64,
+    hay_ascii: bool,
+) -> Option<(u64, u64)> {
     let hlen = hay.len()
     if from > hlen {
         return .None
@@ -403,63 +704,75 @@ priv fn gs_find_next(term: CompiledTerm, hay: str, from: u64) -> Option<(u64, u6
     if term.use_rx {
         match term.rx {
             .Some(m) => {
-                match m.find_bytes_at(hay, from) {
+                let safe_from = gs_clamp_boundary(hay, from)
+                match m.find_bytes_at(hay, safe_from) {
                     .Some(sp) => .Some((sp.lo, sp.hi)),
                     .None => .None,
                 }
             }
             .None => .None,
         }
-    } else {
-        let mlen = term.text.len()
+    } else if hay_ascii && term.folded_is_ascii {
+        let mlen = term.folded.len()
         if mlen == 0u64 || from + mlen > hlen {
             return .None
         }
         let starts = (hlen - mlen) + 1u64
-        let hit = if term.case_sensitive {
-            regex.fast_lit_find_from(hay, from, starts, term.text, term.lp)
-        } else {
-            regex.fast_icase_find_from(hay, from, starts, term.text, term.ip)
-        }
+        let hit = regex.fast_icase_find_from(hay, from, starts, term.folded, term.ip)
         if hit < starts {
             .Some((hit, hit + mlen))
         } else {
             .None
         }
+    } else {
+        gs_fold_find_from(hay, from, term.folded)
     }
 }
 
-priv fn gs_contains_ci_pair(hay: str, needle_lower: str, ip: regex.FastIcasePair) -> bool {
-    let nlen = needle_lower.len()
+priv fn gs_find_folded_opt(
+    hay: str,
+    needle_folded: str,
+    ip: regex.FastIcasePair,
+    hay_ascii: bool,
+) -> Option<(u64, u64)> {
+    let nlen = needle_folded.len()
     if nlen == 0u64 {
-        return true
+        return .None
     }
-    if nlen > hay.len() {
-        return false
+    if hay_ascii && std.bytes.is_ascii(needle_folded) {
+        if nlen > hay.len() {
+            return .None
+        }
+        let starts = (hay.len() - nlen) + 1u64
+        let hit = regex.fast_icase_find_from(hay, 0u64, starts, needle_folded, ip)
+        if hit < starts {
+            .Some((hit, hit + nlen))
+        } else {
+            .None
+        }
+    } else {
+        gs_fold_find_from(hay, 0u64, needle_folded)
     }
-    let starts = (hay.len() - nlen) + 1u64
-    regex.fast_icase_find_from(hay, 0u64, starts, needle_lower, ip) < starts
 }
 
-priv fn gs_folder_matches(meta_folder: str, filter_lower: str) -> bool {
-    let mf = to_lower_ascii(meta_folder)
-    if mf == filter_lower {
+priv fn gs_folder_matches(meta_folder: str, filter_folded: str) -> bool {
+    let mf = gs_fold_smart(meta_folder)
+    if mf == filter_folded {
         return true
     }
-    let flen = filter_lower.len()
-    if mf.len() > flen && std.text.starts_with(mf, filter_lower) && mf.byte(flen) == 0x2Fu8 {
+    let flen = filter_folded.len()
+    if mf.len() > flen && std.text.starts_with(mf, filter_folded) && mf.byte(flen) == 0x2Fu8 {
         return true
     }
     false
 }
 
 priv fn gs_meta_filters_match(cq: CompiledQuery, meta: bloodnote.types.NoteMeta) -> bool {
-    // folder: filter (OR across multiple folder: filters if given, or exact/prefix)
-    if cq.folder_lower.len() > 0u64 {
+    if cq.folder_folded.len() > 0u64 {
         let matched = false
         let i: u64 = 0u64
-        while i < cq.folder_lower.len() {
-            if gs_folder_matches(meta.folder, cq.folder_lower[i]) {
+        while i < cq.folder_folded.len() {
+            if gs_folder_matches(meta.folder, cq.folder_folded[i]) {
                 matched = true
                 break
             }
@@ -469,14 +782,13 @@ priv fn gs_meta_filters_match(cq: CompiledQuery, meta: bloodnote.types.NoteMeta)
             return false
         }
     }
-    // tag: filters (all specified tags must be present)
     let tg: u64 = 0u64
-    while tg < cq.tag_lower.len() {
-        let want = cq.tag_lower[tg]
+    while tg < cq.tag_folded.len() {
+        let want = cq.tag_folded[tg]
         let found = false
         let j: u64 = 0u64
         while j < meta.tags.len() {
-            if to_lower_ascii(meta.tags[j]) == want {
+            if gs_fold_smart(meta.tags[j]) == want {
                 found = true
                 break
             }
@@ -487,7 +799,6 @@ priv fn gs_meta_filters_match(cq: CompiledQuery, meta: bloodnote.types.NoteMeta)
         }
         tg += 1u64
     }
-    // updated: filters (all must match)
     let u: u64 = 0u64
     while u < cq.parsed.updated_filters.len() {
         if !cq.parsed.updated_filters[u].matches(meta.updated_at) {
@@ -495,13 +806,15 @@ priv fn gs_meta_filters_match(cq: CompiledQuery, meta: bloodnote.types.NoteMeta)
         }
         u += 1u64
     }
-    // title: filters (all must appear in title, case-insensitive)
-    let ti: u64 = 0u64
-    while ti < cq.title_lower.len() {
-        if !gs_contains_ci_pair(meta.title, cq.title_lower[ti], cq.title_ip[ti]) {
-            return false
+    if cq.title_folded.len() > 0u64 {
+        let title_ascii = std.bytes.is_ascii(meta.title)
+        let ti: u64 = 0u64
+        while ti < cq.title_folded.len() {
+            if gs_find_folded_opt(meta.title, cq.title_folded[ti], cq.title_ip[ti], title_ascii) is .None {
+                return false
+            }
+            ti += 1u64
         }
-        ti += 1u64
     }
     true
 }
@@ -543,26 +856,32 @@ priv fn gs_clamp_snippet_bounds(
     match_lo: u64,
     match_hi: u64,
 ) -> (u64, u64) {
-    let max_snip: u64 = 4096u64
-    if ce <= cs || (ce - cs) <= max_snip {
-        return (cs, ce)
+    let n = body.len()
+    let c_s = gs_clamp_boundary(body, cs)
+    let c_e = gs_clamp_boundary(body, ce)
+    if c_e <= c_s {
+        return (c_s, c_s)
     }
-    let mlo = if match_lo < cs { cs } else if match_lo > ce { ce } else { match_lo }
-    let mhi = if match_hi < mlo { mlo } else if match_hi > ce { ce } else { match_hi }
+    let max_snip: u64 = 4096u64
+    if (c_e - c_s) <= max_snip {
+        return (c_s, c_e)
+    }
+    let mlo = gs_clamp_boundary(body, if match_lo < c_s { c_s } else if match_lo > c_e { c_e } else { match_lo })
+    let mhi = gs_clamp_boundary(body, if match_hi < mlo { mlo } else if match_hi > c_e { c_e } else { match_hi })
     let mlen = mhi - mlo
     if mlen >= max_snip {
         return (mlo, mhi)
     }
     let pad = (max_snip - mlen) / 2u64
-    let new_s = if mlo >= cs + pad { mlo - pad } else { cs }
-    let new_e = if new_s + max_snip <= ce { new_s + max_snip } else { ce }
-    // Back off from UTF-8 continuation bytes so slice stays valid UTF-8.
-    let n = body.len()
-    while new_s > cs && new_s < n && (body.byte(new_s) & 0xC0u8) == 0x80u8 {
-        new_s -= 1u64
+    let new_s = if mlo >= c_s + pad { mlo - pad } else { c_s }
+    let new_e = if new_s + max_snip <= c_e { new_s + max_snip } else { c_e }
+    new_s = gs_clamp_boundary(body, new_s)
+    new_e = gs_clamp_boundary(body, new_e)
+    if new_e < new_s {
+        new_e = new_s
     }
-    while new_e > new_s && new_e < n && (body.byte(new_e) & 0xC0u8) == 0x80u8 {
-        new_e -= 1u64
+    if new_e > n {
+        new_e = n
     }
     (new_s, new_e)
 }
@@ -590,7 +909,7 @@ priv fn gs_expand_context_bounds(
     let lines_back: u64 = 0u64
     let steps_b: u64 = 0u64
     while steps_b < context_lines && s > 0u64 {
-        s -= 1u64 // step over preceding '\n'
+        s -= 1u64
         while s > 0u64 && body.byte(s - 1u64) != 10u8 {
             s -= 1u64
         }
@@ -601,7 +920,7 @@ priv fn gs_expand_context_bounds(
     let n = body.len()
     let steps_f: u64 = 0u64
     while steps_f < context_lines && e < n {
-        e += 1u64 // step over '\n'
+        e += 1u64
         while e < n && body.byte(e) != 10u8 {
             e += 1u64
         }
@@ -610,33 +929,7 @@ priv fn gs_expand_context_bounds(
     (s, e, lines_back)
 }
 
-priv fn gs_collect_highlights(cq: CompiledQuery, text: str) -> Vec<bloodnote.types.HighlightSpan> {
-    let spans: Vec<bloodnote.types.HighlightSpan> = []
-    let t: u64 = 0u64
-    while t < cq.terms.len() {
-        let term = cq.terms[t]
-        if !term.negated {
-            let pos: u64 = 0u64
-            let guard: u64 = 0u64
-            while pos <= text.len() && guard < 32u64 {
-                guard += 1u64
-                match gs_find_next(term, text, pos) {
-                    .Some((lo, hi)) => {
-                        if hi > lo {
-                            spans.push(bloodnote.types.HighlightSpan { start: lo, end: hi })
-                            pos = hi
-                        } else {
-                            pos = lo + 1u64
-                        }
-                    }
-                    .None => break,
-                }
-            }
-        }
-        t += 1u64
-    }
-    // Also highlight title: filter terms when used on title text
-    // Sort spans by (start ASC, end ASC)
+priv fn gs_sort_and_merge_spans(mut spans: Vec<bloodnote.types.HighlightSpan>, max_len: u64) -> Vec<bloodnote.types.HighlightSpan> {
     let n = spans.len()
     let i: u64 = 1u64
     while i < n {
@@ -649,22 +942,23 @@ priv fn gs_collect_highlights(cq: CompiledQuery, text: str) -> Vec<bloodnote.typ
         spans[j] = key
         i += 1u64
     }
-    // Merge overlapping spans
     let merged: Vec<bloodnote.types.HighlightSpan> = []
     let k: u64 = 0u64
     while k < n {
         let sp = spans[k]
-        if merged.len() == 0u64 {
-            merged.push(sp)
-        } else {
-            let last_idx = merged.len() - 1u64
-            let prev = merged[last_idx]
-            if sp.start <= prev.end {
-                if sp.end > prev.end {
-                    merged[last_idx] = bloodnote.types.HighlightSpan { start: prev.start, end: sp.end }
-                }
-            } else {
+        if sp.end > sp.start && sp.end <= max_len {
+            if merged.len() == 0u64 {
                 merged.push(sp)
+            } else {
+                let last_idx = merged.len() - 1u64
+                let prev = merged[last_idx]
+                if sp.start <= prev.end {
+                    if sp.end > prev.end {
+                        merged[last_idx] = bloodnote.types.HighlightSpan { start: prev.start, end: sp.end }
+                    }
+                } else {
+                    merged.push(sp)
+                }
             }
         }
         k += 1u64
@@ -672,174 +966,520 @@ priv fn gs_collect_highlights(cq: CompiledQuery, text: str) -> Vec<bloodnote.typ
     merged
 }
 
+priv fn gs_push_term_highlights(
+    term: CompiledTerm,
+    text: str,
+    text_ascii: bool,
+    mut spans: Vec<bloodnote.types.HighlightSpan>,
+) {
+    let tlen = text.len()
+    let pos: u64 = 0u64
+    let guard: u64 = 0u64
+    while pos <= tlen && guard < 32u64 {
+        guard += 1u64
+        match gs_find_next_opt(term, text, pos, text_ascii) {
+            .Some((lo, hi)) => {
+                if hi > lo && hi <= tlen {
+                    let clo = gs_clamp_boundary(text, lo)
+                    let chi = gs_clamp_boundary(text, hi)
+                    if chi > clo {
+                        spans.push(bloodnote.types.HighlightSpan { start: clo, end: chi })
+                    }
+                    pos = hi
+                } else {
+                    let next_pos = gs_next_char_boundary(text, lo)
+                    if next_pos <= pos {
+                        break
+                    }
+                    pos = next_pos
+                }
+            }
+            .None => break,
+        }
+    }
+}
+
+priv fn gs_collect_highlights(cq: CompiledQuery, text: str) -> Vec<bloodnote.types.HighlightSpan> {
+    let text_ascii = std.bytes.is_ascii(text)
+    let spans: Vec<bloodnote.types.HighlightSpan> = []
+    if cq.full_phrase is .Some(fp) {
+        gs_push_term_highlights(fp, text, text_ascii, mut spans)
+    }
+    let t: u64 = 0u64
+    while t < cq.terms.len() {
+        let term = cq.terms[t]
+        if !term.negated {
+            gs_push_term_highlights(term, text, text_ascii, mut spans)
+        }
+        t += 1u64
+    }
+    gs_sort_and_merge_spans(mut spans, text.len())
+}
+
 priv fn gs_collect_title_filter_highlights(cq: CompiledQuery, title: str) -> Vec<bloodnote.types.HighlightSpan> {
-    let out = gs_collect_highlights(cq, title)
+    let title_ascii = std.bytes.is_ascii(title)
+    let spans: Vec<bloodnote.types.HighlightSpan> = []
+    if cq.full_phrase is .Some(fp) {
+        gs_push_term_highlights(fp, title, title_ascii, mut spans)
+    }
+    let t: u64 = 0u64
+    while t < cq.terms.len() {
+        let term = cq.terms[t]
+        if !term.negated {
+            gs_push_term_highlights(term, title, title_ascii, mut spans)
+        }
+        t += 1u64
+    }
     let i: u64 = 0u64
-    while i < cq.title_lower.len() {
-        let needle = cq.title_lower[i]
-        let nlen = needle.len()
-        if nlen > 0u64 && nlen <= title.len() {
-            let ip = regex.fast_icase_pair_new(needle)
-            let starts = (title.len() - nlen) + 1u64
-            let hit = regex.fast_icase_find_from(title, 0u64, starts, needle, ip)
-            if hit < starts {
-                out.push(bloodnote.types.HighlightSpan { start: hit, end: hit + nlen })
+    while i < cq.title_folded.len() {
+        if gs_find_folded_opt(title, cq.title_folded[i], cq.title_ip[i], title_ascii) is .Some((lo, hi)) {
+            let clo = gs_clamp_boundary(title, lo)
+            let chi = gs_clamp_boundary(title, hi)
+            if chi > clo {
+                spans.push(bloodnote.types.HighlightSpan { start: clo, end: chi })
             }
         }
         i += 1u64
     }
-    out
+    gs_sort_and_merge_spans(mut spans, title.len())
 }
 
 priv fn gs_make_excerpt_snippet(body: str) -> bloodnote.types.SearchSnippet {
     let n = body.len()
     let end = if n > 160u64 { 160u64 } else { n }
-    // Back off from UTF-8 continuation bytes
-    while end > 0u64 && end < n && (body.byte(end) & 0xC0u8) == 0x80u8 {
-        end -= 1u64
-    }
+    end = gs_clamp_boundary(body, end)
     bloodnote.types.SearchSnippet {
         line: 0u64,
         byte_offset: 0u64,
-        text: body[0..end].clone(),
+        text: gs_safe_slice(body, 0u64, end),
         source: bloodnote.types.MatchSource.Body,
         highlights: [],
     }
 }
 
-priv fn gs_search_note_compiled(
+@derive(Copy)
+priv struct SnippetAnchor {
+    priv line_start: u64,
+    priv line_end: u64,
+    priv match_lo: u64,
+    priv match_hi: u64,
+    priv line_num: u64,
+    priv is_heading: bool,
+    priv is_phrase: bool,
+    priv is_word: bool,
+    priv score: i64,
+}
+
+@derive(Copy)
+priv struct TermOcc {
+    priv term_idx: u64,
+    priv line_start: u64,
+    priv match_lo: u64,
+    priv line_num: u64,
+}
+
+priv fn gs_find_anchor_idx(anchors: [SnippetAnchor], line_start: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < anchors.len {
+        if anchors[i].line_start == line_start {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn gs_sort_anchors(mut anchors: Vec<SnippetAnchor>) {
+    let n = anchors.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = anchors[i]
+        let j = i
+        while j > 0u64 && (anchors[j - 1u64].score < key.score || (anchors[j - 1u64].score == key.score && anchors[j - 1u64].line_start > key.line_start)) {
+            anchors[j] = anchors[j - 1u64]
+            j -= 1u64
+        }
+        anchors[j] = key
+        i += 1u64
+    }
+}
+
+priv fn gs_line_distinct_and_order(
+    occs: [TermOcc],
+    line_start: u64,
+    pos_count: u64,
+) -> (u64, bool) {
+    let distinct: u64 = 0u64
+    let in_order = true
+    let have_prev = false
+    let prev_lo: u64 = 0u64
+
+    let t: u64 = 0u64
+    while t < pos_count {
+        let found_any = false
+        let found_after_prev = false
+        let best_after: u64 = 0u64
+
+        let i: u64 = 0u64
+        while i < occs.len {
+            let o = occs[i]
+            if o.line_start == line_start && o.term_idx == t {
+                found_any = true
+                if !have_prev || o.match_lo > prev_lo {
+                    if !found_after_prev || o.match_lo < best_after {
+                        best_after = o.match_lo
+                        found_after_prev = true
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if found_any {
+            distinct += 1u64
+            if found_after_prev {
+                prev_lo = best_after
+                have_prev = true
+            } else {
+                in_order = false
+            }
+        } else {
+            in_order = false
+        }
+        t += 1u64
+    }
+    (distinct, in_order)
+}
+
+priv fn gs_has_3line_window(occs: [TermOcc], pos_count: u64) -> bool {
+    if pos_count < 2u64 || occs.len < pos_count {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < occs.len {
+        let win_lo = occs[i].line_num
+        let win_hi = win_lo + 2u64
+        let all_present = true
+        let t: u64 = 0u64
+        while t < pos_count {
+            let found = false
+            let j: u64 = 0u64
+            while j < occs.len {
+                let o = occs[j]
+                if o.term_idx == t && o.line_num >= win_lo && o.line_num <= win_hi {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found {
+                all_present = false
+                break
+            }
+            t += 1u64
+        }
+        if all_present {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn gs_diminishing_body_points(occ_index: u64) -> i64 {
+    if occ_index == 0u64 {
+        80i64
+    } else if occ_index == 1u64 {
+        30i64
+    } else if occ_index == 2u64 {
+        15i64
+    } else {
+        5i64
+    }
+}
+
+priv fn gs_search_note_impl(
     cq: CompiledQuery,
     meta: bloodnote.types.NoteMeta,
     body: str,
     opts: GlobalSearchOptions,
+    allow_partial: bool,
+    min_terms_required: u64,
+    fuzzy_title_bonus: i64,
 ) -> Option<bloodnote.types.SearchHit> {
     if !gs_meta_filters_match(cq, meta) {
         return .None
     }
 
-    let score: i64 = if meta.pinned { 50i64 } else { 0i64 }
-    let match_count: u64 = 0u64
-    let snippets: Vec<bloodnote.types.SearchSnippet> = []
-    let used_starts: Vec<u64> = []
-    let used_ends: Vec<u64> = []
-    let title_matched = false
+    let title_ascii = std.bytes.is_ascii(meta.title)
+    let body_ascii = std.bytes.is_ascii(body)
 
-    // Count title: filter bonus
-    if cq.title_lower.len() > 0u64 {
-        score += 1000i64 * cq.title_lower.len().to_i64()
-        match_count += cq.title_lower.len()
+    // Short-circuit negated terms before doing any scoring or snippet work.
+    let nt: u64 = 0u64
+    while nt < cq.terms.len() {
+        let term = cq.terms[nt]
+        if term.negated {
+            if gs_find_next_opt(term, meta.title, 0u64, title_ascii) is .Some(_) {
+                return .None
+            }
+            if gs_find_next_opt(term, body, 0u64, body_ascii) is .Some(_) {
+                return .None
+            }
+        }
+        nt += 1u64
+    }
+
+    let score: i64 = if meta.pinned { 20i64 } else { 0i64 }
+    let match_count: u64 = 0u64
+    let title_matched = false
+    let exact_case_bonus_taken = false
+    let phrase_in_title = false
+    let phrase_in_heading = false
+    let phrase_in_body = false
+    let title_distinct_terms: u64 = 0u64
+
+    let anchors: Vec<SnippetAnchor> = []
+    let term_occs: Vec<TermOcc> = []
+    let track_multi = cq.positive_count >= 2u64
+
+    // title: filter bonus
+    if cq.title_folded.len() > 0u64 {
+        score += 600i64 * cq.title_folded.len().to_i64()
+        match_count += cq.title_folded.len()
         title_matched = true
     }
 
-    let has_positive_terms = false
-    let any_positive_matched = false
-    let all_required_matched = true
-    let body_score_acc: i64 = 0i64
-
-    let t: u64 = 0u64
-    while t < cq.terms.len() {
-        let term = cq.terms[t]
-        let in_title = gs_find_next(term, meta.title, 0u64)
-
-        if term.negated {
-            // Short-circuit before scanning a potentially massive body.
-            if in_title is .Some(_) {
-                return .None
+    // Full contiguous query phrase scoring (implicit or multi-term)
+    if cq.full_phrase is .Some(fp) {
+        let trimmed_title_folded = gs_fold_smart(std.text.trim(meta.title))
+        if gs_find_next_opt(fp, meta.title, 0u64, title_ascii) is .Some((tlo, thi)) {
+            if trimmed_title_folded == fp.folded {
+                score += 12_000i64
+            } else {
+                score += 7_000i64
             }
-            if gs_find_next(term, body, 0u64) is .Some(_) {
-                return .None
-            }
-            t += 1u64
-            continue
-        }
-
-        let first_body = gs_find_next(term, body, 0u64)
-        has_positive_terms = true
-        let term_hit = (in_title is .Some(_)) || (first_body is .Some(_))
-        if term_hit {
-            any_positive_matched = true
-        } else if !cq.parsed.has_or {
-            all_required_matched = false
-            return .None
-        }
-
-        if in_title is .Some(_) {
-            score += 1000i64
-            match_count += 1u64
+            phrase_in_title = true
             title_matched = true
+            match_count += 1u64
+            if !exact_case_bonus_taken && gs_exact_bytes_eq(meta.title, tlo, thi, fp.text) {
+                score += 30i64
+                exact_case_bonus_taken = true
+            }
         }
 
-        // Scan body occurrences for ranking & snippet extraction (capped for speed).
-        if first_body is .Some((b_lo, b_hi)) {
-            let pos = b_lo
-            let cur_lo = b_lo
-            let cur_hi = b_hi
-            let seen_in_body: u64 = 0u64
-            let heading_bonus_taken = false
-            let line_cursor_off: u64 = 0u64
-            let line_cursor_num: u64 = 0u64
-            while seen_in_body < 12u64 {
+        if gs_find_next_opt(fp, body, 0u64, body_ascii) is .Some((pb_lo, pb_hi)) {
+            let cur_lo = pb_lo
+            let cur_hi = pb_hi
+            let seen_phrase: u64 = 0u64
+            let p_line_off: u64 = 0u64
+            let p_line_num: u64 = 0u64
+            while seen_phrase < 8u64 {
                 let (ls, le) = gs_line_bounds_at(body, cur_lo)
                 let is_heading = gs_is_atx_heading_line(body, ls, le)
+                let is_ww = gs_is_word_boundary(body, cur_lo, cur_hi)
+                let ln = if ls >= p_line_off {
+                    p_line_num + gs_count_lines_range(body, p_line_off, ls)
+                } else {
+                    gs_count_lines_range(body, 0u64, ls)
+                }
+                p_line_off = ls
+                p_line_num = ln
+
                 if is_heading {
-                    if !heading_bonus_taken {
-                        score += 400i64
-                        heading_bonus_taken = true
+                    if !phrase_in_heading {
+                        score += 4_500i64
+                        phrase_in_heading = true
                     }
-                } else if body_score_acc < 1000i64 {
-                    body_score_acc += 100i64
+                } else if !phrase_in_body {
+                    score += 3_500i64
+                    phrase_in_body = true
                 }
-                match_count += 1u64
-                seen_in_body += 1u64
+                if !exact_case_bonus_taken && gs_exact_bytes_eq(body, cur_lo, cur_hi, fp.text) {
+                    score += 30i64
+                    exact_case_bonus_taken = true
+                }
 
-                // Add snippet if under cap and not overlapping an existing snippet
-                if snippets.len() < opts.max_snippets_per_note {
-                    let (raw_cs, raw_ce, _back) = gs_expand_context_bounds(body, ls, le, opts.context_lines)
-                    let (cs, ce) = gs_clamp_snippet_bounds(body, raw_cs, raw_ce, cur_lo, cur_hi)
-                    let overlaps = false
-                    let si: u64 = 0u64
-                    while si < used_starts.len() {
-                        if cs <= used_ends[si] && ce >= used_starts[si] {
-                            overlaps = true
-                            break
-                        }
-                        si += 1u64
-                    }
-                    if !overlaps {
-                        let snippet_text = body[cs..ce].clone()
-                        let hls = gs_collect_highlights(cq, snippet_text)
-                        let line_num = if cs >= line_cursor_off {
-                            line_cursor_num + gs_count_lines_range(body, line_cursor_off, cs)
-                        } else {
-                            gs_count_lines_range(body, 0u64, cs)
-                        }
-                        line_cursor_off = cs
-                        line_cursor_num = line_num
-                        let src = if is_heading {
-                            bloodnote.types.MatchSource.Heading
-                        } else {
-                            bloodnote.types.MatchSource.Body
-                        }
-                        snippets.push(bloodnote.types.SearchSnippet {
-                            line: line_num,
-                            byte_offset: cs,
-                            text: snippet_text,
-                            source: src,
-                            highlights: hls,
+                if anchors.len() < 32u64 {
+                    if gs_find_anchor_idx(anchors.view_of(), ls) is .None {
+                        anchors.push(SnippetAnchor {
+                            line_start: ls,
+                            line_end: le,
+                            match_lo: cur_lo,
+                            match_hi: cur_hi,
+                            line_num: ln,
+                            is_heading,
+                            is_phrase: true,
+                            is_word: is_ww,
+                            score: 0i64,
                         })
-                        used_starts.push(cs)
-                        used_ends.push(ce)
                     }
                 }
 
-                pos = if cur_hi > cur_lo { cur_hi } else { cur_lo + 1u64 }
-                match gs_find_next(term, body, pos) {
+                seen_phrase += 1u64
+                let next_pos = if cur_hi > cur_lo { cur_hi } else { gs_next_char_boundary(body, cur_lo) }
+                if next_pos <= cur_lo {
+                    break
+                }
+                match gs_find_next_opt(fp, body, next_pos, body_ascii) {
                     .Some((nlo, nhi)) => {
                         cur_lo = nlo
                         cur_hi = nhi
                     }
                     .None => break,
                 }
+            }
+        }
+    }
+
+    // Per-term evaluation with strict diminishing returns
+    let has_positive_terms = false
+    let any_positive_matched = false
+    let matched_positive_terms: u64 = 0u64
+    let pos_idx: u64 = 0u64
+    let trimmed_title_folded = gs_fold_smart(std.text.trim(meta.title))
+
+    let t: u64 = 0u64
+    while t < cq.terms.len() {
+        let term = cq.terms[t]
+        if term.negated {
+            t += 1u64
+            continue
+        }
+        has_positive_terms = true
+        let cur_pos_idx = pos_idx
+        pos_idx += 1u64
+
+        let in_title = gs_find_next_opt(term, meta.title, 0u64, title_ascii)
+        let first_body = gs_find_next_opt(term, body, 0u64, body_ascii)
+        let term_hit = (in_title is .Some(_)) || (first_body is .Some(_))
+
+        if term_hit {
+            any_positive_matched = true
+            matched_positive_terms += 1u64
+        } else if !allow_partial && !cq.parsed.has_or {
+            return .None
+        }
+
+        if in_title is .Some((tlo, thi)) {
+            title_matched = true
+            title_distinct_terms += 1u64
+            match_count += 1u64
+            if cq.positive_count == 1u64 && trimmed_title_folded == term.folded {
+                score += 12_000i64
+            } else {
+                score += 600i64
+                if gs_is_word_boundary(meta.title, tlo, thi) {
+                    score += 150i64
+                }
+            }
+            if !exact_case_bonus_taken && cq.positive_count == 1u64 && gs_exact_bytes_eq(meta.title, tlo, thi, term.text) {
+                score += 30i64
+                exact_case_bonus_taken = true
+            }
+        }
+
+        if first_body is .Some((b_lo, b_hi)) {
+            let cur_lo = b_lo
+            let cur_hi = b_hi
+            let seen_in_body: u64 = 0u64
+            let body_occ_count: u64 = 0u64
+            let term_body_score: i64 = 0i64
+            let body_word_bonus_taken = false
+            let heading_bonus_taken = false
+            let heading_word_bonus_taken = false
+            let line_cursor_off: u64 = 0u64
+            let line_cursor_num: u64 = 0u64
+            let max_scan: u64 = if track_multi { 16u64 } else { 12u64 }
+
+            while seen_in_body < max_scan {
+                let (ls, le) = gs_line_bounds_at(body, cur_lo)
+                let is_heading = gs_is_atx_heading_line(body, ls, le)
+                let is_ww = gs_is_word_boundary(body, cur_lo, cur_hi)
+
+                if is_heading {
+                    if !heading_bonus_taken {
+                        score += 250i64
+                        heading_bonus_taken = true
+                    }
+                    if is_ww && !heading_word_bonus_taken {
+                        score += 75i64
+                        heading_word_bonus_taken = true
+                    }
+                } else {
+                    if term_body_score < 150i64 {
+                        let add = gs_diminishing_body_points(body_occ_count)
+                        term_body_score += add
+                        if term_body_score > 150i64 {
+                            term_body_score = 150i64
+                        }
+                    }
+                    body_occ_count += 1u64
+                    if is_ww && !body_word_bonus_taken {
+                        body_word_bonus_taken = true
+                    }
+                }
+                if !exact_case_bonus_taken && cq.positive_count == 1u64 && gs_exact_bytes_eq(body, cur_lo, cur_hi, term.text) {
+                    score += 30i64
+                    exact_case_bonus_taken = true
+                }
+                match_count += 1u64
+
+                let ln = if ls >= line_cursor_off {
+                    line_cursor_num + gs_count_lines_range(body, line_cursor_off, ls)
+                } else {
+                    gs_count_lines_range(body, 0u64, ls)
+                }
+                line_cursor_off = ls
+                line_cursor_num = ln
+
+                if track_multi && term_occs.len() < 256u64 {
+                    term_occs.push(TermOcc {
+                        term_idx: cur_pos_idx,
+                        line_start: ls,
+                        match_lo: cur_lo,
+                        line_num: ln,
+                    })
+                }
+
+                if anchors.len() < 32u64 && seen_in_body < 8u64 {
+                    match gs_find_anchor_idx(anchors.view_of(), ls) {
+                        .Some(aidx) => {
+                            if is_ww && !anchors[aidx].is_word {
+                                anchors[aidx].is_word = true
+                            }
+                        }
+                        .None => {
+                            anchors.push(SnippetAnchor {
+                                line_start: ls,
+                                line_end: le,
+                                match_lo: cur_lo,
+                                match_hi: cur_hi,
+                                line_num: ln,
+                                is_heading,
+                                is_phrase: false,
+                                is_word: is_ww,
+                                score: 0i64,
+                            })
+                        }
+                    }
+                }
+
+                seen_in_body += 1u64
+                let pos = if cur_hi > cur_lo { cur_hi } else { gs_next_char_boundary(body, cur_lo) }
+                if pos <= cur_lo {
+                    break
+                }
+                match gs_find_next_opt(term, body, pos, body_ascii) {
+                    .Some((nlo, nhi)) => {
+                        cur_lo = nlo
+                        cur_hi = nhi
+                    }
+                    .None => break,
+                }
+            }
+
+            score += term_body_score
+            if body_word_bonus_taken {
+                score += 120i64
             }
         }
         t += 1u64
@@ -850,41 +1490,151 @@ priv fn gs_search_note_compiled(
             if !any_positive_matched {
                 return .None
             }
-        } else if !all_required_matched {
+        } else if allow_partial {
+            if matched_positive_terms < min_terms_required && fuzzy_title_bonus <= 0i64 {
+                return .None
+            }
+        } else if matched_positive_terms < cq.positive_count {
             return .None
         }
     }
 
-    score += body_score_acc
+    // Score candidate snippet anchors & compute multi-term proximity bonuses
+    let has_same_line_ordered = false
+    let has_same_line_any = false
+    let ai: u64 = 0u64
+    while ai < anchors.len() {
+        let a = anchors[ai]
+        let distinct: u64 = 1u64
+        if track_multi {
+            let (d, in_ord) = gs_line_distinct_and_order(term_occs.view_of(), a.line_start, cq.positive_count)
+            distinct = d
+            if distinct == cq.positive_count {
+                if in_ord {
+                    has_same_line_ordered = true
+                } else {
+                    has_same_line_any = true
+                }
+            }
+        }
+        let s_score: i64 = 0i64
+        if a.is_phrase {
+            s_score += 5_000i64
+        }
+        s_score += distinct.to_i64() * 600i64
+        if a.is_heading {
+            s_score += 200i64
+        }
+        if a.is_word {
+            s_score += 100i64
+        }
+        anchors[ai].score = s_score
+        ai += 1u64
+    }
 
-    // Prepend title snippet if title matched and snippet cap allows.
-    if title_matched && opts.max_snippets_per_note > 0u64 {
+    if track_multi {
+        if has_same_line_ordered {
+            score += 1_800i64
+        } else if has_same_line_any {
+            score += 1_200i64
+        } else if gs_has_3line_window(term_occs.view_of(), cq.positive_count) {
+            score += 600i64
+        }
+    }
+
+    // Partial/fuzzy fallback coverage scaling
+    if allow_partial {
+        if fuzzy_title_bonus > 0i64 && matched_positive_terms == 0u64 {
+            score += fuzzy_title_bonus
+            title_matched = true
+        } else if cq.positive_count > 0u64 && matched_positive_terms < cq.positive_count {
+            score = (score * matched_positive_terms.to_i64()) / cq.positive_count.to_i64()
+        }
+    }
+
+    // Select the top `max_snippets_per_note` non-overlapping snippets by relevance score.
+    gs_sort_anchors(mut anchors)
+
+    let snippets: Vec<bloodnote.types.SearchSnippet> = []
+    let used_starts: Vec<u64> = []
+    let used_ends: Vec<u64> = []
+    let title_score: i64 = (if phrase_in_title { 5_000i64 } else { 0i64 })
+        + title_distinct_terms.to_i64() * 600i64
+        + 300i64
+    let best_body_score: i64 = if anchors.len() > 0u64 { anchors[0u64].score } else { -1i64 }
+    let title_pending = title_matched && opts.max_snippets_per_note > 0u64
+
+    if title_pending && (anchors.len() == 0u64 || title_score >= best_body_score) {
         let thls = gs_collect_title_filter_highlights(cq, meta.title)
-        let title_snip = bloodnote.types.SearchSnippet {
+        snippets.push(bloodnote.types.SearchSnippet {
             line: 0u64,
             byte_offset: 0u64,
             text: meta.title.clone(),
             source: bloodnote.types.MatchSource.Title,
             highlights: thls,
+        })
+        title_pending = false
+    }
+
+    let k: u64 = 0u64
+    while k < anchors.len() && snippets.len() < opts.max_snippets_per_note {
+        let a = anchors[k]
+        if title_pending && title_score >= a.score {
+            let thls = gs_collect_title_filter_highlights(cq, meta.title)
+            snippets.push(bloodnote.types.SearchSnippet {
+                line: 0u64,
+                byte_offset: 0u64,
+                text: meta.title.clone(),
+                source: bloodnote.types.MatchSource.Title,
+                highlights: thls,
+            })
+            title_pending = false
+            if snippets.len() >= opts.max_snippets_per_note {
+                break
+            }
         }
-        if snippets.len() == 0u64 {
-            snippets.push(title_snip)
-        } else {
-            // Put Title snippet at index 0 so UI displays the highest-weight match first.
-            let keep_body = if snippets.len() + 1u64 > opts.max_snippets_per_note {
-                opts.max_snippets_per_note - 1u64
+        let (raw_cs, raw_ce, _back) = gs_expand_context_bounds(body, a.line_start, a.line_end, opts.context_lines)
+        let (cs, ce) = gs_clamp_snippet_bounds(body, raw_cs, raw_ce, a.match_lo, a.match_hi)
+        let overlaps = false
+        let si: u64 = 0u64
+        while si < used_starts.len() {
+            if cs <= used_ends[si] && ce >= used_starts[si] {
+                overlaps = true
+                break
+            }
+            si += 1u64
+        }
+        if !overlaps {
+            let snippet_text = gs_safe_slice(body, cs, ce)
+            let hls = gs_collect_highlights(cq, snippet_text)
+            let line_num = gs_count_lines_range(body, 0u64, cs)
+            let src = if a.is_heading {
+                bloodnote.types.MatchSource.Heading
             } else {
-                snippets.len()
+                bloodnote.types.MatchSource.Body
             }
-            let reordered: Vec<bloodnote.types.SearchSnippet> = Vec.with_capacity(keep_body + 1u64)
-            reordered.push(title_snip)
-            let si: u64 = 0u64
-            while si < keep_body {
-                reordered.push(snippets[si].clone())
-                si += 1u64
-            }
-            snippets = move reordered
+            snippets.push(bloodnote.types.SearchSnippet {
+                line: line_num,
+                byte_offset: cs,
+                text: snippet_text,
+                source: src,
+                highlights: hls,
+            })
+            used_starts.push(cs)
+            used_ends.push(ce)
         }
+        k += 1u64
+    }
+
+    if title_pending && snippets.len() < opts.max_snippets_per_note {
+        let thls = gs_collect_title_filter_highlights(cq, meta.title)
+        snippets.push(bloodnote.types.SearchSnippet {
+            line: 0u64,
+            byte_offset: 0u64,
+            text: meta.title.clone(),
+            source: bloodnote.types.MatchSource.Title,
+            highlights: thls,
+        })
     }
 
     if snippets.len() == 0u64 && body.len() > 0u64 {
@@ -900,6 +1650,15 @@ priv fn gs_search_note_compiled(
         match_count,
         snippets,
     })
+}
+
+priv fn gs_search_note_compiled(
+    cq: CompiledQuery,
+    meta: bloodnote.types.NoteMeta,
+    body: str,
+    opts: GlobalSearchOptions,
+) -> Option<bloodnote.types.SearchHit> {
+    gs_search_note_impl(cq, meta, body, opts, false, cq.positive_count, 0i64)
 }
 
 /// Evaluates a parsed query against a single note's metadata and Markdown body.
@@ -958,48 +1717,39 @@ priv fn gs_collect_candidate_metas(
     max_candidates: u64,
 ) -> Vec<bloodnote.types.NoteMeta> needs { sql.Db } fails { bloodnote.types.NoteError } {
     let fts_q = cq.parsed.to_fts_query()
-    let first_folder: Option<str> = if cq.parsed.folder_filters.len() == 1u64 {
-        .Some(cq.parsed.folder_filters[0u64].clone())
-    } else {
-        .None
-    }
-    let first_tag: Option<str> = if cq.parsed.tag_filters.len() == 1u64 {
-        .Some(cq.parsed.tag_filters[0u64].clone())
-    } else {
-        .None
-    }
 
-    // Fast path 1: FTS5 conjunction query
+    // Fast path 1: FTS5 phrase-first + conjunction query
     if fts_q.len() > 0u64 {
-        let ids = bloodnote.storage.fts_candidate_ids(fts_q, max_candidates)?
-        let metas: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(ids.len())
+        let seen: Vec<str> = []
+        if cq.full_phrase is .Some(fp) {
+            let phrase_ids = bloodnote.storage.fts_phrase_candidate_ids(fp.text, max_candidates)?
+            let p: u64 = 0u64
+            while p < phrase_ids.len() {
+                if !gs_vec_contains(seen.view_of(), phrase_ids[p]) {
+                    seen.push(phrase_ids[p].clone())
+                }
+                p += 1u64
+            }
+        }
+        if seen.len() < max_candidates {
+            let ids = bloodnote.storage.fts_candidate_ids(fts_q, max_candidates)?
+            let j: u64 = 0u64
+            while j < ids.len() && seen.len() < max_candidates {
+                if !gs_vec_contains(seen.view_of(), ids[j]) {
+                    seen.push(ids[j].clone())
+                }
+                j += 1u64
+            }
+        }
+        let metas: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(seen.len())
         let i: u64 = 0u64
-        while i < ids.len() {
-            if bloodnote.storage.get_note_meta(ids[i])? is .Some(m) {
+        while i < seen.len() {
+            if bloodnote.storage.get_note_meta(seen[i])? is .Some(m) {
                 if gs_meta_filters_match(cq, m) {
                     metas.push(m)
                 }
             }
             i += 1u64
-        }
-        if metas.len() > 0u64 {
-            return metas
-        }
-        // Fuzzy title fallback when FTS finds 0 matches for a single plain term
-        if cq.parsed.terms.len() == 1u64 && !cq.parsed.has_regex && !cq.parsed.has_negation {
-            let all = bloodnote.storage.list_notes_meta(first_folder, first_tag)?
-            let qhits = quick_switch(cq.parsed.terms[0u64].text, all.view_of(), 25u64)
-            let fallback: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(qhits.len())
-            let k: u64 = 0u64
-            while k < qhits.len() {
-                if bloodnote.storage.get_note_meta(qhits[k].note_id)? is .Some(m) {
-                    if gs_meta_filters_match(cq, m) {
-                        fallback.push(m)
-                    }
-                }
-                k += 1u64
-            }
-            return fallback
         }
         return metas
     }
@@ -1045,7 +1795,8 @@ priv fn gs_collect_candidate_metas(
     }
 
     // Fallback: filter-only or regex-only query scans NoteMeta table and filters before disk I/O.
-    let all = bloodnote.storage.list_notes_meta(first_folder, first_tag)?
+    // Pass (.None, .None) so case/accent folding and subfolder prefixes match `gs_meta_filters_match`.
+    let all = bloodnote.storage.list_notes_meta(.None, .None)?
     let filtered: Vec<bloodnote.types.NoteMeta> = []
     let i: u64 = 0u64
     while i < all.len() {
@@ -1056,6 +1807,96 @@ priv fn gs_collect_candidate_metas(
         i += 1u64
     }
     filtered
+}
+
+priv fn gs_run_partial_fallback(
+    cq: CompiledQuery,
+    opts: GlobalSearchOptions,
+    max_candidates: u64,
+    cancel: std.tasks.CancelToken,
+) -> Vec<bloodnote.types.SearchHit> needs { std.tasks.Tasks, sql.Db, std.sys.Fs } fails { bloodnote.types.NoteError } {
+    if cq.parsed.has_or || cq.parsed.has_regex || cq.parsed.has_negation || cq.positive_count == 0u64 {
+        return []
+    }
+    let seen: Vec<str> = []
+    let metas: Vec<bloodnote.types.NoteMeta> = []
+    let fuzzy_bonuses: Vec<i64> = []
+
+    // 1. Union per-term FTS candidates for partial multi-term matches
+    if cq.positive_count >= 2u64 {
+        let t: u64 = 0u64
+        while t < cq.parsed.terms.len() {
+            if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+                fail bloodnote.types.NoteError.Cancelled
+            }
+            let term = cq.parsed.terms[t]
+            if !term.negated {
+                match term.kind {
+                    .Word | .Phrase => {
+                        let ids = bloodnote.storage.fts_candidate_ids(term.text, max_candidates)?
+                        let j: u64 = 0u64
+                        while j < ids.len() && seen.len() < max_candidates {
+                            if !gs_vec_contains(seen.view_of(), ids[j]) {
+                                seen.push(ids[j].clone())
+                                if bloodnote.storage.get_note_meta(ids[j])? is .Some(m) {
+                                    if gs_meta_filters_match(cq, m) {
+                                        metas.push(m)
+                                        fuzzy_bonuses.push(0i64)
+                                    }
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                    .Regex { .. } => (),
+                }
+            }
+            t += 1u64
+        }
+    }
+
+    // 2. Also include fuzzy title matches to catch typos in titles or single-word queries
+    let all = bloodnote.storage.list_notes_meta(.None, .None)?
+    let qhits = quick_switch(cq.positive_text, all.view_of(), 25u64)
+    let k: u64 = 0u64
+    while k < qhits.len() {
+        let qh = qhits[k]
+        if !gs_vec_contains(seen.view_of(), qh.note_id) {
+            seen.push(qh.note_id.clone())
+            if bloodnote.storage.get_note_meta(qh.note_id)? is .Some(m) {
+                if gs_meta_filters_match(cq, m) {
+                    metas.push(m)
+                    let fb = if qh.score > 0i64 { qh.score } else { 50i64 }
+                    fuzzy_bonuses.push(fb)
+                }
+            }
+        }
+        k += 1u64
+    }
+
+    let min_req: u64 = if cq.positive_count >= 2u64 {
+        (cq.positive_count + 1u64) / 2u64
+    } else {
+        1u64
+    }
+    let hits: Vec<bloodnote.types.SearchHit> = []
+    let i: u64 = 0u64
+    while i < metas.len() {
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() {
+            fail bloodnote.types.NoteError.Cancelled
+        }
+        let meta = metas[i].clone()
+        let (_disk_meta, body) = bloodnote.storage.load_note_raw(meta.path)?
+        if gs_search_note_impl(cq, meta, body, opts, true, min_req, fuzzy_bonuses[i]) is .Some(hit) {
+            hits.push(hit)
+        }
+        i += 1u64
+    }
+    gs_sort_hits(mut hits)
+    if hits.len() > opts.limit {
+        hits.truncate(opts.limit)
+    }
+    hits
 }
 
 @derive(Copy)
@@ -1084,15 +1925,21 @@ priv fn gs_prioritize_candidates(
     let i: u64 = 0u64
     while i < n {
         let meta = candidates[i]
-        let prio: i64 = if meta.pinned { 50i64 } else { 0i64 }
-        if cq.title_lower.len() > 0u64 {
-            prio += 1000i64 * cq.title_lower.len().to_i64()
+        let title_ascii = std.bytes.is_ascii(meta.title)
+        let prio: i64 = if meta.pinned { 20i64 } else { 0i64 }
+        if cq.title_folded.len() > 0u64 {
+            prio += 600i64 * cq.title_folded.len().to_i64()
+        }
+        if cq.full_phrase is .Some(fp) {
+            if gs_find_next_opt(fp, meta.title, 0u64, title_ascii) is .Some(_) {
+                prio += 7_000i64
+            }
         }
         let t: u64 = 0u64
         while t < cq.terms.len() {
             let term = cq.terms[t]
-            if !term.negated && (gs_find_next(term, meta.title, 0u64) is .Some(_)) {
-                prio += 1000i64
+            if !term.negated && (gs_find_next_opt(term, meta.title, 0u64, title_ascii) is .Some(_)) {
+                prio += 600i64
             }
             t += 1u64
         }
@@ -1137,7 +1984,14 @@ pub fn search_global_indexed(
         fail bloodnote.types.NoteError.Cancelled
     }
 
-    let max_candidates = if opts.limit < 50u64 { 200u64 } else { opts.limit * 4u64 }
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let max_candidates = if opts.limit < 250u64 {
+        1000u64
+    } else if opts.limit > u64_max / 4u64 {
+        u64_max
+    } else {
+        opts.limit * 4u64
+    }
     let candidates = gs_collect_candidate_metas(cq, max_candidates)?
     let hits: Vec<bloodnote.types.SearchHit> = []
 
@@ -1150,7 +2004,7 @@ pub fn search_global_indexed(
                 fail bloodnote.types.NoteError.Cancelled
             }
             let meta = candidates[i]
-            let score: i64 = if meta.pinned { 50i64 } else { 0i64 }
+            let score: i64 = if meta.pinned { 20i64 } else { 0i64 }
             let snippets: Vec<bloodnote.types.SearchSnippet> = []
             if meta.excerpt.len() > 0u64 {
                 snippets.push(bloodnote.types.SearchSnippet {
@@ -1176,7 +2030,7 @@ pub fn search_global_indexed(
         return hits
     }
 
-    // Prioritize Title matches, pinned notes, and recent notes before reading disk.
+    // Prioritize phrase/title matches, pinned notes, and recent notes before reading disk.
     let order = gs_prioritize_candidates(cq, candidates.view_of())
     let i: u64 = 0u64
     let n = order.len()
@@ -1194,6 +2048,10 @@ pub fn search_global_indexed(
 
     if cancel.is_cancelled() {
         fail bloodnote.types.NoteError.Cancelled
+    }
+
+    if hits.len() == 0u64 && cq.positive_count > 0u64 && !cq.parsed.has_or && !cq.parsed.has_regex && !cq.parsed.has_negation {
+        return gs_run_partial_fallback(cq, opts, max_candidates, cancel)?
     }
 
     gs_sort_hits(mut hits)

@@ -557,3 +557,96 @@ test "mid-document code fence context and scroll anchor stability" {
     )
     assert sdelta > 0.0
 }
+
+test "overlay_search_matches_utf8 clamps truncated giant lines and misaligned UTF-8 spans" {
+    let text = "caffè — l’intero 🚀 fine"
+    let (base_runs, _, _) = style_markdown_line(text, false)
+    let line_start: u64 = 500u64
+
+    // Construct adversarial matches:
+    // 1. Inside 2-byte 'è' (bytes 4..6 -> span 5..6 is purely inside one char, must be skipped)
+    // 2. Starting mid-char inside '—' (bytes 7..10 -> starts at 8, ends at 14 -> snaps to 10..14)
+    // 3. Spanning past end of truncated text (starts at text.len() - 4, ends at text.len() + 200)
+    // 4. Completely past text.len() (must be ignored)
+    // 5. Degenerate empty span (byte_start == byte_end)
+    let matches: Vec<bloodnote.types.InNoteMatch> = [
+        bloodnote.types.InNoteMatch { byte_start: line_start + 5u64, byte_end: line_start + 6u64, line: 0u64, col: 5u64 },
+        bloodnote.types.InNoteMatch { byte_start: line_start + 8u64, byte_end: line_start + 14u64, line: 0u64, col: 8u64 },
+        bloodnote.types.InNoteMatch { byte_start: line_start + text.len() - 4u64, byte_end: line_start + text.len() + 200u64, line: 0u64, col: 0u64 },
+        bloodnote.types.InNoteMatch { byte_start: line_start + text.len() + 10u64, byte_end: line_start + text.len() + 20u64, line: 0u64, col: 0u64 },
+        bloodnote.types.InNoteMatch { byte_start: line_start + 1u64, byte_end: line_start + 1u64, line: 0u64, col: 1u64 },
+    ]
+
+    let overlaid = overlay_search_matches_utf8(
+        base_runs.view_of(),
+        text,
+        line_start,
+        matches.view_of(),
+        .Some(line_start + text.len() - 4u64),
+    )
+    assert verify_runs_cover_line(overlaid.view_of(), text.len())
+    let match_count: u64 = 0u64
+    let active_count: u64 = 0u64
+    for i in 0u64..overlaid.len() {
+        let r = overlaid[i]
+        assert r.byte_end <= text.len()
+        assert text.is_char_boundary(r.byte_start)
+        assert text.is_char_boundary(r.byte_end)
+        if r.is_search_match {
+            match_count = match_count + 1u64
+        }
+        if r.is_active_match {
+            active_count = active_count + 1u64
+        }
+    }
+    assert match_count == 2u64
+    assert active_count == 1u64
+
+    // Giant 50 KB single line with a match crossing MAX_STYLED_LINE_BYTES truncation boundary
+    let giant: str = std.text.with_capacity(52_000u64)
+    while giant.len() < 50_000u64 {
+        giant.push("parola caffè — ")
+    }
+    let rope = bloodnote.rope.Rope.from_str(giant)
+    let cross_matches: Vec<bloodnote.types.InNoteMatch> = [
+        bloodnote.types.InNoteMatch {
+            byte_start: MAX_STYLED_LINE_BYTES - 20u64,
+            byte_end: MAX_STYLED_LINE_BYTES + 40u64,
+            line: 0u64,
+            col: MAX_STYLED_LINE_BYTES - 20u64,
+        },
+        bloodnote.types.InNoteMatch {
+            byte_start: 30_000u64,
+            byte_end: 30_020u64,
+            line: 0u64,
+            col: 30_000u64,
+        },
+    ]
+    let (row, _next_fence) = style_single_viewport_row(
+        rope,
+        0u64,
+        0u64,
+        0u64,
+        0.0,
+        false,
+        cross_matches.view_of(),
+        .Some(MAX_STYLED_LINE_BYTES - 20u64),
+    )
+    assert row.text.len() <= MAX_STYLED_LINE_BYTES
+    assert row.segments.len() == 1u64
+    let seg_runs = row.segments[0u64].runs.view_of()
+    assert verify_runs_cover_line(seg_runs, row.text.len())
+    for i in 0u64..seg_runs.len {
+        let r = seg_runs[i]
+        assert r.byte_end <= row.text.len()
+        assert row.text.is_char_boundary(r.byte_start)
+        assert row.text.is_char_boundary(r.byte_end)
+    }
+
+    // Extreme scroll offsets and empty document viewport range
+    let empty_cache = LineHeightCache.new(0u64, 22.0)
+    let er = compute_viewport_range(empty_cache, 999999.0, 800.0, OVERSCAN_LINES)
+    assert er.first_visible == 0u64 && er.last_visible == 0u64 && er.render_end == 0u64
+    let (erow, eoff) = empty_cache.row_at_y(-50.0)
+    assert erow == 0u64 && approx_eq(eoff, 0.0, 0.001)
+}

@@ -667,6 +667,373 @@ test "global search perf: 50 MB / 2,000 notes end-to-end FTS5 + MemFs median < 2
 }
 
 // ============================================================================
+// 3b. Intelligent Ranking, Smart Folding, FTS5 Recall, Fallback & UTF-8 Tests
+// ============================================================================
+
+test "global search: exact unquoted phrase beats 30x repeated single word and picks phrase snippet" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let spam = std.text.with_capacity(1024u64)
+        spam.push("# Appunti Generici\n\n")
+        let r: u64 = 0u64
+        while r < 30u64 {
+            spam.push("studio ")
+            if (r % 5u64) == 4u64 {
+                spam.push("\n")
+            }
+            r += 1u64
+        }
+        spam.push("\n\nMolto più avanti nel testo appare bitcoin una volta sola.\n")
+        let _m_spam = st_seed_note(vault, "n_spam", "Appunti Generici", "Notes", [], false, spam)?
+
+        let body_phrase = "Riga iniziale generica su studio.\nAltra riga di contesto con studio ripetuto studio studio.\n\n\nRiga precedente.\nQuesto paragrafo contiene lo studio bitcoin completo e verificato.\nRiga successiva.\n"
+        let m_phrase = st_seed_note(vault, "n_phrase", "Ricerca Finanziaria", "Notes", [], false, body_phrase)?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        let hits = search_global_indexed("studio bitcoin", now_ms, opts, tok)?
+        assert hits.len() == 2u64
+        assert hits[0u64].note_id == m_phrase.id
+        assert hits[1u64].note_id == "n_spam"
+        // Exact phrase must dominate repeated single word by > 3,000 points
+        assert hits[0u64].score - hits[1u64].score > 3000i64
+
+        // Snippet #1 must be the exact phrase line, not the earlier single-word "studio" lines
+        assert hits[0u64].snippets.len() >= 1u64
+        let top_snip = hits[0u64].snippets[0u64]
+        assert top_snip.text.contains("studio bitcoin")
+        assert top_snip.highlights.len() >= 1u64
+        let found_phrase_hl = false
+        let hi: u64 = 0u64
+        while hi < top_snip.highlights.len() {
+            let hl = top_snip.highlights[hi]
+            if top_snip.text[hl.start..hl.end] == "studio bitcoin" {
+                found_phrase_hl = true
+            }
+            hi += 1u64
+        }
+        assert found_phrase_hl
+    }
+}
+
+test "global search: proximity hierarchy (phrase > same-line ordered > same-line unordered > 3-line > scattered)" {
+    let opts = GlobalSearchOptions.default()
+    let now_ms: i64 = 1_700_000_000_000i64
+    let parsed = parse_query("alpha beta", now_ms)
+
+    let h_phrase = search_note_document(
+        parsed,
+        st_make_meta("p1", "Note One", "Docs", [], false, now_ms, ""),
+        "Intro\nContains alpha beta right here.\nOutro\n",
+        opts,
+    )?
+    let h_line_ord = search_note_document(
+        parsed,
+        st_make_meta("p2", "Note Two", "Docs", [], false, now_ms, ""),
+        "Intro\nContains alpha then later beta on the same line.\nOutro\n",
+        opts,
+    )?
+    let h_line_unord = search_note_document(
+        parsed,
+        st_make_meta("p3", "Note Three", "Docs", [], false, now_ms, ""),
+        "Intro\nContains beta first and alpha second on the same line.\nOutro\n",
+        opts,
+    )?
+    let h_win3 = search_note_document(
+        parsed,
+        st_make_meta("p4", "Note Four", "Docs", [], false, now_ms, ""),
+        "Line with alpha.\nMiddle line.\nLine with beta.\n",
+        opts,
+    )?
+    let h_scattered = search_note_document(
+        parsed,
+        st_make_meta("p5", "Note Five", "Docs", [], false, now_ms, ""),
+        "Line with alpha.\nsep 1\nsep 2\nsep 3\nsep 4\nsep 5\nLine with beta.\n",
+        opts,
+    )?
+
+    assert h_phrase is .Some(_)
+    assert h_line_ord is .Some(_)
+    assert h_line_unord is .Some(_)
+    assert h_win3 is .Some(_)
+    assert h_scattered is .Some(_)
+
+    let s_phrase = match h_phrase { .Some(h) => h.score, .None => 0i64 }
+    let s_line_ord = match h_line_ord { .Some(h) => h.score, .None => 0i64 }
+    let s_line_unord = match h_line_unord { .Some(h) => h.score, .None => 0i64 }
+    let s_win3 = match h_win3 { .Some(h) => h.score, .None => 0i64 }
+    let s_scattered = match h_scattered { .Some(h) => h.score, .None => 0i64 }
+
+    assert s_phrase > s_line_ord
+    assert s_line_ord > s_line_unord
+    assert s_line_unord > s_win3
+    assert s_win3 > s_scattered
+}
+
+test "global search: always case-insensitive by default with smart curly-punct & accent folding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let m_case = st_seed_note(
+            vault,
+            "n_case",
+            "appunti giornalieri",
+            "Notes",
+            [],
+            false,
+            "Oggi studio bitcoin con calma.\n",
+        )?
+        let m_curly = st_seed_note(
+            vault,
+            "n_curly",
+            "Riflessioni",
+            "Notes",
+            [],
+            false,
+            "Ho riletto l’intero capitolo: I’ve learned a lot — truly “awesome”.\n",
+        )?
+        let m_acc = st_seed_note(
+            vault,
+            "n_acc",
+            "Viaggio in città",
+            "Notes",
+            [],
+            false,
+            "Non capisco perché la città è sempre più bella.\n",
+        )?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // Uppercase query MUST match lowercase text
+        let h_case = search_global_indexed("Studio Bitcoin", now_ms, opts, tok)?
+        assert h_case.len() == 1u64
+        assert h_case[0u64].note_id == m_case.id
+
+        // Straight apostrophe matches curly apostrophe U+2019 (and vice versa)
+        let h_lintero = search_global_indexed("l'intero", now_ms, opts, tok)?
+        assert h_lintero.len() == 1u64
+        assert h_lintero[0u64].note_id == m_curly.id
+        let sl = h_lintero[0u64].snippets[0u64]
+        assert sl.highlights.len() >= 1u64
+        assert sl.text[sl.highlights[0u64].start..sl.highlights[0u64].end] == "l’intero"
+
+        let h_ive = search_global_indexed("I've reread", now_ms, opts, tok)?
+        // Note: "reread" isn't in m_curly, test "I've learned"
+        assert h_ive.len() <= 1u64
+        let h_ive2 = search_global_indexed("I've learned", now_ms, opts, tok)?
+        assert h_ive2.len() == 1u64
+        assert h_ive2[0u64].note_id == m_curly.id
+
+        // Curly apostrophe in query matches straight apostrophe in text
+        let m_straight = st_seed_note(
+            vault,
+            "n_straight",
+            "English",
+            "Notes",
+            [],
+            false,
+            "I've never missed l'intero piano.\n",
+        )?
+        let h_curly_q = search_global_indexed("l’intero", now_ms, opts, tok)?
+        assert h_curly_q.len() == 2u64
+        let saw_straight = false
+        let si: u64 = 0u64
+        while si < h_curly_q.len() {
+            if h_curly_q[si].note_id == m_straight.id {
+                saw_straight = true
+            }
+            si += 1u64
+        }
+        assert saw_straight
+
+        // Unaccented Italian query matches accented Italian text with valid UTF-8 HighlightSpans
+        let h_perche = search_global_indexed("perche", now_ms, opts, tok)?
+        assert h_perche.len() == 1u64
+        assert h_perche[0u64].note_id == m_acc.id
+        let sp = h_perche[0u64].snippets[0u64]
+        assert sp.highlights.len() >= 1u64
+        assert sp.text[sp.highlights[0u64].start..sp.highlights[0u64].end] == "perché"
+
+        let h_citta = search_global_indexed("citta", now_ms, opts, tok)?
+        assert h_citta.len() == 1u64
+        assert h_citta[0u64].note_id == m_acc.id
+
+        let h_piu = search_global_indexed("piu", now_ms, opts, tok)?
+        assert h_piu.len() == 1u64
+        assert h_piu[0u64].note_id == m_acc.id
+
+        // Single-letter accented vowel `e` matches `è`
+        let h_e = search_note_document(
+            parse_query("e", now_ms),
+            m_acc,
+            "la città è bella\n",
+            opts,
+        )?
+        assert h_e is .Some(_)
+        if h_e is .Some(hit) {
+            let s0 = hit.snippets[0u64]
+            let found_egrave = false
+            let hi: u64 = 0u64
+            while hi < s0.highlights.len() {
+                let hl = s0.highlights[hi]
+                if s0.text[hl.start..hl.end] == "è" {
+                    found_egrave = true
+                }
+                hi += 1u64
+            }
+            assert found_egrave
+        }
+    }
+}
+
+test "global search: FTS5 candidate recall with > 250 notes finds exact phrase past rowid 200" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let i: u64 = 0u64
+        while i < 260u64 {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let body = if i == 245u64 {
+                "Questo documento descrive la strategia globale in dettaglio.\n"
+            } else {
+                "Nota numero $i parla di strategia in un contesto e molto lontano parla di globale.\n"
+            }
+            let _ = st_seed_note(vault, "note_$i", "Documento $i", "Archive", [], false, body)?
+            i += 1u64
+        }
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        let hits = search_global_indexed("strategia globale", now_ms, opts, tok)?
+        assert hits.len() >= 1u64
+        assert hits[0u64].note_id == "note_245"
+        assert hits[0u64].snippets[0u64].text.contains("strategia globale")
+    }
+}
+
+test "global search: partial-match fallback handles 1 typo out of 3 words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let m_best = st_seed_note(
+            vault,
+            "n_best",
+            "Architettura Distribuita",
+            "Eng",
+            [],
+            false,
+            "Guida pratica alla architettura distribuita e resilienza.\n",
+        )?
+        let _m_one = st_seed_note(
+            vault,
+            "n_one",
+            "Appunti Generici",
+            "Eng",
+            [],
+            false,
+            "Solo una menzione di architettura senza il resto.\n",
+        )?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        let hits = search_global_indexed("architettura distribuita qunatum", now_ms, opts, tok)?
+        assert hits.len() >= 1u64
+        assert hits[0u64].note_id == m_best.id
+    }
+}
+
+test "global search: UTF-8 edge cases in query parser, FTS sanitizer, and snippet clamping never trap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        // Long single-line body (> 4096 bytes) packed with multi-byte emoji and accented chars
+        let long_line = std.text.with_capacity(5000u64)
+        while long_line.len() < 2100u64 {
+            long_line.push("café🚀perché ")
+        }
+        long_line.push("città_target ")
+        while long_line.len() < 4600u64 {
+            long_line.push("più🚀l’intero ")
+        }
+        let m_u8 = st_seed_note(
+            vault,
+            "n_u8",
+            "Perché 🚀 Città",
+            "Università/Informatica",
+            ["città", "perché"],
+            false,
+            long_line,
+        )?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // UTF-8 filters + accented query + curly quotes/apostrophes
+        let pq = parse_query("tag:perché folder:Università title:\"Perché 🚀\" citta_target", now_ms)
+        assert pq.tag_filters.len() == 1u64
+        assert pq.folder_filters.len() == 1u64
+        assert pq.title_filters.len() == 1u64
+
+        let hits = search_global_indexed(
+            "tag:perche folder:Universita citta_target",
+            now_ms,
+            opts,
+            tok,
+        )?
+        assert hits.len() == 1u64
+        assert hits[0u64].note_id == m_u8.id
+        assert hits[0u64].snippets.len() >= 1u64
+        let snip = hits[0u64].snippets[0u64]
+        assert snip.text.contains("città_target")
+        let hi: u64 = 0u64
+        while hi < snip.highlights.len() {
+            let hl = snip.highlights[hi]
+            assert hl.start < hl.end && hl.end <= snip.text.len()
+            let _ = snip.text[hl.start..hl.end]
+            hi += 1u64
+        }
+
+        // Tricky FTS5 punctuation mixed with UTF-8 must never trap
+        let _ = search_global_indexed("\"perché((:))\" l’intero “città” — test", now_ms, opts, tok)?
+    }
+}
+
+// ============================================================================
 // 4. Formal Verification (pkg/verify) — Search Cancellation Lifecycle
 // ============================================================================
 
@@ -928,4 +1295,159 @@ test "search cancellation lifecycle: pkg/verify safety, liveness, and mutation g
         ),
     ]
     assert verify.all_break(checks) == Result.Ok(1u64)
+}
+
+test "global search: degenerate queries, malformed regex, FTS5 syntax chars, and overflow bounds never trap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let _ = st_seed_note(
+            vault,
+            "n_adv",
+            "Café & Don’t Panic",
+            "Università/Core",
+            ["perché", "a,b"],
+            false,
+            "Don’t panic — café 🚀 NOT OR AND NEAR * ^ : ( ) + -\n",
+        )?
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // Degenerate / punctuation / operator / unclosed / long queries
+        let huge: str = std.text.with_capacity(5200u64)
+        while huge.len() < 5120u64 {
+            huge.push("x ")
+        }
+        let degenerate: Vec<str> = [
+            "",
+            "   ",
+            "tag:",
+            "folder:",
+            "title:",
+            "updated:",
+            "updated:>999999999999999999999d",
+            "updated:>999999999999999d",
+            "updated:>9999999999999999999h",
+            "updated:2026-12-24",
+            "OR",
+            "AND",
+            "NOT",
+            "NEAR",
+            "NEAR/3",
+            "-",
+            "---",
+            "\"\"\"",
+            "\"",
+            "'",
+            "’",
+            "???",
+            "...",
+            ":::",
+            "*",
+            "**",
+            ".*",
+            "-*",
+            "+*",
+            "(*",
+            ":*",
+            "\"*",
+            "NOT*",
+            "AND*",
+            "OR*",
+            "NEAR*",
+            "foo:bar",
+            "foo^bar",
+            "\"unclosed phrase",
+            "tag:\"unclosed",
+            "//",
+            "/\\/",
+            "/\\\\/",
+            "/unclosed",
+            "/foo/z",
+            huge,
+        ]
+        let i: u64 = 0u64
+        while i < degenerate.len() {
+            let q = degenerate[i]
+            let _ = search_global_indexed(q, now_ms, opts, tok)?
+            let _ = bloodnote.storage.fts_candidate_ids(q, 10u64)?
+            let _ = bloodnote.storage.fts_phrase_candidate_ids(q, 10u64)?
+            i += 1u64
+        }
+
+        // Malformed regex literals return RegexFailed cleanly
+        let bad_rx: Vec<str> = [
+            "/[/",
+            "/(/",
+            "/*/",
+            "/[a-z/",
+            "/(?invalid)/",
+            "/a{2,1}/",
+        ]
+        let b: u64 = 0u64
+        while b < bad_rx.len() {
+            let res: std.Result<Vec<bloodnote.types.SearchHit>, bloodnote.types.NoteError> = try {
+                search_global_indexed(bad_rx[b], now_ms, opts, tok)?
+            }
+            assert res is .Err(bloodnote.types.NoteError.RegexFailed { .. })
+            b += 1u64
+        }
+
+        // Zero-width regexes terminate cleanly on multi-byte UTF-8 text without mid-char offsets
+        let zw_rx: Vec<str> = ["/^/", "/$/", "/.*/", "/a*/"]
+        let z: u64 = 0u64
+        while z < zw_rx.len() {
+            let hits = search_global_indexed(zw_rx[z], now_ms, opts, tok)?
+            let h: u64 = 0u64
+            while h < hits.len() {
+                let sn: u64 = 0u64
+                while sn < hits[h].snippets.len() {
+                    let snip = hits[h].snippets[sn]
+                    let hi: u64 = 0u64
+                    while hi < snip.highlights.len() {
+                        let hl = snip.highlights[hi]
+                        let _ = snip.text[hl.start..hl.end]
+                        hi += 1u64
+                    }
+                    sn += 1u64
+                }
+                h += 1u64
+            }
+            z += 1u64
+        }
+
+        // Filter-only and regex+filter queries honor case/accent folding and subfolder prefixes
+        let folder_only = search_global_indexed("folder:universita", now_ms, opts, tok)?
+        assert folder_only.len() == 1u64
+        assert folder_only[0u64].note_id == "n_adv"
+
+        let folder_rx = search_global_indexed("folder:universita /panic/i", now_ms, opts, tok)?
+        assert folder_rx.len() == 1u64
+        assert folder_rx[0u64].note_id == "n_adv"
+
+        let tag_only = search_global_indexed("tag:PERCHE", now_ms, opts, tok)?
+        assert tag_only.len() == 1u64
+        assert tag_only[0u64].note_id == "n_adv"
+
+        // Extreme limit values must never overflow u64
+        let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+        let max_opts = GlobalSearchOptions { limit: u64_max, max_snippets_per_note: 2u64, context_lines: 1u64 }
+        let _ = search_global_indexed("panic", now_ms, max_opts, tok)?
+        let all_meta = bloodnote.storage.list_notes_meta(.None, .None)?
+        let qs_max = quick_switch("panic", all_meta.view_of(), u64_max)
+        assert qs_max.len() == 1u64
+    }
+}
+
+test "global search: UpdatedFilter handles i64::MAX without overflow" {
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let f = UpdatedFilter { op: DateOp.Eq, timestamp_ms: i64_max - 10i64 }
+    assert f.matches(i64_max)
+    assert !f.matches(i64_max - 11i64)
 }

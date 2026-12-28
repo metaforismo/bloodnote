@@ -38,12 +38,19 @@ pub struct UpdatedFilter {
 }
 
 pub fn UpdatedFilter.matches(f: UpdatedFilter, updated_at: i64) -> bool {
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
     match f.op {
         .Gt => updated_at > f.timestamp_ms,
         .Gte => updated_at >= f.timestamp_ms,
         .Lt => updated_at < f.timestamp_ms,
         .Lte => updated_at <= f.timestamp_ms,
-        .Eq => updated_at >= f.timestamp_ms && updated_at < f.timestamp_ms + MS_PER_DAY,
+        .Eq => {
+            if f.timestamp_ms > i64_max - MS_PER_DAY {
+                updated_at >= f.timestamp_ms
+            } else {
+                updated_at >= f.timestamp_ms && updated_at < f.timestamp_ms + MS_PER_DAY
+            }
+        }
     }
 }
 
@@ -88,12 +95,30 @@ priv fn q_is_digit(b: u8) -> bool {
     b >= 0x30u8 && b <= 0x39u8
 }
 
+priv fn q_is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn q_clamp_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    let p = if idx > n { n } else { idx }
+    while p > 0u64 && p < n && q_is_utf8_cont(s.byte(p)) {
+        p -= 1u64
+    }
+    p
+}
+
 priv fn q_slice(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() {
+    let n = s.len()
+    if end <= start || start >= n {
         return ""
     }
-    let hi = if end > s.len() { s.len() } else { end }
-    s[start..hi].clone()
+    let lo = q_clamp_char_boundary(s, start)
+    let hi = q_clamp_char_boundary(s, end)
+    if hi <= lo {
+        return ""
+    }
+    s[lo..hi].clone()
 }
 
 priv fn q_to_lower_ascii(s: str) -> str {
@@ -109,14 +134,15 @@ priv fn q_to_lower_ascii(s: str) -> str {
     try { out.into_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn q_starts_with_ci(s: str, prefix_lower: str) -> bool {
+priv fn q_starts_with_ci_at(s: str, start: u64, prefix_lower: str) -> bool {
     let plen = prefix_lower.len()
-    if s.len() < plen {
+    let slen = s.len()
+    if start > slen || slen - start < plen {
         return false
     }
     let i: u64 = 0u64
     while i < plen {
-        if std.text.ascii_lower(s.byte(i)) != prefix_lower.byte(i) {
+        if std.text.ascii_lower(s.byte(start + i)) != prefix_lower.byte(i) {
             return false
         }
         i += 1u64
@@ -128,13 +154,14 @@ priv fn q_eq_ci(s: str, target_lower: str) -> bool {
     if s.len() != target_lower.len() {
         return false
     }
-    q_starts_with_ci(s, target_lower)
+    q_starts_with_ci_at(s, 0u64, target_lower)
 }
 
 priv fn q_parse_u64_range(s: str, start: u64, end: u64) -> Option<u64> {
     if start >= end || end > s.len() {
         return .None
     }
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
     let acc: u64 = 0u64
     let i: u64 = start
     while i < end {
@@ -142,7 +169,11 @@ priv fn q_parse_u64_range(s: str, start: u64, end: u64) -> Option<u64> {
         if !q_is_digit(b) {
             return .None
         }
-        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        let d = (b - 0x30u8).to_u64()
+        if acc > (u64_max - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
         i += 1u64
     }
     .Some(acc)
@@ -176,11 +207,17 @@ priv fn parse_date_value(val: str, now_ms: i64) -> Option<i64> {
     if trimmed.len() == 0u64 {
         return .None
     }
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
     if q_eq_ci(trimmed, "today") {
         return .Some(start_of_utc_day(now_ms))
     }
     if q_eq_ci(trimmed, "yesterday") {
-        return .Some(start_of_utc_day(now_ms) - MS_PER_DAY)
+        let sod = start_of_utc_day(now_ms)
+        if sod < i64_min + MS_PER_DAY {
+            return .None
+        }
+        return .Some(sod - MS_PER_DAY)
     }
     let n = trimmed.len()
     // Relative: <N>d or <N>h
@@ -188,7 +225,15 @@ priv fn parse_date_value(val: str, now_ms: i64) -> Option<i64> {
     if n >= 2u64 && (last == 0x64u8 || last == 0x68u8) { // 'd' or 'h'
         if q_parse_u64_range(trimmed, 0u64, n - 1u64) is .Some(num) {
             let unit = if last == 0x64u8 { MS_PER_DAY } else { MS_PER_HOUR }
-            return .Some(now_ms - (num.to_i64() * unit))
+            let max_num = (i64_max / unit).to_u64()
+            if num > max_num {
+                return .None
+            }
+            let delta = num.to_i64() * unit
+            if now_ms < i64_min + delta {
+                return .None
+            }
+            return .Some(now_ms - delta)
         }
     }
     // ISO date: YYYY-MM-DD
@@ -429,8 +474,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
 
         // Check structured filter prefixes before reading plain token
         if !negated {
-            let rest = q_slice(raw, i, n)
-            if q_starts_with_ci(rest, "tag:") {
+            if q_starts_with_ci_at(raw, i, "tag:") {
                 let (val, next_i) = read_filter_value(raw, i + 4u64)
                 let clean = std.text.trim(val)
                 if clean.len() > 0u64 {
@@ -440,7 +484,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
                 pending_or = false
                 continue
             }
-            if q_starts_with_ci(rest, "folder:") {
+            if q_starts_with_ci_at(raw, i, "folder:") {
                 let (val, next_i) = read_filter_value(raw, i + 7u64)
                 let clean = std.text.trim(val)
                 if clean.len() > 0u64 {
@@ -450,7 +494,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
                 pending_or = false
                 continue
             }
-            if q_starts_with_ci(rest, "title:") {
+            if q_starts_with_ci_at(raw, i, "title:") {
                 let (val, next_i) = read_filter_value(raw, i + 6u64)
                 let clean = std.text.trim(val)
                 if clean.len() > 0u64 {
@@ -460,7 +504,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
                 pending_or = false
                 continue
             }
-            if q_starts_with_ci(rest, "updated:") {
+            if q_starts_with_ci_at(raw, i, "updated:") {
                 let (val, next_i) = read_filter_value(raw, i + 8u64)
                 if parse_updated_filter(val, now_ms) is .Some(uf) {
                     updated_filters.push(uf)

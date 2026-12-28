@@ -27,17 +27,35 @@ priv fn draw_field(mut v: ui.View<Msg>, key: str, f: LineInput, placeholder: str
             line(mut v, "placeholder", placeholder, size, ui.FACE_REGULAR, p.ink_faint, h)
             return
         }
+        // Always on character boundaries, whatever the caret and anchor say.
         let (a, b) = f.range()
-        if a > 0u64 { word(mut v, "before", f.text[0u64..a], size, ui.FACE_REGULAR, p.ink) }
-        if f.caret == a { v.rect("caret a", bar_box) }
+        let at = clamp_char_boundary_down(f.text, f.caret)
+        if a > 0u64 { word(mut v, "before", safe_slice(f.text, 0u64, a), size, ui.FACE_REGULAR, p.ink) }
+        if at == a { v.rect("caret a", bar_box) }
         if f.preedit.len() > 0u64 { word(mut v, "preedit", f.preedit, size, ui.FACE_REGULAR, p.accent) }
         if b > a {
             let sel = v.style(fill_style(if focused { p.selection } else { p.hover }, 3.0))
-            v.row("selected", ui.Box { style: sel, w: .Hug, h: .fixed(size * 1.45), align: .Center }, |mut v| word(mut v, "text", f.text[a..b], size, ui.FACE_REGULAR, p.ink))
-            if f.caret == b { v.rect("caret b", bar_box) }
+            v.row("selected", ui.Box { style: sel, w: .Hug, h: .fixed(size * 1.45), align: .Center }, |mut v| word(mut v, "text", safe_slice(f.text, a, b), size, ui.FACE_REGULAR, p.ink))
+            if at == b { v.rect("caret b", bar_box) }
         }
-        if b < f.text.len() { word(mut v, "after", f.text[b..f.text.len()], size, ui.FACE_REGULAR, p.ink) }
+        if b < f.text.len() { word(mut v, "after", safe_slice(f.text, b, f.text.len()), size, ui.FACE_REGULAR, p.ink) }
     })
+}
+
+/// `spans` cut to `text`: in order, apart, and on character boundaries. A span that starts or ends
+/// inside a character grows to hold all of it.
+pub fn clean_spans(text: str, spans: [bloodnote.types.HighlightSpan]) -> Vec<bloodnote.types.HighlightSpan> {
+    let out: Vec<bloodnote.types.HighlightSpan> = Vec.with_capacity(spans.len)
+    let at: u64 = 0u64
+    for i in 0u64..spans.len {
+        if spans[i].end <= spans[i].start { continue }
+        let a = std.num.max<u64>(clamp_char_boundary_down(text, spans[i].start), at)
+        let b = clamp_char_boundary_up(text, spans[i].end)
+        if b <= a { continue }
+        out.push(bloodnote.types.HighlightSpan { start: a, end: b })
+        at = b
+    }
+    out
 }
 
 /// Text with matched spans emphasized, as one row of runs.
@@ -45,15 +63,15 @@ priv fn draw_marked(mut v: ui.View<Msg>, key: str, text: str, spans: [bloodnote.
     let clip = v.style(ui.Style { clip_children: true })
     v.row(key, ui.Box { style: clip, w: .Fill, h: .fixed(h), align: .Center }, |mut v| {
         let at: u64 = 0u64
-        for i in 0u64..spans.len {
-            let (a, b) = (spans[i].start, spans[i].end)
-            if a < at || b > text.len() || b <= a || !text.is_char_boundary(a) || !text.is_char_boundary(b) { continue }
-            if a > at { v.row_at("plain", i, ui.Box { w: .Hug, h: .Hug }, |mut v| word(mut v, "t", text[at..a], size, face, ink)) }
+        let good = clean_spans(text, spans)
+        for i in 0u64..good.len() {
+            let (a, b) = (good[i].start, good[i].end)
+            if a > at { v.row_at("plain", i, ui.Box { w: .Hug, h: .Hug }, |mut v| word(mut v, "t", safe_slice(text, at, a), size, face, ink)) }
             let hit = v.style(fill_style(p.found, 3.0))
-            v.row_at("hit", i, ui.Box { style: hit, w: .Hug, h: .Hug }, |mut v| word(mut v, "t", text[a..b], size, ui.FACE_SEMIBOLD, p.ink))
+            v.row_at("hit", i, ui.Box { style: hit, w: .Hug, h: .Hug }, |mut v| word(mut v, "t", safe_slice(text, a, b), size, ui.FACE_SEMIBOLD, p.ink))
             at = b
         }
-        if at < text.len() { line(mut v, "rest", text[at..text.len()], size, face, ink, h) }
+        if at < text.len() { line(mut v, "rest", safe_slice(text, at, text.len()), size, face, ink, h) }
     })
 }
 
@@ -86,7 +104,7 @@ priv fn draw_sheet(st: AppState, mut v: ui.View<Msg>, p: Palette) {
         v.describe_dialog()
         v.on_input(|move e| match e.kind {
             .Down { .. } => .Take,
-            .Wheel { dy, precise, .. } => .Send(Msg.ScrollOverlay { dy: if precise { dy } else { dy * 3.0 } }),
+            .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollOverlay { dy: d }), .None => .Take },
             _ => .Pass,
         })
     })
@@ -250,10 +268,11 @@ priv fn draw_snippet(st: AppState, mut v: ui.View<Msg>, p: Palette, ix: u64, y: 
                     let spans: Vec<bloodnote.types.HighlightSpan> = Vec.new()
                     for g in 0u64..s.highlights.len() {
                         let q = s.highlights[g]
-                        if q.start >= start && q.end <= end { spans.push(bloodnote.types.HighlightSpan { start: q.start - start, end: q.end - start }) }
+                        let (from, to) = (std.num.max<u64>(q.start, start), std.num.min<u64>(q.end, end))
+                        if from < to { spans.push(bloodnote.types.HighlightSpan { start: from - start, end: to - start }) }
                     }
                     let hot = spans.len() > 0u64
-                    let text = s.text[start..end].clone()
+                    let text = safe_slice(s.text, start, end).to_owned()
                     v.row_ix(n, ui.Box { w: .Fill, h: .fixed(SNIPPET_LINE_H.to_f32()), gap: 12.0, align: .Center }, |mut v| {
                         // The line that matched carries the number; its neighbours are context.
                         let label = if in_title { "Title" } else if hot { group_digits(s.line + index + 1u64) } else { "" }
@@ -397,7 +416,7 @@ priv fn draw_menu(st: AppState, mut v: ui.View<Msg>, p: Palette, label: str, at:
         })
         v.on_input(|move e| match e.kind {
             .Down { .. } => .Take,
-            .Wheel { dy, precise, .. } => .Send(Msg.ScrollMenu { dy: if precise { dy } else { dy * 3.0 } }),
+            .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollMenu { dy: d }), .None => .Take },
             _ => .Pass,
         })
     })

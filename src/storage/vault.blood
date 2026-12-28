@@ -319,6 +319,21 @@ pub fn extract_headings_text_from_rope(rope: bloodnote.rope.Rope) -> str {
     out
 }
 
+priv fn vlt_validate_note_id(note_id: str) fails { bloodnote.types.NoteError } {
+    let n = note_id.len()
+    if n == 0u64 || note_id == "." || note_id == ".." {
+        fail bloodnote.types.NoteError.IoFailed { path: note_id.clone(), detail: "invalid_note_id" }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = note_id.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x00u8 { // '/', '\\', NUL
+            fail bloodnote.types.NoteError.IoFailed { path: note_id.clone(), detail: "invalid_note_id" }
+        }
+        i += 1u64
+    }
+}
+
 /// Persists a note atomically as Markdown with YAML-like frontmatter and returns updated metadata.
 pub fn save_note(
     vault_dir: str,
@@ -330,6 +345,7 @@ pub fn save_note(
     let target_path = if meta.path.len() > 0u64 {
         meta.path.clone()
     } else {
+        vlt_validate_note_id(meta.id)?
         note_path_for(vault_dir, meta.id)
     }
     let created = if meta.created_at == 0i64 { now } else { meta.created_at }
@@ -367,6 +383,7 @@ pub fn save_note_rope(
     let target_path = if meta.path.len() > 0u64 {
         meta.path.clone()
     } else {
+        vlt_validate_note_id(meta.id)?
         note_path_for(vault_dir, meta.id)
     }
     let created = if meta.created_at == 0i64 { now } else { meta.created_at }
@@ -419,6 +436,7 @@ priv fn vlt_remove_best_effort(path: str) needs { std.sys.Fs } fails { bloodnote
 
 /// Removes a note's Markdown file and any atomic sidecars (`.tmp`, `.bak`) if present.
 pub fn delete_note_file(vault_dir: str, note_id: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    vlt_validate_note_id(note_id)?
     let path = note_path_for(vault_dir, note_id)
     vlt_remove_best_effort(path)?
     vlt_remove_best_effort("$path.tmp")?
@@ -525,23 +543,27 @@ pub fn scan_vault_markdown_files(vault_dir: str) -> Vec<str> needs { std.sys.Fs 
     out
 }
 
-/// Rebuilds the entire SQLite/FTS5 index from Markdown files on disk.
+/// Rebuilds the entire SQLite/FTS5 index from Markdown files on disk inside a single
+/// atomic transaction. Unreadable or corrupted `.md` files are skipped gracefully so a
+/// single bad file never wipes the index for the rest of the vault.
 /// Returns the number of indexed notes.
 pub fn rebuild_index_from_disk(vault_dir: str) -> u64 needs { std.sys.Fs, sql.Db } fails { bloodnote.types.NoteError } {
     init_index_schema()?
-    clear_index()?
     let files = scan_vault_markdown_files(vault_dir)?
-    let count: u64 = 0u64
+    let entries: Vec<IndexEntry> = []
     let i: u64 = 0u64
     while i < files.len() {
         let path = files[i].clone()
-        let pair = load_note_raw(path)?
-        let meta = pair.0
-        let body = pair.1
-        let headings = extract_headings_text(body)
-        upsert_note_index(meta, headings, body)?
-        count += 1u64
+        match (try load_note_raw(path)) {
+            .Ok(pair) => {
+                let meta = pair.0
+                let body = pair.1
+                let headings = extract_headings_text(body)
+                entries.push(IndexEntry { meta: meta, headings: headings, body: body })
+            }
+            .Err(_) => (),
+        }
         i += 1u64
     }
-    count
+    replace_index_batch(entries)?
 }

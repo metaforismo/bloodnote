@@ -90,6 +90,16 @@ pub fn Worker.take_waiting(mut w: Worker, cmds: std.sync.Channel<WorkerCmd>) {
     }
 }
 
+/// Does everything still waiting and then shuts down, trying failed saves once more. For a window
+/// that has no worker thread to do it.
+pub fn Worker.finish(mut w: Worker, cmds: std.sync.Channel<WorkerCmd>, slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>)
+    needs { std.tasks.Tasks, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    w.take_waiting(cmds)
+    w.push(WorkerCmd.Shutdown)
+    while !w.done && w.queue.len() > 0u64 { let _ = w.serve(slot) }
+}
+
 priv fn deliver(host: u64, out: std.sync.Channel<WorkerEvent>, move results: Vec<WorkerEvent>) needs { HostPost } {
     if results.len() == 0u64 { return }
     while results.len() > 0u64 {
@@ -122,7 +132,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
     let cmd = try { w.queue.remove(0u64)? } catch { _ => return out }
     match move cmd {
         .Start => start(mut w, mut out),
-        .OpenNote { id, path } => open_from_disk(w.dir, id, path, mut out),
+        .OpenNote { id, path } => open_note_file(w, id, path, mut out),
         .SaveNote { meta, rope, revision, refresh } => save_to_disk(mut w, move meta, move rope, revision, refresh, mut out),
         .DeleteNote { id } => delete_from_disk(mut w, id, mut out),
         .UpdateNoteMeta { id, path, folder, pinned, tags } => update_meta(mut w, path, MetaEdit { id, folder, pinned, tags }, mut out),
@@ -149,7 +159,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
             let meta = blank_meta(id, now_ms)
             let rope = bloodnote.rope.Rope.from_str(stress_text(lines))
             save_to_disk(mut w, move meta, move rope, 0u64, true, mut out)
-            open_from_disk(w.dir, id, bloodnote.storage.note_path_for(w.dir, id), mut out)
+            open_note_file(w, id, bloodnote.storage.note_path_for(w.dir, id), mut out)
         },
         .Shutdown => {
             // One last try for anything still unsaved; after this there is no later.
@@ -214,8 +224,17 @@ priv fn library(mut out: Vec<WorkerEvent>) needs { sql.Db } {
     } }
 }
 
-priv fn open_from_disk(dir: str, id: str, path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
-    let from = if path.len() > 0u64 { path.clone() } else { bloodnote.storage.note_path_for(dir, id) }
+/// Loads a note. While a save of it is still waiting for a retry, the file is the older version, so
+/// the text that could not be saved is what opens.
+priv fn open_note_file(w: Worker, id: str, path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
+    for i in 0u64..w.unsaved.len() {
+        if w.unsaved[i] is .SaveNote { meta, rope, .. } && meta.id == id {
+            let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+            out.push(WorkerEvent.NoteOpened { meta: meta.clone(), rope: rope.clone(), outline: move outline, words: count_words(rope), unsaved: true })
+            return
+        }
+    }
+    let from = if path.len() > 0u64 { path.clone() } else { bloodnote.storage.note_path_for(w.dir, id) }
     try {
         let (meta, rope) = bloodnote.storage.load_note_rope(from)?
         // The list and the index know this note by `id`, whatever its header says.
@@ -343,7 +362,7 @@ priv fn import(dir: str, bytes: Vec<u8>, name: str, mut out: Vec<WorkerEvent>) n
 pub fn base_name(path: str) -> str {
     let from: u64 = 0u64
     for i in 0u64..path.len() { if path.byte(i) == 47u8 && i + 1u64 < path.len() { from = i + 1u64 } }
-    path[from..path.len()].clone()
+    safe_slice(path, from, path.len()).to_owned()
 }
 
 pub fn count_words(rope: bloodnote.rope.Rope) -> u64 {
@@ -425,7 +444,7 @@ Every note is a plain Markdown file in a folder you own. Open them in any other 
 Type Markdown and it takes shape as you go: **bold**, *italic*, `code` and [links](https://daringfireball.net/projects/markdown/). The marks stay out of sight until your cursor is on their line.
 
 - Return continues a list, and Tab indents it
-- Paste or drop in a picture and it is stored next to your notes
+- Paste a picture with ⌘V and it is stored next to your notes
 
 > Nothing to save. BloodNote writes to disk moments after you stop typing.
 

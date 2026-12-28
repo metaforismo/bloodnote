@@ -1939,3 +1939,1283 @@ test "trackpad wheel over a note card scrolls the note list" {
         scene.close()
     }
 }
+
+// --- The "⋯" button on a note card ------------------------------------------------------------
+
+/// The node of the card in list slot `i`.
+priv fn card_node(i: u64) -> ui.Id {
+    ui.Id.root().child("window").child("columns").child("list").child("body").child("cards").index(i).child("card")
+}
+
+priv fn mid(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+priv fn apart(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x + a.w <= b.x + 0.01 || b.x + b.w <= a.x + 0.01 || a.y + a.h <= b.y + 0.01 || b.y + b.h <= a.y + 0.01
+}
+
+priv fn wheel(at: (f32, f32), dy: f32) -> ui.Input {
+    ui.Input.Wheel { x: at.0, y: at.1, dy, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }
+}
+
+test "the more button sits at the top right of its card, clear of the title, date and pin" {
+    provide { GridMeasure } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        app.st.notes[4u64].title = "A pinned note with a title far too long for the card it is on, and then some"
+        app.st.notes[1u64].title = "Perché no? ❤️🚀 è già così lungo che non ci sta davvero in una riga sola"
+        for i in 0u64..6u64 { app.st.notes[i].updated_at = 0i64 - 90_000_000_000i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        for i in 0u64..6u64 {
+            let .Some(card) = scene.rect_of(card_node(i)) else { assert false; return }
+            let top = card_node(i).child("top")
+            let .Some(more) = scene.rect_of(top.child("more")) else { assert false; return }
+            // Where the state says it is, and inside the card.
+            let want = card_more_rect(app.st, i)
+            assert (more.x - want.x).abs() < 0.01 && (more.y - want.y).abs() < 0.01 && more.w == MORE_W && more.h == MORE_H
+            assert more.x > card.x + card.w / 2.0 && more.x + more.w <= card.x + card.w && more.y >= card.y
+            // Off the scrollbar's strip.
+            assert more.x + more.w <= RAIL_W + LIST_W - 1.0 - SCROLLBAR_W
+            for name in ["title", "when", "pin"] {
+                let part = scene.rect_of(top.child(name))
+                assert part is .Some || name == "pin"
+                if part is .Some(r) { assert apart(r, more) }
+            }
+            let .Some(text) = scene.rect_of(card_node(i).child("excerpt")) else { assert false; return }
+            assert apart(text, more)
+        }
+        scene.close()
+    }
+}
+
+test "a plain click on the more button opens that card's menu and nothing else" {
+    provide { GridMeasure } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let caret = app.st.selection
+        for i in 0u64..6u64 {
+            let id = app.st.notes[app.st.shown[i]].id.clone()
+            let button = card_more_rect(app.st, i)
+            let at = mid(button)
+            // On the button, the pointer is still on the card.
+            drive(mut scene, mut app, mut shell, .Move { x: at.0, y: at.1 })
+            assert scene.hovered() == card_node(i).child("top").child("more")
+            drive(mut scene, mut app, mut shell, .Down { x: at.0, y: at.1 })
+            assert app.st.card_drag is .None && app.st.opening == ""
+            // A shaky hand is not a drag.
+            drive(mut scene, mut app, mut shell, .Move { x: at.0 + 9.0, y: at.1 + 9.0 })
+            drive(mut scene, mut app, mut shell, .Up { x: at.0 + 9.0, y: at.1 + 9.0 })
+            assert app.st.card_drag is .None && app.st.opening == "" && app.outbox.len() == 0u64
+            assert app.st.context_menu is .Some(m) && m.note_id == id
+            let .Some(r) = menu_rect(app.st) else { assert false; return }
+            assert apart(r, button) && r.y >= button.y
+            assert r.x >= MENU_MARGIN && r.x + r.w <= app.st.win_w - MENU_MARGIN && r.y + r.h <= app.st.win_h - MENU_MARGIN
+            assert menu_rows(app.st) == [MenuRow.Pin, MenuRow.Folders, MenuRow.Tags, MenuRow.Rule, MenuRow.Delete]
+            drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+            assert app.st.context_menu is .None
+        }
+        assert app.st.selection == caret && app.st.meta.id == "a" && app.st.list_scroll == 0.0
+        scene.close()
+    }
+}
+
+test "pin, move to folder and delete work from the more button" {
+    provide { GridMeasure } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        // Shown: e a b f c d. Pinning moves "c" up, so each step finds it again.
+        assert app.st.notes[app.st.shown[4u64]].id == "c"
+        click(mut scene, mut app, mut shell, mid(card_more_rect(app.st, 4u64)))
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 0u64))
+        assert app.st.context_menu is .None && app.st.notes[2u64].pinned
+        assert app.outbox.len() == 1u64 && app.outbox[0u64] is .UpdateNoteMeta { id, pinned: .Some(true), .. } && id == "c"
+
+        let at: u64 = 0u64
+        while app.st.notes[app.st.shown[at]].id != "c" { at += 1u64 }
+        assert at < 2u64
+        click(mut scene, mut app, mut shell, mid(card_more_rect(app.st, at)))
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 1u64))
+        assert app.st.context_menu is .Some(m) && m.show_folders && m.note_id == "c"
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 2u64))
+        assert app.st.context_menu is .None && app.st.notes[2u64].folder == "Notes"
+        assert app.outbox.len() == 2u64 && app.outbox[1u64] is .UpdateNoteMeta { id, folder: .Some(name), .. } && id == "c" && name == "Notes"
+
+        click(mut scene, mut app, mut shell, mid(card_more_rect(app.st, at)))
+        click(mut scene, mut app, mut shell, menu_mid(app.st, 4u64))
+        assert note_index(app.st, "c") is .None && app.st.meta.id == "a" && app.st.is_open
+        assert app.outbox.len() == 3u64 && app.outbox[2u64] is .DeleteNote { id } && id == "c"
+        assert app.st.card_drag is .None && app.st.opening == ""
+        scene.close()
+    }
+}
+
+test "the wheel over the more button scrolls the list, and the button follows its card" {
+    provide { GridMeasure } {
+        let app = App { st: full_library(200u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        drive(mut scene, mut app, mut shell, wheel(mid(card_more_rect(app.st, 1u64)), 130.0))
+        assert app.st.list_scroll == 130.0 && app.st.context_menu is .None
+        // Every card on screen is still found where its button is drawn, down to the last one.
+        for part in [130.0f64, 5_017.0, list_max(app.st)] {
+            app.st.list_scroll = part
+            let _ = prepare_frame(mut app.st)
+            scene.invalidate()
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+            let tried: u64 = 0u64
+            for i in 0u64..app.st.shown.len() {
+                let button = card_more_rect(app.st, i)
+                if button.y < TOOLBAR_H + 4.0 || button.y + button.h > app.st.win_h - 4.0 { continue }
+                let id = app.st.notes[app.st.shown[i]].id.clone()
+                click(mut scene, mut app, mut shell, mid(button))
+                assert app.st.context_menu is .Some(m) && m.note_id == id
+                let .Some(r) = menu_rect(app.st) else { assert false; return }
+                // Near the bottom the menu moves beside the button instead of over it.
+                assert apart(r, button) && r.y >= MENU_MARGIN && r.y + r.h <= app.st.win_h - MENU_MARGIN
+                assert app.st.list_scroll == part
+                drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+                tried += 1u64
+            }
+            assert tried >= 6u64
+        }
+        scene.close()
+    }
+}
+
+test "a right click and a Control click on the more button open the menu too" {
+    provide { GridMeasure, ui.WindowHost } {
+        let app = App { st: six_notes(), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        for bits in [RIGHT_BUTTON, CTRL_KEY] {
+            press(mut scene, mut app, mut shell, sh, mid(card_more_rect(app.st, 3u64)), bits)
+            assert app.st.context_menu is .Some(m) && m.note_id == "f"
+            assert app.st.card_drag is .None && app.st.opening == ""
+            drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+            // On the card itself the menu opens at the pointer.
+            press(mut scene, mut app, mut shell, sh, card_mid(app.st, 3u64), bits)
+            assert app.st.context_menu is .Some(m) && m.note_id == "f" && m.beside == 0.0 && (m.x - card_mid(app.st, 3u64).0).abs() < 0.1
+            drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+        }
+        scene.close()
+    }
+}
+
+// --- Safe text positions ------------------------------------------------------------------------
+
+/// Accents of two bytes, a combining accent, a quote of three, a heart with its selector and a rocket.
+priv const HARD: str = "Perché è già così: l’età\u{300} ❤️🚀 più"
+
+test "slices take any two numbers and never split a character" {
+    let n = HARD.len()
+    for a in 0u64..n + 3u64 {
+        assert HARD.is_char_boundary(clamp_char_boundary_down(HARD, a)) && HARD.is_char_boundary(clamp_char_boundary_up(HARD, a))
+        assert clamp_char_boundary_down(HARD, a) <= a && clamp_char_boundary_down(HARD, a) <= clamp_char_boundary_up(HARD, a)
+        for b in 0u64..n + 3u64 {
+            let s = safe_slice(HARD, a, b)
+            if b <= a { assert s.len() == 0u64 }
+        }
+        // Slices that meet still make the whole.
+        assert "${safe_slice(HARD, 0u64, a)}${safe_slice(HARD, a, n)}" == HARD
+        assert next_stop(HARD, a) <= n && prev_stop(HARD, a) <= a
+    }
+    assert safe_slice("", 0u64, 9u64) == "" && safe_slice("è", 1u64, 1u64) == "" && next_stop("", 0u64) == 0u64 && prev_stop("", 7u64) == 0u64
+    assert safe_slice(HARD, 18_446_744_073_709_551_615u64, 18_446_744_073_709_551_615u64) == ""
+}
+
+test "a line input moves, selects and erases by whole letters in Italian and emoji" {
+    let f = LineInput.new()
+    f.insert(HARD)
+    assert f.text == HARD && f.caret == HARD.len()
+    // All the way left and right again, stopping only between letters.
+    let stops: u64 = 0u64
+    while f.caret > 0u64 {
+        let was = f.caret
+        f.move_caret(.Left, false)
+        assert f.caret < was && HARD.is_char_boundary(f.caret)
+        stops += 1u64
+    }
+    let back: u64 = 0u64
+    while f.caret < HARD.len() { f.move_caret(.Right, false); back += 1u64 }
+    assert stops == back && stops < HARD.len()
+    f.move_caret(.Right, true)
+    assert f.caret == HARD.len()
+
+    // Words.
+    f.set("città più bella")
+    f.move_caret(.DocEnd, false)
+    f.move_caret(.WordLeft, false)
+    assert safe_slice(f.text, f.caret, f.text.len()) == "bella"
+    f.move_caret(.WordLeft, true)
+    assert f.selected() == "più "
+    f.move_caret(.WordRight, true)
+    assert f.selected() == " "
+    f.move_caret(.DocStart, false)
+    f.move_caret(.WordRight, true)
+    assert f.selected() == "città"
+    f.insert("è")
+    assert f.text == "è più bella"
+
+    // The heart is two characters and one letter; so is an accent typed on its own.
+    f.set("a❤️🚀e\u{301}")
+    f.move_caret(.DocEnd, false)
+    f.erase(.Back)
+    assert f.text == "a❤️🚀"
+    f.erase(.Back)
+    assert f.text == "a❤️"
+    f.erase(.Back)
+    assert f.text == "a"
+    f.set("🚀❤️z")
+    f.move_caret(.DocStart, false)
+    f.erase(.Forward)
+    assert f.text == "❤️z"
+    f.erase(.WordForward)
+    assert f.text == ""
+    for what in [Erase.Back, Erase.Forward, Erase.WordBack, Erase.WordForward, Erase.LineBack] { f.erase(what) }
+    for go in [Motion.Left, Motion.Right, Motion.WordLeft, Motion.WordRight, Motion.LineEnd, Motion.DocStart] { f.move_caret(go, true) }
+    assert f.text == "" && f.caret == 0u64
+}
+
+test "a line input survives a caret and anchor put anywhere" {
+    let n = HARD.len()
+    let motions: [Motion; 8] = [.Left, .Right, .WordLeft, .WordRight, .LineStart, .LineEnd, .Up, .Down]
+    let erases: [Erase; 5] = [.Back, .Forward, .WordBack, .WordForward, .LineBack]
+    for caret in 0u64..n + 4u64 {
+        for anchor in [0u64, 5u64, 6u64, n - 6u64, n, n + 9u64] {
+            for k in 0u64..motions.len {
+                let f = LineInput { text: HARD, caret, anchor, preedit: "" }
+                let picked = f.selected()
+                assert picked.len() <= n
+                f.move_caret(motions[k], k % 2u64 == 0u64)
+                assert HARD.is_char_boundary(f.caret) && HARD.is_char_boundary(f.anchor)
+            }
+            for k in 0u64..erases.len {
+                let f = LineInput { text: HARD, caret, anchor, preedit: "" }
+                f.erase(erases[k])
+                assert f.text.len() <= n && f.text.is_char_boundary(f.caret)
+            }
+            let f = LineInput { text: HARD, caret, anchor, preedit: "" }
+            f.insert("🚀")
+            assert f.text.is_char_boundary(f.caret)
+        }
+    }
+}
+
+test "fuzzy matches light up whole characters" {
+    for query in ["è", "gc", "pc", "ptè", "❤", "🚀p", "’", "é g", "\u{fe0f}", "\u{300}"] {
+        let .Some((_score, spans)) = fuzzy_label(query, HARD) else { continue }
+        for i in 0u64..spans.len() {
+            assert HARD.is_char_boundary(spans[i].start) && HARD.is_char_boundary(spans[i].end) && spans[i].start < spans[i].end
+        }
+    }
+    assert fuzzy_label("pè", HARD) is .Some
+    // "è" and "é" share their first byte, and are not the same letter.
+    assert fuzzy_label("è", "Perché") is .None
+}
+
+priv fn span(start: u64, end: u64) -> bloodnote.types.HighlightSpan { bloodnote.types.HighlightSpan { start, end } }
+
+test "highlight spans are cut to the text, in order and on characters" {
+    // "è" is two bytes, the rocket four.
+    let text = "è🚀x"
+    assert clean_spans(text, [span(1u64, 3u64)]) == [span(0u64, 6u64)]
+    assert clean_spans(text, [span(6u64, 7u64), span(0u64, 2u64)]) == [span(6u64, 7u64)]
+    assert clean_spans(text, [span(5u64, 5u64), span(9u64, 4u64), span(40u64, 90u64), span(7u64, 99u64)]).len() == 0u64
+    assert clean_spans(text, [span(0u64, 18_446_744_073_709_551_615u64)]) == [span(0u64, 7u64)]
+    assert clean_spans("", [span(0u64, 4u64)]).len() == 0u64
+}
+
+// --- Drawing broken data ------------------------------------------------------------------------
+
+test "sheets draw with highlights and carets in impossible places" {
+    provide { GridMeasure } {
+        let odd: Vec<bloodnote.types.HighlightSpan> = []
+        for a in [1u64, 0u64, 7u64, 3u64, 90u64, 12u64] {
+            for b in [2u64, 5u64, 0u64, 14u64, 400u64] { odd.push(bloodnote.types.HighlightSpan { start: a, end: b }) }
+        }
+        for overlay in [OverlayKind.CommandPalette, OverlayKind.QuickSwitcher, OverlayKind.GlobalSearch, OverlayKind.InNoteFind] {
+            for at in [1u64, 6u64, 13u64, 37u64, 38u64, 900u64] {
+                let app = open_app()
+                let _ = reduce_msg(mut app.st, Msg.Open { overlay }, 1i64)
+                let field = LineInput { text: HARD, caret: at, anchor: 900u64 - at, preedit: if at == 6u64 { "´" } else { "" } }
+                app.st.input = field
+                app.st.find = LineInput { text: HARD, caret: 900u64 - at, anchor: at, preedit: "" }
+                for i in 0u64..app.st.commands.len() { app.st.commands[i].spans = odd.clone() }
+                app.st.switcher = [bloodnote.search.QuickSwitchHit { note_id: "a", title: HARD, folder: "è", updated_at: 0i64, score: 1i64, title_highlights: odd.clone() }]
+                let broken = hit("a", 0u64)
+                broken.title = HARD
+                broken.snippets = [
+                    bloodnote.types.SearchSnippet { line: 0u64, byte_offset: 0u64, text: "$HARD\n\n🚀$HARD\nè", source: .Body, highlights: odd.clone() },
+                    bloodnote.types.SearchSnippet { line: 9_000_000u64, byte_offset: 1u64, text: "", source: .Body, highlights: odd.clone() },
+                ]
+                app.st.hits = [move broken]
+                app.st.search.results_query = HARD
+                app.st.picked = 9_000u64
+                app.st.overlay_scroll = 0.0
+                app.st.matches = [bloodnote.types.InNoteMatch { byte_start: 3u64, byte_end: 900u64, line: 70u64, col: 0u64 }]
+                app.st.match_index = .Some(12u64)
+                let _ = prepare_frame(mut app.st)
+                let shell = ui.FakeShell {}
+                let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+                scene.prefer(.Instant)
+                let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+                drive(mut scene, mut app, mut shell, .Commit { text: "è" })
+                drive(mut scene, mut app, mut shell, .Key { key: .Enter, mods: ui.Mods {} })
+                drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+                scene.close()
+            }
+        }
+    }
+}
+
+test "a giant line cut for display draws with matches past its cut and inside its letters" {
+    provide { GridMeasure } {
+        let giant = std.text.with_capacity(60_000u64)
+        // The odd first byte puts every cut and offset in the middle of a letter somewhere.
+        giant.push("x")
+        while giant.len() < 50_000u64 { giant.push("è❤️🚀 ") }
+        let app = open_app()
+        app.st = note_with("# T\n\n$giant\nend")
+        let n = app.st.rope.byte_len()
+        let bad: Vec<bloodnote.types.InNoteMatch> = []
+        for a in [6u64, 7u64, 16_380u64, 16_385u64, 16_389u64, 16_390u64, 16_391u64, 49_990u64] {
+            bad.push(bloodnote.types.InNoteMatch { byte_start: a, byte_end: a + 5u64, line: 2u64, col: 0u64 })
+        }
+        bad.push(bloodnote.types.InNoteMatch { byte_start: n - 1u64, byte_end: n + 700u64, line: 3u64, col: 0u64 })
+        bad.push(bloodnote.types.InNoteMatch { byte_start: n + 5u64, byte_end: n + 9u64, line: 90u64, col: 0u64 })
+        app.st.matches = move bad
+        app.st.match_gen += 1u64
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        for i in 0u64..app.st.matches.len() {
+            let _ = send(mut app.st, Msg.JumpToMatch { index: i }, 2_000i64)
+            drive(mut scene, mut app, mut shell, .Move { x: 900.0, y: 300.0 })
+            let r = app.st.selection.ordered()
+            assert r.end <= n
+            // Whatever is selected can be read.
+            let _ = app.st.text_in(r.start, r.end)
+        }
+        // Keys and clicks on the giant line, past what is shown of it.
+        for at in [5u64, 16_389u64, 30_000u64, 50_001u64, n] {
+            caret(mut app.st, at)
+            for go in [Motion.Right, Motion.Left, Motion.Up, Motion.Down, Motion.WordRight, Motion.WordLeft, Motion.LineEnd, Motion.LineStart, Motion.PageDown, Motion.PageUp] {
+                let _ = send(mut app.st, Msg.Move { motion: go, extend: true }, 2_000i64)
+                let _ = prepare_frame(mut app.st)
+            }
+        }
+        click(mut scene, mut app, mut shell, (900.0, 500.0))
+        scene.close()
+    }
+}
+
+test "rows whose runs and segments do not match their text draw and hit test" {
+    provide { GridMeasure } {
+        for damage in 0u64..7u64 {
+            let app = open_app()
+            app.st = note_with("# è Titolo\n- [ ] già fatto 🚀\n- punto\n> citazione\n```\ncodice\n```\nfine **è** qui")
+            let _ = send(mut app.st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+            let _ = send(mut app.st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+            app.st.selection = bloodnote.types.Selection { anchor: 0u64, caret: app.st.rope.byte_len() }
+            let _ = prepare_frame(mut app.st)
+            for i in 0u64..app.st.frame.rows.len() {
+                match damage {
+                    0u64 => { app.st.frame.rows[i].xs.clear() },
+                    1u64 => { app.st.frame.rows[i].segs.clear() },
+                    2u64 => { app.st.frame.rows[i].xs.clear(); app.st.frame.rows[i].segs.clear() },
+                    3u64 => { app.st.frame.rows[i].text = "è" },
+                    4u64 => { app.st.frame.rows[i].text = "" },
+                    5u64 => {
+                        for s in 0u64..app.st.frame.rows[i].segs.len() {
+                            for k in 0u64..app.st.frame.rows[i].segs[s].runs.len() {
+                                app.st.frame.rows[i].segs[s].runs[k].start += 1u64
+                                app.st.frame.rows[i].segs[s].runs[k].end += 9_000u64
+                            }
+                        }
+                    },
+                    _ => { for s in 0u64..app.st.frame.rows[i].segs.len() { app.st.frame.rows[i].segs[s].runs.clear() } },
+                }
+            }
+            for y in [0.0f64, 30.0, 60.0, 120.0, 9_000.0] { let _ = app.st.frame.byte_at(120.0, y) }
+            for line in 0u64..9u64 {
+                for byte in [0u64, 3u64, 14u64, 900u64] {
+                    let _ = app.st.frame.caret_rect(line, byte)
+                    let _ = app.st.frame.vertical(line, byte, true, 50.0)
+                    let _ = app.st.frame.vertical(line, byte, false, 50.0)
+                }
+            }
+            let shell = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+            for k in 0u64..8u64 {
+                let y = TOOLBAR_H + PROSE_TOP.to_f32() + 14.0 + k.to_f32() * 26.0
+                scene.input_with(mut app, .Down { x: 800.0, y }, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, 2_000i64))
+                scene.input_with(mut app, .Up { x: 800.0, y }, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, 2_000i64))
+            }
+            // The next layout puts it right.
+            app.st.frame.reset()
+            let _ = prepare_frame(mut app.st)
+            assert app.st.frame.rows[0u64].text == "# è Titolo"
+            scene.close()
+        }
+    }
+}
+
+test "dates from anywhere in time have a name" {
+    let far = 9_223_372_036_854_775_807i64
+    for stamp in [0i64 - far, 0i64 - 9_000_000_000_001i64, 0i64 - 1i64, 0i64, 1_000i64, 9_000_000_000_001i64, far] {
+        for now in [0i64, 1_800_000_000_000i64] { assert when_text(stamp, now).len() > 0u64 }
+    }
+    assert when_text(0i64, 30_000i64) == "Now" && when_text(0i64, 90_000i64) == "1 min"
+}
+
+// --- Find in the note ----------------------------------------------------------------------------
+
+/// Answers the newest find request the way the worker does, and returns how many there were.
+priv fn answer_find(mut st: AppState, cmds: Vec<WorkerCmd>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..cmds.len() {
+        match cmds[i] {
+            .FindInNote { gen, rope, query, case_sensitive, use_regex } => {
+                n += 1u64
+                let ev: WorkerEvent = try {
+                    let r = bloodnote.search.search_in_note(rope, query, bloodnote.search.InNoteOptions { case_sensitive, use_regex, max_matches: 5_000u64 })?
+                    WorkerEvent.FindDone { gen, matches: r.matches, truncated: r.truncated }
+                } catch { _ => WorkerEvent.FindFailed { gen, detail: "bad pattern" } }
+                let _ = reduce_event(mut st, move ev, 2_000i64)
+            },
+            _ => {},
+        }
+    }
+    n
+}
+
+priv fn selected(st: AppState) -> str {
+    let r = st.selection.ordered()
+    st.text_in(r.start, r.end)
+}
+
+priv const WAVE: str = "# Città\nPerché l’età è così? ❤️ e 🚀\nperché no, PERCHÉ sì\n\nultimo 🚀 e ❤️ perché"
+
+test "find walks accents and emoji forward and back, and Escape keeps the page still" {
+    provide { GridMeasure } {
+        let st = note_with("${long_note(300u64)}\n$WAVE")
+        let _ = prepare_frame(mut st)
+        for query in ["perché", "è", "🚀", "❤️", "l’età", "ì"] {
+            // Find starts from the caret.
+            caret(mut st, 0u64)
+            let _ = key(mut st, ch(102u32), CMD)
+            assert st.focus is .FindInput && st.overlay is .InNoteFind
+            let _ = send(mut st, Msg.SelectAll, 2_000i64)
+            let asked = send(mut st, Msg.Type { text: query.clone() }, 2_000i64)
+            assert answer_find(mut st, asked) == 1u64
+            let _ = prepare_frame(mut st)
+            // How letters are compared is the search's business; the bar shows what it found.
+            let n = st.matches.len()
+            assert n > 0u64 && st.match_index == .Some(0u64)
+            let (first, bad) = find_status(st)
+            assert first == "1 of ${group_digits(n)}" && !bad
+            // Once round and back again.
+            for i in 0u64..n {
+                let _ = key(mut st, .Enter, PLAIN)
+                if n < 50u64 || i % 40u64 == 0u64 { let _ = prepare_frame(mut st) }
+                let .Some(at) = st.match_index else { assert false; return }
+                assert at == (i + 1u64) % n && st.selection.ordered().start == st.matches[at].byte_start && selected(st).len() > 0u64
+            }
+            assert st.match_index == .Some(0u64)
+            let _ = key(mut st, .Enter, ui.Mods { shift: true })
+            assert st.match_index == .Some(n - 1u64)
+            let _ = prepare_frame(mut st)
+            let there = st.scroll_y
+            assert there > 0.0
+            let _ = key(mut st, .Escape, PLAIN)
+            let _ = prepare_frame(mut st)
+            assert st.scroll_y == there && st.focus is .Editor && st.overlay is .None && st.matches.len() == 0u64
+        }
+    }
+}
+
+test "the find field takes typing, pasting, clearing, Case and Regex one after another" {
+    provide { GridMeasure } {
+        let st = note_with(WAVE)
+        let _ = prepare_frame(mut st)
+        let _ = key(mut st, ch(102u32), CMD)
+        // An empty field finds nothing and says nothing; Enter in it is harmless.
+        assert key(mut st, .Enter, PLAIN).len() == 0u64 && key(mut st, .Enter, ui.Mods { shift: true }).len() == 0u64
+        assert find_status(st).0 == ""
+        let _ = answer_find(mut st, send(mut st, Msg.PasteText { text: "perché" }, 2_000i64))
+        assert st.find.text == "perché" && st.matches.len() == 4u64
+        let _ = answer_find(mut st, send(mut st, Msg.FindCase, 2_000i64))
+        assert st.find_case && st.matches.len() == 2u64
+        let _ = answer_find(mut st, send(mut st, Msg.FindCase, 2_000i64))
+        assert st.matches.len() == 4u64
+        // Erasing letter by letter, answered each time, down to nothing.
+        while st.find.text.len() > 0u64 {
+            let _ = answer_find(mut st, key(mut st, .Backspace, PLAIN))
+            let _ = prepare_frame(mut st)
+        }
+        assert st.matches.len() == 0u64 && st.match_index is .None && !st.find_busy
+        let _ = answer_find(mut st, send(mut st, Msg.Type { text: "zzz🚀" }, 2_000i64))
+        assert find_status(st) == ("No matches", true)
+        assert key(mut st, .Enter, PLAIN).len() == 0u64 && key(mut st, .Enter, ui.Mods { shift: true }).len() == 0u64
+        let _ = send(mut st, Msg.SelectAll, 2_000i64)
+        let _ = answer_find(mut st, send(mut st, Msg.Type { text: "[èé" }, 2_000i64))
+        let _ = answer_find(mut st, send(mut st, Msg.FindRegex, 2_000i64))
+        assert find_status(st) == ("Check pattern", true) && st.matches.len() == 0u64
+        let _ = answer_find(mut st, send(mut st, Msg.Type { text: "]" }, 2_000i64))
+        assert st.find_error == "" && st.matches.len() > 0u64
+        for _i in 0u64..st.matches.len() + 1u64 {
+            let _ = key(mut st, .Enter, PLAIN)
+            let _ = prepare_frame(mut st)
+        }
+        assert st.rope.to_string() == WAVE && !st.autosave.dirty
+    }
+}
+
+test "find opens the folds its matches are in" {
+    provide { GridMeasure } {
+        let st = note_with("# A\nuno\ndue 🚀\n# B\ntre\nquattro 🚀\n# C\nfine")
+        let _ = send(mut st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+        let _ = send(mut st, Msg.ToggleFold { line: 3u64 }, 2_000i64)
+        let _ = send(mut st, Msg.ToggleFold { line: 6u64 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = answer_find(mut st, send(mut st, Msg.Type { text: "🚀" }, 2_000i64))
+        let _ = prepare_frame(mut st)
+        assert !st.folds.is_heading_folded(0u64) && st.folds.is_heading_folded(3u64)
+        assert selected(st) == "🚀" && st.line_of(st.selection.caret) == 2u64
+        let _ = key(mut st, .Enter, PLAIN)
+        let _ = prepare_frame(mut st)
+        assert !st.folds.is_heading_folded(3u64) && st.folds.is_heading_folded(6u64)
+        assert st.line_of(st.selection.caret) == 5u64 && st.frame.row_of_line(5u64) is .Some
+    }
+}
+
+test "answers about another text never reach the page" {
+    provide { GridMeasure } {
+        let st = note_with("${long_note(400u64)}\nneedle è")
+        st.notes.push(blank_meta("n2", 900i64))
+        refilter(mut st)
+        let _ = prepare_frame(mut st)
+        let far: Vec<bloodnote.types.InNoteMatch> = [bloodnote.types.InNoteMatch { byte_start: 9_000u64, byte_end: 9_006u64, line: 390u64, col: 0u64 }]
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = send(mut st, Msg.Type { text: "needle" }, 2_000i64)
+        let old = st.find_gen
+        // The answer comes after a much shorter note took the page.
+        let _ = send(mut st, Msg.SelectNote { id: "n2" }, 2_001i64)
+        let rope = bloodnote.rope.Rope.from_str("è")
+        let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+        let again = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta("n2", 900i64), rope, outline, words: 1u64 }, 2_002i64)
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: old, matches: far.clone(), truncated: true }, 2_003i64)
+        let _ = prepare_frame(mut st)
+        assert st.matches.len() == 0u64 && !st.find_truncated && st.selection.caret == 0u64
+        // The open bar asks again about the new note.
+        assert answer_find(mut st, again) == 1u64
+        assert st.matches.len() == 0u64 && !st.find_busy
+
+        // The same after closing the bar, making a note, and undoing.
+        let _ = send(mut st, Msg.SelectAll, 2_004i64)
+        let _ = send(mut st, Msg.Type { text: "è" }, 2_004i64)
+        let gen = st.find_gen
+        let _ = key(mut st, .Escape, PLAIN)
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen, matches: far.clone(), truncated: false }, 2_005i64)
+        assert st.matches.len() == 0u64
+        let _ = key(mut st, ch(102u32), CMD)
+        let asked = st.find_gen
+        let _ = key(mut st, ch(110u32), CMD)
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: asked, matches: far.clone(), truncated: false }, 2_006i64)
+        let _ = prepare_frame(mut st)
+        assert st.is_blank && st.matches.len() == 0u64 && st.overlay is .None
+
+        // Even an answer with the right number and impossible places is only ignored text.
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = send(mut st, Msg.Type { text: "zz" }, 2_007i64)
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: st.find_gen, matches: far, truncated: false }, 2_008i64)
+        let _ = prepare_frame(mut st)
+        assert st.selection.ordered().end <= st.rope.byte_len()
+        let _ = key(mut st, .Enter, PLAIN)
+        let _ = prepare_frame(mut st)
+    }
+}
+
+test "matches follow edits made while the bar is open, through undo and a cleared note" {
+    provide { GridMeasure } {
+        let st = note_with("🚀 è 🚀 è 🚀")
+        let _ = prepare_frame(mut st)
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = answer_find(mut st, send(mut st, Msg.Type { text: "🚀" }, 2_000i64))
+        let _ = key(mut st, .Enter, PLAIN)
+        assert st.match_index == .Some(1u64) && st.matches.len() == 3u64
+        st.focus = .Editor
+        caret(mut st, 5u64)
+        let _ = send(mut st, Msg.Type { text: "❤️" }, 2_001i64)
+        let _ = prepare_frame(mut st)
+        for i in 0u64..st.matches.len() { assert st.text_in(st.matches[i].byte_start, st.matches[i].byte_end) == "🚀" }
+        let _ = send(mut st, Msg.SelectAll, 2_002i64)
+        let _ = send(mut st, Msg.Delete { what: .Back }, 2_002i64)
+        let _ = prepare_frame(mut st)
+        assert st.rope.byte_len() == 0u64 && st.matches.len() == 0u64 && st.match_index is .None
+        let _ = send(mut st, Msg.FindStep { back: false }, 2_003i64)
+        let _ = send(mut st, Msg.JumpToMatch { index: 2u64 }, 2_003i64)
+        for forward in [false, false, true, true, false] {
+            let _ = answer_find(mut st, send(mut st, if forward { Msg.Redo } else { Msg.Undo }, 2_004i64))
+            let _ = prepare_frame(mut st)
+            for i in 0u64..st.matches.len() { assert st.matches[i].byte_end <= st.rope.byte_len() }
+        }
+    }
+}
+
+test "find works through the drawn window with an emoji typed into it" {
+    provide { GridMeasure } {
+        let app = open_app()
+        app.st = note_with("${long_note(200u64)}\nqui 🚀 è\n${long_note(200u64)}")
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        // The window gives the keyboard to the note when it opens.
+        drive(mut scene, mut app, mut shell, .Focus { id: key_target() })
+        drive(mut scene, mut app, mut shell, .Key { key: .Char { ch: 102u32 }, mods: CMD })
+        assert app.st.focus is .FindInput
+        drive(mut scene, mut app, mut shell, .Commit { text: "🚀" })
+        assert app.st.find.text == "🚀" && app.st.find_busy
+        let work = std.mem.replace(mut app.outbox, Vec.new())
+        assert answer_find(mut app.st, work) == 1u64
+        drive(mut scene, mut app, mut shell, .Move { x: 900.0, y: 400.0 })
+        assert app.st.scroll_y > 1_000.0 && selected(app.st) == "🚀"
+        let there = app.st.scroll_y
+        drive(mut scene, mut app, mut shell, .Key { key: .Enter, mods: ui.Mods {} })
+        drive(mut scene, mut app, mut shell, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+        drive(mut scene, mut app, mut shell, .Key { key: .Backspace, mods: ui.Mods {} })
+        assert app.st.find.text == "" && app.st.matches.len() == 0u64
+        drive(mut scene, mut app, mut shell, .Key { key: .Escape, mods: ui.Mods {} })
+        assert app.st.focus is .Editor && app.st.scroll_y == there
+        // Typing goes to the note again.
+        drive(mut scene, mut app, mut shell, .Commit { text: "è" })
+        assert app.st.find.text == "" && app.st.autosave.dirty
+        scene.close()
+    }
+}
+
+// --- Search in every note -------------------------------------------------------------------------
+
+test "a search result lands on its own line, in a fold, and stays there" {
+    provide { GridMeasure } {
+        let st = note_with("text")
+        st.notes.push(blank_meta("n2", 900i64))
+        refilter(mut st)
+        let _ = prepare_frame(mut st)
+        let _ = key(mut st, ch(102u32), CMD_SHIFT)
+        let _ = send(mut st, Msg.Type { text: "età 🚀" }, 3_000i64)
+        // Two lines of context, and the match on the third.
+        let context = "prima riga\nseconda è\nl’"
+        let found = hit("n2", 300u64)
+        found.snippets = [bloodnote.types.SearchSnippet {
+            line: 300u64, byte_offset: 0u64, text: "${context}età 🚀 qui", source: .Body,
+            highlights: [bloodnote.types.HighlightSpan { start: context.len(), end: context.len() + 9u64 }],
+        }]
+        let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "età 🚀", hits: [move found] }, 3_100i64)
+        let (line, needle) = snippet_target(st.hits[0u64].snippets[0u64])
+        assert line == 302u64 && needle == "età 🚀"
+        let opened = key(mut st, .Enter, PLAIN)
+        assert opened[opened.len() - 1u64] is .OpenNote { id, .. } && id == "n2"
+        assert st.overlay is .None && st.focus is .Editor
+        // Frames go by while the worker reads the file.
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Tick, 3_150i64)
+        let text = "# Inizio\n${long_note(299u64)}\nprima riga\nseconda è\nl’età 🚀 qui\n${long_note(100u64)}"
+        let rope = bloodnote.rope.Rope.from_str(text)
+        let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+        let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta("n2", 900i64), rope, outline, words: 5u64 }, 3_200i64)
+        let _ = prepare_frame(mut st)
+        assert selected(st) == "età 🚀" && st.line_of(st.selection.caret) == 302u64
+        let there = st.scroll_y
+        assert there > 1_000.0 && st.jump is .None
+        let _ = reduce_event(mut st, WorkerEvent.Library { notes: [blank_meta("n1", 1i64), blank_meta("n2", 900i64)], folders: [], tags: [] }, 3_300i64)
+        for _i in 0u64..3u64 {
+            let _ = send(mut st, Msg.Tick, 3_400i64)
+            let _ = prepare_frame(mut st)
+        }
+        assert st.scroll_y == there
+
+        // Again in the note that is already open, with the section folded and the page elsewhere.
+        let _ = send(mut st, Msg.Run { command: .FoldAll }, 3_500i64)
+        let _ = send(mut st, Msg.Run { command: .JumpToTop }, 3_500i64)
+        let _ = prepare_frame(mut st)
+        assert st.folds.total_hidden_lines() > 0u64
+        let _ = key(mut st, ch(102u32), CMD_SHIFT)
+        let _ = send(mut st, Msg.Pick { index: 0u64 }, 3_600i64)
+        let _ = prepare_frame(mut st)
+        assert selected(st) == "età 🚀" && st.line_of(st.selection.caret) == 302u64
+        assert st.frame.row_of_line(302u64) is .Some && st.scroll_y > 0.0
+    }
+}
+
+priv fn steps(mut st: AppState) {
+    for k in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Down, ui.KeyIn.Up] { let _ = key(mut st, k, PLAIN) }
+}
+
+test "arrows and Enter are safe with no result, with one, and with a result for a note that is gone" {
+    let st = note_with("text")
+    let _ = key(mut st, ch(102u32), CMD_SHIFT)
+    steps(mut st)
+    assert st.picked == 0u64 && key(mut st, .Enter, PLAIN).len() == 0u64
+    let _ = send(mut st, Msg.Type { text: "è" }, 3_000i64)
+    steps(mut st)
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "è", hits: [] }, 3_100i64)
+    steps(mut st)
+    assert st.picked == 0u64 && key(mut st, .Enter, PLAIN).len() == 0u64 && st.overlay is .GlobalSearch
+    let _ = send(mut st, Msg.Pick { index: 50u64 }, 3_100i64)
+
+    let _ = send(mut st, Msg.SelectAll, 3_200i64)
+    let _ = send(mut st, Msg.Type { text: "needle" }, 3_200i64)
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "needle", hits: [hit("gone", 9_000u64)] }, 3_300i64)
+    steps(mut st)
+    assert st.picked < st.result_count()
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.overlay is .None && st.opening == "" && st.jump is .None && st.toast.len() > 0u64
+    assert st.is_open && st.meta.id == "n1"
+
+    // A result far past the end of a note that has shrunk since.
+    let _ = key(mut st, ch(102u32), CMD_SHIFT)
+    let _ = send(mut st, Msg.SelectAll, 3_400i64)
+    let _ = send(mut st, Msg.Type { text: "need" }, 3_400i64)
+    let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "need", hits: [hit("n1", 9_000u64)] }, 3_500i64)
+    let _ = key(mut st, .Enter, PLAIN)
+    assert st.selection.ordered().end <= st.rope.byte_len()
+}
+
+// --- Notes that shrink, empty and move ---------------------------------------------------------------
+
+test "an empty note takes every key, click and drag" {
+    provide { GridMeasure } {
+        for text in ["", "\n", "è", "# "] {
+            let st = note_with(text)
+            let _ = prepare_frame(mut st)
+            for go in [Motion.Left, Motion.Right, Motion.Up, Motion.Down, Motion.WordLeft, Motion.WordRight, Motion.LineStart, Motion.LineEnd, Motion.PageUp, Motion.PageDown, Motion.DocStart, Motion.DocEnd] {
+                let _ = send(mut st, Msg.Move { motion: go, extend: false }, 2_000i64)
+                let _ = send(mut st, Msg.Move { motion: go, extend: true }, 2_000i64)
+                let _ = prepare_frame(mut st)
+            }
+            for at in [(0.0f32, 0.0f32), (5_000.0f32, 5_000.0f32), (-50.0f32, -900.0f32)] {
+                for clicks in [1u32, 2u32, 3u32] {
+                    let _ = send(mut st, Msg.PointerDown { x: at.0, y: at.1, clicks, extend: false }, 2_000i64)
+                    let _ = send(mut st, Msg.PointerDrag { x: 300.0 - at.0, y: 200.0 - at.1 }, 2_000i64)
+                    let _ = send(mut st, Msg.PointerUp, 2_000i64)
+                }
+                let _ = prepare_frame(mut st)
+            }
+            for command in [Command.FoldSection, Command.FoldAll, Command.UnfoldAll, Command.JumpToBottom, Command.JumpToTop] {
+                let _ = send(mut st, Msg.Run { command }, 2_000i64)
+                let _ = prepare_frame(mut st)
+            }
+            for line in [0u64, 1u64, 90u64] {
+                let _ = send(mut st, Msg.JumpToLine { line }, 2_000i64)
+                let _ = send(mut st, Msg.ToggleFold { line }, 2_000i64)
+                let _ = send(mut st, Msg.ToggleCheckbox { line }, 2_000i64)
+                let _ = prepare_frame(mut st)
+            }
+            for what in [Erase.Back, Erase.Forward, Erase.WordBack, Erase.WordForward, Erase.LineBack] { let _ = send(mut st, Msg.Delete { what }, 2_000i64) }
+            let _ = send(mut st, Msg.Cut, 2_000i64)
+            let _ = send(mut st, Msg.Undo, 2_000i64)
+            let _ = send(mut st, Msg.Redo, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert st.frame.rows.len() > 0u64 && st.selection.ordered().end <= st.rope.byte_len()
+        }
+    }
+}
+
+test "a long folded note emptied, undone and redone keeps rows, heights and scroll in step" {
+    provide { GridMeasure } {
+        let st = note_with(mixed_note(3_000u64))
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Run { command: .FoldAll }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let _ = send(mut st, Msg.Run { command: .UnfoldAll }, 2_000i64)
+        let _ = send(mut st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        let whole = st.rope.to_string()
+        for _round in 0u64..3u64 {
+            let _ = send(mut st, Msg.SelectAll, 2_001i64)
+            let _ = send(mut st, Msg.Delete { what: .Back }, 2_001i64)
+            // Input can come before the next frame is laid out.
+            let _ = send(mut st, Msg.PointerDown { x: 300.0, y: 500.0, clicks: 2u32, extend: false }, 2_001i64)
+            let _ = send(mut st, Msg.PointerDrag { x: 500.0, y: 50.0 }, 2_001i64)
+            let _ = send(mut st, Msg.PointerUp, 2_001i64)
+            let _ = send(mut st, Msg.Move { motion: .Down, extend: false }, 2_001i64)
+            assert st.selection.ordered().end == 0u64
+            let _ = prepare_frame(mut st)
+            assert st.rope.byte_len() == 0u64 && st.frame.rows.len() == 1u64 && st.scroll_y == 0.0
+            assert st.heights.row_count() == 1u64
+            let _ = send(mut st, Msg.Undo, 2_002i64)
+            let _ = prepare_frame(mut st)
+            assert st.rope.to_string() == whole && st.heights.row_count() == st.rope.line_count()
+            let _ = send(mut st, Msg.Redo, 2_003i64)
+            let _ = prepare_frame(mut st)
+            assert st.rope.byte_len() == 0u64
+            let _ = send(mut st, Msg.Undo, 2_004i64)
+            let _ = send(mut st, Msg.Scroll { dy: 900_000.0 }, 2_004i64)
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+        }
+    }
+}
+
+test "a selection left behind by a shorter text is brought back inside it" {
+    provide { GridMeasure } {
+        let st = note_with("è🚀")
+        for a in 0u64..9u64 {
+            for b in [1u64, 3u64, 4u64, 5u64, 900u64] {
+                st.selection = bloodnote.types.Selection { anchor: a, caret: b }
+                let _ = prepare_frame(mut st)
+                let _ = st.text_in(st.selection.ordered().start, st.selection.ordered().end)
+                assert st.selection.ordered().end <= 6u64
+                // Commands may also come before that frame.
+                st.selection = bloodnote.types.Selection { anchor: a, caret: b }
+                let _ = send(mut st, Msg.Copy, 2_000i64)
+                let _ = send(mut st, Msg.Move { motion: .Right, extend: true }, 2_000i64)
+                st.selection = bloodnote.types.Selection { anchor: a, caret: b }
+                let _ = send(mut st, Msg.Type { text: "é" }, 2_000i64)
+                let _ = send(mut st, Msg.Undo, 2_000i64)
+                let _ = send(mut st, Msg.Undo, 2_000i64)
+                if st.rope.to_string() != "è🚀" { st = note_with("è🚀") }
+            }
+        }
+    }
+}
+
+test "scrollbars dragged to absurd places stay in the note and the list" {
+    provide { GridMeasure } {
+        let st = full_library(200u64)
+        let _ = prepare_frame(mut st)
+        for bar in [ScrollBar.Page, ScrollBar.List] {
+            for from in [0.0f32, 5.0, 400.0, 90_000.0, -90_000.0] {
+                let _ = send(mut st, Msg.ScrollThumbDown { y: from, bar }, 2_000i64)
+                for y in [1.0e30f32, -1.0e30, 0.0, 700.0, 3.0e9] {
+                    let _ = send(mut st, Msg.ScrollThumbDrag { y, bar }, 2_000i64)
+                    let _ = prepare_frame(mut st)
+                    assert st.scroll_y >= 0.0 && st.scroll_y <= st.max_scroll()
+                    assert st.list_scroll >= 0.0 && st.list_scroll <= list_max(st)
+                }
+                // Folding under a held thumb changes the note's height.
+                let _ = send(mut st, Msg.Run { command: if from > 1.0 { .FoldAll } else { .UnfoldAll } }, 2_000i64)
+                let _ = prepare_frame(mut st)
+                let _ = send(mut st, Msg.ScrollThumbUp, 2_000i64)
+            }
+        }
+        for dy in [1.0e30f32, -1.0e30, 1.0e30] {
+            let _ = send(mut st, Msg.Scroll { dy }, 2_000i64)
+            let _ = send(mut st, Msg.ScrollList { dy }, 2_000i64)
+            let _ = send(mut st, Msg.ScrollRail { dy }, 2_000i64)
+            let _ = send(mut st, Msg.ScrollOutline { dy }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            assert_filled(st)
+        }
+    }
+}
+
+test "resizing fast through any size, even none, never loses the page" {
+    provide { GridMeasure } {
+        let app = App { st: full_library(60u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        app.st.show_outline = true
+        let _ = prepare_frame(mut app.st)
+        let _ = send(mut app.st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let nan = 0.0f32 / 0.0f32
+        for size in [(1.0f32, 1.0f32), (0.0f32, 0.0f32), (-40.0f32, -7.0f32), (300.0f32, 20.0f32), (60.0f32, 900.0f32), (nan, 400.0f32), (6_000.0f32, 4_000.0f32), (760.0f32, 53.0f32), (1_280.0f32, 800.0f32)] {
+            // Several sizes can arrive for one frame.
+            let _ = send(mut app.st, Msg.Resize { w: size.0 + 3.0, h: size.1 + 90.0 }, 2_000i64)
+            let _ = send(mut app.st, Msg.Resize { w: size.0, h: size.1 }, 2_000i64)
+            let _ = prepare_frame(mut app.st)
+            assert app.st.win_w >= 1.0 && app.st.win_h >= 1.0
+            assert app.st.scroll_y >= 0.0 && app.st.scroll_y <= app.st.max_scroll()
+            for overlay in [OverlayKind.None, OverlayKind.CommandPalette, OverlayKind.InNoteFind] {
+                let _ = send(mut app.st, Msg.CloseOverlay, 2_000i64)
+                if !(overlay is .None) { let _ = send(mut app.st, Msg.Open { overlay }, 2_000i64) }
+                let _ = send(mut app.st, Msg.OpenCardMenu { id: "n3", x: 5.0, y: 5.0 }, 2_000i64)
+                let shell = ui.FakeShell {}
+                let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+                let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+                scene.close()
+                let _ = send(mut app.st, Msg.CloseMenu, 2_000i64)
+            }
+            let _ = send(mut app.st, Msg.CloseOverlay, 2_000i64)
+        }
+        assert_filled(app.st)
+        // Only the size taller than the end of the note moved it: the reader is still down there.
+        assert app.st.scroll_y > app.st.max_scroll() * 0.9
+    }
+}
+
+test "clicks that land before the next frame use only rows that still exist" {
+    provide { GridMeasure } {
+        let app = open_app()
+        app.st = note_with(mixed_note(600u64))
+        let _ = prepare_frame(mut app.st)
+        let _ = send(mut app.st, Msg.Run { command: .JumpToBottom }, 2_000i64)
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let _ = send(mut app.st, Msg.SelectAll, 2_000i64)
+        let _ = send(mut app.st, Msg.Type { text: "è" }, 2_000i64)
+        // No frame has been prepared since: the rows on screen are of the old text.
+        for ev in [ui.Input.Move { x: 800.0, y: 300.0 }, ui.Input.Down { x: 800.0, y: 300.0 }, ui.Input.Move { x: 600.0, y: 500.0 }, ui.Input.Up { x: 600.0, y: 500.0 }, wheel((800.0, 300.0), -400.0)] {
+            scene.input_with(mut app, ev, draw_app, |mut a, move m, move c| on_msg(mut a, move m, move c, 2_000i64))
+        }
+        drive(mut scene, mut app, mut shell, .Key { key: .Down, mods: ui.Mods {} })
+        assert app.st.rope.to_string() == "è" && app.st.selection.ordered().end <= 2u64
+        assert app.st.frame.rows.len() == 1u64
+        scene.close()
+    }
+}
+
+// --- Input methods, Cmd+S and the active window --------------------------------------------------
+
+test "the input method stays on while text can be typed, wherever the caret is" {
+    provide { GridMeasure } {
+        let st = note_with(long_note(2_000u64))
+        caret(mut st, 0u64)
+        let _ = prepare_frame(mut st)
+        let .Some(near) = ime_rect(st) else { assert false; return }
+        // Just past the edge, where the caret's row is still laid out, and then far beyond it.
+        for dy in [200.0f32, 9_000.0f32] {
+            let _ = send(mut st, Msg.Scroll { dy }, 2_000i64)
+            let _ = prepare_frame(mut st)
+            let .Some(r) = ime_rect(st) else { assert false; return }
+            assert r != near
+            assert r.x >= st.left_w() && r.x < st.win_w && r.y >= TOOLBAR_H && r.y + r.h <= st.win_h && r.h > 0.0
+        }
+        assert caret_on_page(st) is .None
+        // It does not move as the page scrolls on, so the window has nothing to update.
+        let far = ime_rect(st)
+        let _ = send(mut st, Msg.Scroll { dy: 500.0 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert ime_rect(st) == far
+        // What Option types lands at the caret and brings the page back to it.
+        let _ = send(mut st, Msg.Type { text: "@" }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        assert st.text_in(0u64, 1u64) == "@" && st.scroll_y < 100.0
+        assert caret_on_page(st) is .Some
+
+        for overlay in [OverlayKind.CommandPalette, OverlayKind.QuickSwitcher, OverlayKind.GlobalSearch, OverlayKind.InNoteFind] {
+            let _ = send(mut st, Msg.CloseOverlay, 2_000i64)
+            let _ = send(mut st, Msg.Open { overlay }, 2_000i64)
+            assert ime_rect(st) is .Some
+        }
+        let _ = send(mut st, Msg.CloseOverlay, 2_000i64)
+        // Nothing takes text in a menu, in the list or in the rail.
+        let _ = send(mut st, Msg.ToggleSortMenu, 2_000i64)
+        assert ime_rect(st) is .None
+        let _ = send(mut st, Msg.CloseMenu, 2_000i64)
+        assert ime_rect(st) is .Some
+        for focus in [FocusTarget.NoteList, FocusTarget.Sidebar] { st.focus = focus; assert ime_rect(st) is .None }
+    }
+}
+
+test "Cmd+S saves at once and says so when the text is on disk" {
+    let st = note_with("text")
+    caret(mut st, 4u64)
+    let _ = send(mut st, Msg.Type { text: "!" }, 1_900i64)
+    let cmds = key(mut st, ch(115u32), CMD)
+    assert cmds.len() == 1u64 && cmds[0u64] is .SaveNote { rope, .. } && rope.to_string() == "text!"
+    assert !st.autosave.dirty && st.toast == ""
+    // Typing on does not hold back the answer about what was there.
+    let asked = st.revision
+    let _ = send(mut st, Msg.Type { text: "?" }, 2_005i64)
+    let _ = reduce_event(mut st, WorkerEvent.NoteSaved { meta: st.meta.clone(), revision: asked, words: 1u64 }, 2_010i64)
+    assert st.toast == "Saved" && st.autosave.dirty
+    let _ = send(mut st, Msg.Tick, 2_010i64 + SAVED_TOAST_MS)
+    assert st.toast == ""
+    // An ordinary autosave stays quiet.
+    let _ = reduce_event(mut st, WorkerEvent.NoteSaved { meta: st.meta.clone(), revision: st.revision, words: 1u64 }, 6_000i64)
+    assert st.toast == ""
+
+    // With nothing to write it answers straight away.
+    assert key(mut st, ch(115u32), CMD).len() == 0u64
+    assert st.toast == "Saved"
+}
+
+test "Cmd+S never claims a save that failed, or a note with nothing in it" {
+    let st = note_with("text")
+    caret(mut st, 4u64)
+    let _ = send(mut st, Msg.Type { text: "!" }, 1_900i64)
+    let _ = key(mut st, ch(115u32), CMD)
+    let _ = reduce_event(mut st, WorkerEvent.SaveFailed { id: "n1", detail: "Disk full." }, 2_100i64)
+    assert std.text.starts_with(st.toast, "Could not save")
+    assert key(mut st, ch(115u32), CMD).len() == 1u64
+    assert st.toast != "Saved"
+
+    let _ = send(mut st, Msg.Run { command: .NewNote }, 3_000i64)
+    assert key(mut st, ch(115u32), CMD).len() == 0u64
+    assert st.toast == "Nothing to save yet"
+}
+
+priv fn host_event(kind: u32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods: 0u32, a: 0, b: 0, t_ns: 0u64 } }
+
+test "switching away saves at once and stops the caret until the window is back" {
+    let app = open_app()
+    let _ = send(mut app.st, Msg.PointerUp, 2_000i64)
+    app.st.focus = .Editor
+    let _ = send(mut app.st, Msg.Type { text: "x" }, 2_000i64)
+    let _ = send(mut app.st, Msg.ToggleSortMenu, 2_000i64)
+    let quiet: Vec<ui.engine.HostEvent> = [host_event(0u32), host_event(ui.engine.EV_MOVE)]
+    follow_focus(mut app, quiet.view_of(), 2_100i64)
+    assert app.st.window_active && app.outbox.len() == 0u64
+
+    let away: Vec<ui.engine.HostEvent> = [host_event(ui.engine.EV_MOVE), host_event(ui.engine.EV_BLUR)]
+    follow_focus(mut app, away.view_of(), 2_100i64)
+    assert !app.st.window_active && !app.st.sort_menu && !app.st.autosave.dirty
+    assert app.outbox.len() == 1u64 && app.outbox[0u64] is .SaveNote { .. }
+    blink(mut app, 2_100i64)
+    assert !app.st.caret_on
+    app.dirty = false
+    for t in [3_000i64, 4_000i64, 5_000i64] { blink(mut app, t); assert !app.st.caret_on && !app.dirty }
+
+    let back: Vec<ui.engine.HostEvent> = [host_event(ui.engine.EV_FOCUS)]
+    follow_focus(mut app, back.view_of(), 6_000i64)
+    blink(mut app, 6_100i64)
+    assert app.st.window_active && app.st.caret_on && app.outbox.len() == 1u64
+    blink(mut app, 7_000i64)
+    assert !app.st.caret_on
+}
+
+// --- Saves that failed ---------------------------------------------------------------------------
+
+test "a note whose save failed opens with the unsaved text, and is saved again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        let w = Worker.new("/v")
+        w.push(WorkerCmd.Start)
+        let _ = w.serve(slot)
+        for id in ["n1", "n2"] {
+            w.push(WorkerCmd.SaveNote { meta: blank_meta(id, 5i64), rope: bloodnote.rope.Rope.from_str("# Old"), revision: 1u64, refresh: true })
+            let _ = w.serve(slot)
+        }
+        w.unsaved.push(WorkerCmd.SaveNote { meta: blank_meta("n1", 5i64), rope: bloodnote.rope.Rope.from_str("# New\n\ntyped since"), revision: 2u64, refresh: false })
+
+        // Another note still comes from its file.
+        w.push(WorkerCmd.OpenNote { id: "n2", path: "" })
+        assert w.serve(slot)[0u64] is .NoteOpened { rope, unsaved, .. } && rope.to_string() == "# Old" && !unsaved
+        w.push(WorkerCmd.OpenNote { id: "n1", path: bloodnote.storage.note_path_for("/v", "n1") })
+        let opened = w.serve(slot)
+        assert opened.len() == 1u64 && opened[0u64] is .NoteOpened { rope, unsaved, words, .. } && rope.to_string() == "# New\n\ntyped since" && unsaved && words == 3u64
+        // Opening it does not give up the retry.
+        assert w.unsaved.len() == 1u64
+
+        let st = note_with("other")
+        st.opening = "n1"
+        while opened.len() > 0u64 {
+            let ev = try { opened.remove(0u64)? } catch { _ => break }
+            let _ = reduce_event(mut st, move ev, 9_000i64)
+        }
+        assert st.meta.id == "n1" && st.rope.to_string() == "# New\n\ntyped since"
+        assert st.autosave.dirty && st.save_state == bloodnote.types.SaveState.Error
+        let again = send(mut st, Msg.Tick, 9_000i64 + AUTOSAVE_MS)
+        assert again.len() == 1u64 && again[0u64] is .SaveNote { meta, .. } && meta.id == "n1"
+        while again.len() > 0u64 { let c = try { again.remove(0u64)? } catch { _ => break }; w.push(move c) }
+        let _ = w.serve(slot)
+        assert w.unsaved.len() == 0u64 && read_back("n1").1 == "# New\n\ntyped since"
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+test "without a worker thread, closing still writes every save that is waiting" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        let cmds: std.sync.Channel<WorkerCmd> = std.sync.Channel.unbounded<WorkerCmd>()
+        let w = Worker.new("/v")
+        w.push(WorkerCmd.Start)
+        let _ = w.serve(slot)
+        // One failed before, one is queued, and the last arrives as the window closes.
+        w.unsaved.push(WorkerCmd.SaveNote { meta: blank_meta("a", 5i64), rope: bloodnote.rope.Rope.from_str("retried"), revision: 1u64, refresh: false })
+        w.push(WorkerCmd.SaveNote { meta: blank_meta("b", 5i64), rope: bloodnote.rope.Rope.from_str("queued"), revision: 1u64, refresh: false })
+        let _ = cmds.send(WorkerCmd.SaveNote { meta: blank_meta("c", 5i64), rope: bloodnote.rope.Rope.from_str("last words"), revision: 1u64, refresh: false })
+        w.finish(cmds, slot)
+        assert w.done && w.queue.len() == 0u64 && w.unsaved.len() == 0u64
+        assert read_back("a").1 == "retried" && read_back("b").1 == "queued" && read_back("c").1 == "last words"
+        std.sync.Channel.release(move cmds)
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+// --- Words and pasted text -----------------------------------------------------------------------
+
+test "words stop at quotes, dashes, separators, boxes and emoji, and run through accents" {
+    for gap in ["\u{2018}", "\u{2019}", "\u{201C}", "\u{201D}", "\u{2013}", "\u{2014}", "\u{2026}", "\u{2028}", "\u{2068}", "\u{2069}", "\u{A0}", "\u{AD}", "\u{85}", "\u{AB}", "\u{20AC}", "\u{2500}", "\u{2713}", "\u{2764}\u{FE0F}", "\u{1F680}", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{1F44D}\u{1F3FD}"] {
+        let s = "perché${gap}città"
+        let (a, b) = ("perché".len(), "perché".len() + gap.len())
+        assert word_right(s, 0u64) == a && word_right(s, a) == s.len()
+        assert word_left(s, s.len()) == b && word_left(s, b) == 0u64
+        assert word_around(s, 3u64) == (0u64, a) && word_around(s, s.len()) == (b, s.len())
+    }
+    for word in ["perché", "città", "università", "Übergröße", "cafe\u{301}", "naïve_1", "привет", "日本語", "1ª"] {
+        assert word_right(word, 0u64) == word.len() && word_left(word, word.len()) == 0u64
+        assert word_around(word, 1u64) == (0u64, word.len())
+    }
+    assert is_word(0xE0u32) && is_word(0x24Fu32) && !is_word(0xD7u32) && !is_word(0x9Fu32) && !is_word(0x2550u32)
+}
+
+test "Option with the arrows and Backspace, and a double click, follow the same words" {
+    provide { GridMeasure } {
+        let opt = ui.Mods { opt: true }
+        let st = note_with("l\u{2019}università \u{2014} perché\u{1F680}")
+        let uni = "l\u{2019}".len()
+        caret(mut st, 0u64)
+        let _ = key(mut st, .Right, opt)
+        assert st.selection.caret == 1u64
+        let _ = key(mut st, .Right, opt)
+        assert st.selection.caret == uni + "università".len()
+        let _ = key(mut st, .Right, opt)
+        assert st.selection.caret == "l\u{2019}università \u{2014} perché".len()
+        let _ = key(mut st, .Left, opt)
+        let _ = key(mut st, .Left, opt)
+        assert st.selection.caret == uni
+
+        let _ = prepare_frame(mut st)
+        let .Some(c) = caret_on_page(st) else { assert false; return }
+        let _ = send(mut st, Msg.PointerDown { x: c.x + 20.0, y: c.y + c.h / 2.0, clicks: 2u32, extend: false }, 2_000i64)
+        let r = st.selection.ordered()
+        assert st.text_in(r.start, r.end) == "università"
+
+        caret(mut st, uni + "università".len())
+        let _ = key(mut st, .Backspace, opt)
+        assert st.rope.to_string() == "l\u{2019} \u{2014} perché\u{1F680}"
+    }
+}
+
+test "pasted text loses separators, C1 controls and stray isolates, and nothing else" {
+    assert clean_text("a\u{2028}b\u{2029}c") == "a\nb\nc"
+    assert clean_text("\u{2068}Anna\u{2069}\u{80}\u{9F} ok\u{7F}") == "Anna ok"
+    assert clean_text("a\r\nb\rc\u{0}\td") == "a\nb\nc\td"
+    let kept = "perché \u{A0}\u{2019}\u{201C}\u{2014}\u{20AC} \u{1F468}\u{200D}\u{1F469} \u{2067}\u{202A} ¡è!"
+    assert clean_text(kept) == kept
+    let st = note_with("")
+    let _ = send(mut st, Msg.PasteText { text: "uno\u{2028}\u{2068}due\u{2069}" }, 2_000i64)
+    assert st.rope.to_string() == "uno\ndue" && st.selection.caret == 7u64
+
+    let f = LineInput.new()
+    f.insert("a\r\nb\nc\rd\te\u{2028}f")
+    assert f.text == "a b c d e f" && f.caret == f.text.len()
+}
+
+// --- The wheel and the graphics card ---------------------------------------------------------------
+
+test "wheel events that move nothing leave the page and the caret's blink alone" {
+    provide { GridMeasure } {
+        let app = App { st: full_library(200u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        app.st.show_outline = true
+        let _ = prepare_frame(mut app.st)
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let page = (RAIL_W + LIST_W + 200.0, 400.0f32)
+        for at in [page, (RAIL_W / 2.0, 300.0f32), card_mid(app.st, 1u64), (RAIL_W + LIST_W - 8.0, 400.0f32), (app.st.win_w - 60.0, 400.0f32)] {
+            app.blink_at = 7i64
+            app.dirty = false
+            app.st.caret_on = false
+            drive(mut scene, mut app, mut shell, wheel(at, 0.0))
+            assert app.blink_at == 7i64 && !app.dirty && !app.st.caret_on
+        }
+        assert app.st.scroll_y == 0.0 && app.st.list_scroll == 0.0
+        drive(mut scene, mut app, mut shell, wheel(page, 90.0))
+        assert app.st.scroll_y == 90.0 && app.dirty && app.blink_at != 7i64
+        let _ = send(mut app.st, Msg.Open { overlay: .CommandPalette }, 2_000i64)
+        drive(mut scene, mut app, mut shell, .Move { x: app.st.win_w / 2.0, y: 300.0 })
+        app.blink_at = 7i64
+        drive(mut scene, mut app, mut shell, wheel((app.st.win_w / 2.0, 300.0), 0.0))
+        assert app.blink_at == 7i64 && app.st.overlay_scroll == 0.0
+        scene.close()
+    }
+    assert wheel_step(0.0, true) is .None && wheel_step(-0.0, false) is .None
+    assert wheel_step(2.0, true) == .Some(2.0f32) && wheel_step(2.0, false) == .Some(6.0f32)
+}
+
+/// Lays out the page and uploads what it asked for, as the window does. `live` is the graphics card.
+priv fn settle_images(mut st: AppState, mut live: Vec<u32>, mut next: u32) -> u64 needs { TextMeasure } {
+    let asked: u64 = 0u64
+    for _pass in 0u64..8u64 {
+        let cmds = prepare_frame(mut st)
+        if cmds.len() == 0u64 { break }
+        for i in 0u64..cmds.len() {
+            let hash = match cmds[i] { .DecodeImage { hash, .. } => hash.clone(), _ => continue }
+            asked += 1u64
+            let gone = st.texture_room()
+            for k in 0u64..gone.len() {
+                assert live.contains(gone[k].raw)
+                let kept: Vec<u32> = Vec.new()
+                for j in 0u64..live.len() { if live[j] != gone[k].raw { kept.push(live[j]) } }
+                live = kept
+            }
+            next += 1u32
+            live.push(next)
+            assert live.len() <= MAX_TEXTURES
+            st.image_ready(hash, ui.ImageId { raw: next }, 800u32, 600u32)
+        }
+    }
+    // Everything on the page has a texture that is still there.
+    for i in 0u64..st.frame.rows.len() {
+        let hash = match st.frame.rows[i].image { .Some(img) => asset_hash(img.rel_path), .None => continue }
+        let ready = st.images.lookup(hash) is .Some(s) && s.id is .Some(id) && live.contains(id.raw)
+        assert ready
+    }
+    asked
+}
+
+test "a session of hundreds of images keeps few textures, and loads the rest again when needed" {
+    provide { GridMeasure } {
+        let text = "Top\n"
+        for i in 0u64..300u64 { text.push("\n![Photo](assets/pic$i.png)\n") }
+        let st = note_with(text)
+        let live: Vec<u32> = Vec.new()
+        let next: u32 = 0u32
+        let first = settle_images(mut st, mut live, mut next)
+        assert first > 0u64
+        for _step in 0u64..400u64 {
+            let _ = send(mut st, Msg.Scroll { dy: 600.0 }, 2_000i64)
+            let _ = settle_images(mut st, mut live, mut next)
+        }
+        // Every image was shown once, and only once on the way down.
+        assert next == 300u32 && st.textures.len() == MAX_TEXTURES && live.len() == MAX_TEXTURES
+        assert st.scroll_y == st.max_scroll()
+        assert st.images.lookup("pic0") is .Some(s) && s.state is .Evicted && s.id is .None && s.width == 800u32
+
+        // Back at the top they are asked for again, and the page keeps its height while they load.
+        let tall = st.heights.total_height()
+        let _ = send(mut st, Msg.Run { command: .JumpToTop }, 2_000i64)
+        // Their sizes are known this time, so fewer rows fit around the page than at first.
+        let again = settle_images(mut st, mut live, mut next)
+        assert again > 0u64 && again <= first
+        assert st.heights.total_height() == tall
+        // What is still there is not asked for twice.
+        assert settle_images(mut st, mut live, mut next) == 0u64
+
+        let rest = st.drop_textures()
+        assert rest.len() == MAX_TEXTURES && st.textures.len() == 0u64
+        for i in 0u64..rest.len() { assert live.contains(rest[i].raw) }
+    }
+}

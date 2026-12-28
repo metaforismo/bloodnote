@@ -955,7 +955,7 @@ pub fn Rope.line_byte_range(r: Rope, line: u64) -> bloodnote.types.ByteRange fai
     let start = r.line_to_byte(line)?
     let end = if line + 1u64 < r.line_count() {
         let next_start = r.line_to_byte(line + 1u64)?
-        next_start - 1u64
+        if next_start > start { next_start - 1u64 } else { start }
     } else {
         r.total_bytes
     }

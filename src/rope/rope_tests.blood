@@ -1233,3 +1233,43 @@ test "property: coalesced edit history undo-all and redo-all round-trip" {
         }
     }
 }
+
+test "edit history extreme timestamps and failed undo preserves stack" {
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let r = Rope.new()
+    let h = EditHistory.new()
+
+    // Extreme negative -> positive timestamp span must never trap in within_window
+    r.insert(0u64, "a")?
+    h.record_insert(0u64, "a", bloodnote.types.Selection.caret_only(0u64), bloodnote.types.Selection.caret_only(1u64), i64_min)
+    r.insert(1u64, "b")?
+    h.record_insert(1u64, "b", bloodnote.types.Selection.caret_only(1u64), bloodnote.types.Selection.caret_only(2u64), i64_max)
+    assert h.undo_len() == 2u64
+
+    // Failed undo on a truncated external rope returns InvalidRange and keeps op on undo stack
+    let short_r = Rope.new()
+    let fail_res: std.Result<Option<bloodnote.types.Selection>, bloodnote.types.NoteError> = try {
+        h.undo(mut short_r)?
+    }
+    assert fail_res is .Err(bloodnote.types.NoteError.InvalidRange { .. })
+    assert h.undo_len() == 2u64
+
+    // Delete entire doc and undo/redo cleanly
+    let doc = "café 🚀\nline2"
+    let r2 = Rope.from_str(doc)
+    let h2 = EditHistory.new()
+    let deleted = r2.delete(0u64, r2.byte_len())?
+    assert r2.is_empty()
+    h2.record_delete(
+        0u64,
+        deleted,
+        bloodnote.types.Selection { anchor: 0u64, caret: deleted.len() },
+        bloodnote.types.Selection.caret_only(0u64),
+        100i64,
+    )
+    assert h2.undo(mut r2)? is .Some(_)
+    assert r2.to_string() == doc
+    assert h2.redo(mut r2)? is .Some(_)
+    assert r2.is_empty()
+}

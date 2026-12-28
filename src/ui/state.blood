@@ -48,7 +48,8 @@ pub struct CardDrag {
     pub active: bool,
 }
 
-/// The menu a right click on a note card opens. `x` and `y` are where the pointer was;
+/// The menu a note card opens, from its "⋯" button, a Control click or a right click. `x` and `y`
+/// are the bottom left of the button, or where the pointer was;
 /// `menu_rect` keeps the menu itself inside the window.
 @derive(Eq, Show)
 pub struct ContextMenu {
@@ -58,6 +59,9 @@ pub struct ContextMenu {
     pub show_folders: bool,
     /// How far the folder rows are scrolled, in points.
     pub scroll: f64 = 0.0,
+    /// How far right the menu moves when it cannot hang below `y`, so that it never covers the
+    /// button that opened it. Zero for a menu opened at the pointer.
+    pub beside: f32 = 0.0,
 }
 
 /// One row of the context menu, in display order.
@@ -251,7 +255,7 @@ pub enum Msg {
     CardMove { x: f32, y: f32 },
     CardUp { x: f32, y: f32 },
     CardCancel,
-    OpenCardMenu { id: str, x: f32, y: f32 },
+    OpenCardMenu { id: str, x: f32, y: f32, beside: f32 = 0.0 },
     /// A click on a row of the context menu.
     PickMenu { row: MenuRow },
     ScrollMenu { dy: f32 },
@@ -271,6 +275,10 @@ pub enum Msg {
     JumpToMatch { index: u64 },
     Run { command: Command },
     DismissToast,
+    /// Cmd+S. Notes save themselves; this does it now and says when it is done.
+    Save,
+    /// The window became the active one, or stopped being it.
+    WindowFocus { on: bool },
     Quit,
 }
 
@@ -299,7 +307,8 @@ pub enum WorkerEvent {
         folders: Vec<bloodnote.storage.FolderCount>,
         tags: Vec<bloodnote.storage.TagCount>,
     },
-    NoteOpened { meta: bloodnote.types.NoteMeta, rope: bloodnote.rope.Rope, outline: bloodnote.outline.OutlineIndex, words: u64 },
+    /// `unsaved` says the text comes from a save that failed and is newer than the file.
+    NoteOpened { meta: bloodnote.types.NoteMeta, rope: bloodnote.rope.Rope, outline: bloodnote.outline.OutlineIndex, words: u64, unsaved: bool = false },
     OpenFailed { id: str, detail: str },
     NoteSaved { meta: bloodnote.types.NoteMeta, revision: u64, words: u64 },
     SaveFailed { id: str, detail: str },
@@ -328,7 +337,14 @@ pub enum HostRequest {
 }
 
 @derive(Copy, Eq, Show)
-pub enum ImageState { Loading, Ready, Failed }
+pub enum ImageState {
+    Loading,
+    Ready,
+    Failed,
+    /// Decoded before, but its texture was given up. Its size is still known, and it is decoded
+    /// again when a row that shows it is next laid out.
+    Evicted,
+}
 
 @derive(Copy)
 pub struct ImageSlot {
@@ -337,6 +353,12 @@ pub struct ImageSlot {
     pub width: u32,
     pub height: u32,
 }
+
+/// Images kept on the graphics card at once. The window has 256 slots for a whole session.
+pub const MAX_TEXTURES: u64 = 64u64
+
+/// An uploaded image. The lowest `used` is the one that has gone longest without being laid out.
+pub struct Texture { pub hash: str, pub id: ui.ImageId, pub used: u64 }
 
 @derive(Eq, Show)
 pub struct CommandHit { pub command: Command, pub spans: Vec<bloodnote.types.HighlightSpan>, pub score: i64 }
@@ -420,6 +442,8 @@ pub struct AppState {
     pub match_gen: u64,
     pub image_gen: u64,
     pub images: Map<str, ImageSlot>,
+    pub textures: Vec<Texture> = [],
+    pub texture_clock: u64 = 0u64,
     pub jump: Option<PendingJump>,
     // Overlays
     pub input: LineInput,
@@ -449,11 +473,15 @@ pub struct AppState {
     // Status
     pub autosave: bloodnote.storage.AutosaveController,
     pub save_state: bloodnote.types.SaveState,
+    /// The revision Cmd+S asked for, until it is on disk.
+    pub save_asked: Option<u64> = .None,
     pub index_state: bloodnote.types.IndexState,
     pub toast: str,
     pub toast_until_ms: i64,
     pub now_ms: i64,
     pub caret_on: bool,
+    /// Whether this is the window being typed into.
+    pub window_active: bool = true,
     pub requests: Vec<HostRequest>,
     pub quitting: bool,
 }
@@ -461,6 +489,8 @@ pub struct AppState {
 pub const AUTOSAVE_MS: i64 = 700i64
 pub const SEARCH_DEBOUNCE_MS: i64 = 90i64
 pub const TOAST_MS: i64 = 4200i64
+/// "Saved" needs no reading, so it does not stay as long.
+pub const SAVED_TOAST_MS: i64 = 1600i64
 pub const STRESS_LINES: u64 = 100_000u64
 
 /// Where storage files a note that names no folder.
@@ -540,6 +570,25 @@ pub fn AppState.clamp_scroll(mut st: AppState) {
     st.scroll_y = std.num.max<f64>(0.0, std.num.min<f64>(st.scroll_y, st.max_scroll()))
 }
 
+/// The logical line shown at `row`. Past the end it is the last visible line, whatever the caller
+/// worked `row` out from.
+pub fn AppState.line_at_row(st: AppState, row: u64) -> u64 {
+    let total = st.rope.line_count()
+    let visible = st.folds.visible_line_count(total)
+    if visible == 0u64 { return 0u64 }
+    st.folds.visible_to_logical(std.num.min<u64>(row, visible - 1u64), total)
+}
+
+/// Keeps the selection inside the text and on character boundaries.
+pub fn AppState.settle_selection(mut st: AppState) {
+    let s = st.selection
+    if st.rope.is_char_boundary(s.anchor) && st.rope.is_char_boundary(s.caret) { return }
+    st.selection = bloodnote.types.Selection { anchor: floor_boundary(st, s.anchor), caret: floor_boundary(st, s.caret) }
+}
+
+/// A window side the layout can work with. A window being closed or minimized can report nothing.
+priv fn window_side(v: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(v, 100_000.0), 1.0) }
+
 /// Brings every scroll position inside its new bounds when the window changes size.
 priv fn clamp_all(mut st: AppState) {
     st.clamp_scroll()
@@ -557,11 +606,11 @@ pub fn AppState.forget_heights(mut st: AppState, rows: u64) {
 }
 
 /// Height the note list shows its cards in, below the header and its rule.
-pub fn list_room(st: AppState) -> f64 { (st.win_h - TOOLBAR_H - 1.0).to_f64() }
+pub fn list_room(st: AppState) -> f64 { std.num.max<f64>((st.win_h - TOOLBAR_H - 1.0).to_f64(), 0.0) }
 pub fn list_height(st: AppState) -> f64 { st.shown.len().to_f64() * NOTE_ROW_H + 16.0 }
 pub fn list_max(st: AppState) -> f64 { std.num.max<f64>(list_height(st) - list_room(st), 0.0) }
 
-pub fn outline_room(st: AppState) -> f64 { (st.win_h - TOOLBAR_H).to_f64() }
+pub fn outline_room(st: AppState) -> f64 { std.num.max<f64>((st.win_h - TOOLBAR_H).to_f64(), 0.0) }
 pub fn outline_max(st: AppState) -> f64 {
     std.num.max<f64>(st.outline.len().to_f64() * OUTLINE_ROW_H + 24.0 - outline_room(st), 0.0)
 }
@@ -588,8 +637,9 @@ priv fn bar_extent(st: AppState, bar: ScrollBar) -> (f64, f64) {
 /// newly measured rows change how long the page is.
 pub fn thumb_span(st: AppState, bar: ScrollBar) -> (f32, f32) {
     let (view, max) = bar_extent(st, bar)
-    let size = std.num.min<f64>(std.num.max<f64>(view * view / (view + max), THUMB_MIN), view - THUMB_INSET * 2.0)
-    let travel = view - size - THUMB_INSET * 2.0
+    let track = std.num.max<f64>(view - THUMB_INSET * 2.0, 0.0)
+    let size = std.num.min<f64>(std.num.max<f64>(view * view / std.num.max<f64>(view + max, 1.0), THUMB_MIN), track)
+    let travel = track - size
     let (held, scroll) = match bar { .Page => (st.thumb_drag, st.scroll_y), .List => (st.list_thumb_drag, st.list_scroll) }
     let from_top = match held {
         .Some(grab) => clamp_f((st.thumb_y - grab).to_f64() - THUMB_INSET, travel),
@@ -641,7 +691,7 @@ pub fn scrubbed_line(st: AppState) -> u64 {
     let at = if max > 0.0 { clamp_f(st.scroll_y / max, 1.0) } else { 0.0 }
     let (row, _off) = st.heights.row_at_y(st.scroll_y - PROSE_TOP + at * st.editor_size().1.to_f64())
     if row >= st.folds.visible_line_count(total) { return total }
-    st.folds.visible_to_logical(row, total) + 1u64
+    st.line_at_row(row) + 1u64
 }
 
 /// Whether the jump to top and jump to bottom buttons are worth showing.
@@ -669,15 +719,75 @@ pub fn AppState.text_in(st: AppState, a: u64, b: u64) -> str {
 /// Display size of the image at `rel_path`, asking the worker to decode it the first time.
 pub fn AppState.image_size(mut st: AppState, rel_path: str, column: f32, mut cmds: Vec<WorkerCmd>) -> (f32, f32) {
     let hash = asset_hash(rel_path)
-    if st.images.lookup(hash) is .Some(slot) { return image_box(slot.width, slot.height, column) }
-    st.images.insert(hash.clone(), ImageSlot { state: .Loading, id: .None, width: 0u32, height: 0u32 })
+    let (w, h) = match st.images.lookup(hash) {
+        .Some(slot) => {
+            if !(slot.state is .Evicted) {
+                let size = image_box(slot.width, slot.height, column)
+                touch_texture(mut st, hash)
+                return size
+            }
+            (slot.width, slot.height)
+        },
+        .None => (0u32, 0u32),
+    }
+    st.images.insert(hash.clone(), ImageSlot { state: .Loading, id: .None, width: w, height: h })
     cmds.push(WorkerCmd.DecodeImage { hash, rel_path: rel_path.clone() })
-    image_box(0u32, 0u32, column)
+    image_box(w, h, column)
+}
+
+priv fn touch_texture(mut st: AppState, hash: str) {
+    for i in 0u64..st.textures.len() {
+        if st.textures[i].hash != hash { continue }
+        st.texture_clock += 1u64
+        st.textures[i].used = st.texture_clock
+        return
+    }
+}
+
+/// Makes room for one more texture and returns the ones the window has to release: those longest
+/// out of use, never one in the rows laid out now. A page of more images than `MAX_TEXTURES` keeps
+/// them all until they scroll away.
+pub fn AppState.texture_room(mut st: AppState) -> Vec<ui.ImageId> {
+    let out: Vec<ui.ImageId> = Vec.new()
+    if st.textures.len() < MAX_TEXTURES { return out }
+    let shown: Vec<str> = Vec.new()
+    for i in 0u64..st.frame.rows.len() { if st.frame.rows[i].image is .Some(img) { shown.push(asset_hash(img.rel_path)) } }
+    // On the page until now counts as used until now.
+    for i in 0u64..shown.len() { touch_texture(mut st, shown[i]) }
+    while st.textures.len() >= MAX_TEXTURES {
+        let oldest: Option<u64> = .None
+        for i in 0u64..st.textures.len() {
+            if shown.contains(st.textures[i].hash) { continue }
+            if !(oldest is .Some(k)) || st.textures[i].used < st.textures[k].used { oldest = .Some(i) }
+        }
+        let .Some(at) = oldest else { break }
+        out.push(evict(mut st, at))
+    }
+    out
+}
+
+/// Gives up every texture, for when the window closes.
+pub fn AppState.drop_textures(mut st: AppState) -> Vec<ui.ImageId> {
+    let out: Vec<ui.ImageId> = Vec.new()
+    while st.textures.len() > 0u64 { out.push(evict(mut st, st.textures.len() - 1u64)) }
+    out
+}
+
+priv fn evict(mut st: AppState, at: u64) -> ui.ImageId {
+    let (hash, id) = (st.textures[at].hash.clone(), st.textures[at].id)
+    try { let _ = st.textures.remove(at)? } catch { _ => {} }
+    let (width, height) = match st.images.lookup(hash) { .Some(s) => (s.width, s.height), .None => (0u32, 0u32) }
+    st.images.insert(hash, ImageSlot { state: .Evicted, id: .None, width, height })
+    // Rows set aside for reuse would otherwise come back without asking for the image again.
+    st.image_gen += 1u64
+    id
 }
 
 /// Records an uploaded image. Rows that show it take its real size on the next frame.
 pub fn AppState.image_ready(mut st: AppState, hash: str, id: ui.ImageId, width: u32, height: u32) {
     st.images.insert(hash.clone(), ImageSlot { state: .Ready, id: .Some(id), width, height })
+    st.texture_clock += 1u64
+    if !id.is_none() { st.textures.push(Texture { hash: hash.clone(), id, used: st.texture_clock }) }
     st.image_gen += 1u64
 }
 
@@ -740,6 +850,7 @@ priv fn route_command(st: AppState, ch: u32, mods: ui.Mods) -> Option<Msg> {
         49u32 => .Some(Msg.Run { command: .ToggleSidebar }),                                       // 1
         50u32 => .Some(Msg.Run { command: .ToggleList }),                                          // 2
         51u32 => .Some(Msg.Run { command: .ToggleOutline }),                                       // 3
+        115u32 => .Some(Msg.Save),                                                                 // s
         113u32 | 119u32 => .Some(Msg.Quit),                                                        // q w
         _ => .None,
     }
@@ -757,7 +868,7 @@ pub fn reduce_msg(mut st: AppState, move msg: Msg, now_ms: i64) -> Vec<WorkerCmd
     if menu_blocks(mut st, msg) || drag_blocks(mut st, msg) { return cmds }
     match move msg {
         .Tick => tick(mut st, mut cmds),
-        .Resize { w, h } => { st.win_w = w; st.win_h = h; clamp_all(mut st); retarget(mut st) },
+        .Resize { w, h } => { st.win_w = window_side(w); st.win_h = window_side(h); clamp_all(mut st); retarget(mut st) },
         .Type { text } => type_text(mut st, text, mut cmds),
         .Compose { text } => match st.focus {
             .Editor => { st.preedit = text },
@@ -819,9 +930,9 @@ pub fn reduce_msg(mut st: AppState, move msg: Msg, now_ms: i64) -> Vec<WorkerCmd
         .CardMove { x, y } => card_move(mut st, x, y),
         .CardUp { x, y } => card_up(mut st, x, y, mut cmds),
         .CardCancel => end_drag(mut st),
-        .OpenCardMenu { id, x, y } => {
+        .OpenCardMenu { id, x, y, beside } => {
             close_menus(mut st)
-            if note_index(st, id) is .Some { st.context_menu = .Some(ContextMenu { note_id: id, x, y, show_folders: false }) }
+            if note_index(st, id) is .Some { st.context_menu = .Some(ContextMenu { note_id: id, x, y, show_folders: false, beside }) }
         },
         .PickMenu { row } => pick_menu(mut st, row, mut cmds),
         .ScrollMenu { dy } => scroll_menu(mut st, dy.to_f64()),
@@ -839,6 +950,12 @@ pub fn reduce_msg(mut st: AppState, move msg: Msg, now_ms: i64) -> Vec<WorkerCmd
         .JumpToMatch { index } => jump_to_match(mut st, index),
         .Run { command } => run_command(mut st, command, mut cmds),
         .DismissToast => { st.toast = "" },
+        .Save => save_now(mut st, mut cmds),
+        .WindowFocus { on } => {
+            st.window_active = on
+            // Whoever switches away may be about to open the file somewhere else.
+            if !on { flush(mut st, mut cmds) }
+        },
         .Quit => {
             flush(mut st, mut cmds)
             st.quitting = true
@@ -866,6 +983,21 @@ pub fn AppState.say(mut st: AppState, text: str) {
 
 /// Sends the open note to disk if it has unsaved changes.
 priv fn flush(mut st: AppState, mut cmds: Vec<WorkerCmd>) { save(mut st, false, mut cmds) }
+
+/// Saves without waiting for a pause in typing. "Saved" appears once the text is really on disk,
+/// which is at once when there was nothing left to write.
+priv fn save_now(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
+    if !st.is_open { return }
+    if st.is_blank { st.say("Nothing to save yet"); return }
+    flush(mut st, mut cmds)
+    if st.save_state is .Saving { st.save_asked = .Some(st.revision) } else { say_saved(mut st) }
+}
+
+priv fn say_saved(mut st: AppState) {
+    st.save_asked = .None
+    st.say("Saved")
+    st.toast_until_ms = st.now_ms + SAVED_TOAST_MS
+}
 
 priv fn save(mut st: AppState, refresh: bool, mut cmds: Vec<WorkerCmd>) {
     if !st.is_open || st.is_blank || (!st.autosave.dirty && !refresh) { return }
@@ -962,8 +1094,11 @@ priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64) {
     if st.matches.len() == 0u64 { return }
     let kept: Vec<bloodnote.types.InNoteMatch> = Vec.with_capacity(st.matches.len())
     let lines_after = st.line_of(a + added)
+    // The current match keeps its place in the count when others before it go.
+    let current: Option<u64> = .None
     for i in 0u64..st.matches.len() {
         let m = st.matches[i]
+        if (m.byte_end <= a || m.byte_start >= b) && st.match_index == .Some(i) { current = .Some(kept.len()) }
         if m.byte_end <= a { kept.push(m) }
         else if m.byte_start >= b {
             let start = m.byte_start - (b - a) + added
@@ -975,7 +1110,7 @@ priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64) {
         if kept[i].byte_start >= a { kept[i].line = st.line_of(kept[i].byte_start) }
     }
     if kept.len() > 4096u64 { kept.truncate(4096u64) }
-    if st.match_index is .Some(m) && m >= kept.len() { st.match_index = .None }
+    st.match_index = if current is .Some(m) && m < kept.len() { current } else { .None }
     st.matches = kept
     st.match_gen += 1u64
 }
@@ -993,25 +1128,34 @@ priv fn type_text(mut st: AppState, text: str, mut cmds: Vec<WorkerCmd>) {
     }
 }
 
-/// Normalizes pasted line endings and drops control characters.
+/// Bytes of the character at `i` when `clean_text` takes it out, or 0 when it stays.
+priv fn unwanted(text: str, i: u64) -> u64 {
+    let c = text.byte(i)
+    if c < 128u8 { return if (c < 32u8 && c != 10u8 && c != 9u8) || c == 127u8 { 1u64 } else { 0u64 } }
+    // C1 controls, U+0080 to U+009F.
+    if c == 0xC2u8 { return if text.byte(i + 1u64) < 0xA0u8 { 2u64 } else { 0u64 } }
+    if c != 0xE2u8 { return 0u64 }
+    // U+2028 and U+2029 separate lines; U+2068 and U+2069 are the marks apps leave around names.
+    let (d, e) = (text.byte(i + 1u64), text.byte(i + 2u64))
+    if (d == 0x80u8 || d == 0x81u8) && (e == 0xA8u8 || e == 0xA9u8) { 3u64 } else { 0u64 }
+}
+
+/// Normalizes pasted line endings, and drops control characters and stray bidi isolates.
 pub fn clean_text(text: str) -> str {
     let plain = true
-    for i in 0u64..text.len() {
-        let c = text.byte(i)
-        if (c < 32u8 && c != 10u8 && c != 9u8) || c == 127u8 { plain = false; break }
-    }
+    for i in 0u64..text.len() { if unwanted(text, i) > 0u64 { plain = false; break } }
     if plain { return text.clone() }
     let out = std.text.with_capacity(text.len())
     let from: u64 = 0u64
     for i in 0u64..text.len() {
-        let c = text.byte(i)
-        if (c < 32u8 && c != 10u8 && c != 9u8) || c == 127u8 {
-            out.push(text[from..i])
-            if c == 13u8 && !(i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8) { out.push("\n") }
-            from = i + 1u64
-        }
+        let n = unwanted(text, i)
+        if n == 0u64 { continue }
+        out.push(safe_slice(text, from, i))
+        let lone_return = text.byte(i) == 13u8 && !(i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8)
+        if lone_return || (n == 3u64 && text.byte(i + 1u64) == 0x80u8) { out.push("\n") }
+        from = i + n
     }
-    out.push(text[from..text.len()])
+    out.push(safe_slice(text, from, text.len()))
     out
 }
 
@@ -1037,7 +1181,7 @@ priv fn newline(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
 priv fn indent_of(line: str) -> str {
     let i: u64 = 0u64
     while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
-    line[0u64..i].clone()
+    safe_slice(line, 0u64, i).to_owned()
 }
 
 /// The marker the next line should start with: "- ", "3. ", "- [ ] " or "> ".
@@ -1049,7 +1193,7 @@ pub fn list_lead(line: str) -> str {
     let c = line.byte(i)
     if c == 62u8 { out.push("> "); return out }
     if (c == 45u8 || c == 42u8 || c == 43u8) && i + 1u64 < n && line.byte(i + 1u64) == 32u8 {
-        out.push(line[i..i + 2u64])
+        out.push(safe_slice(line, i, i + 2u64))
         if i + 4u64 < n && line.byte(i + 2u64) == 91u8 && line.byte(i + 4u64) == 93u8 { out.push("[ ] ") }
         return out
     }
@@ -1061,7 +1205,7 @@ pub fn list_lead(line: str) -> str {
     }
     if d > i && d + 1u64 < n && (line.byte(d) == 46u8 || line.byte(d) == 41u8) && line.byte(d + 1u64) == 32u8 {
         std.text.push_u64(mut out, number + 1u64)
-        out.push(line[d..d + 2u64])
+        out.push(safe_slice(line, d, d + 2u64))
     }
     out
 }
@@ -1091,8 +1235,9 @@ priv fn shift_indent(mut st: AppState, out_dent: bool, mut cmds: Vec<WorkerCmd>)
     let _ = edit(mut st, r.start, r.end, "  ", mut cmds)
 }
 
+/// The character boundary at or before `at`, never past the end of the note.
 priv fn floor_boundary(st: AppState, at: u64) -> u64 {
-    let b = at
+    let b = std.num.min<u64>(at, st.rope.byte_len())
     while b > 0u64 && !st.rope.is_char_boundary(b) { b -= 1u64 }
     b
 }
@@ -1150,6 +1295,13 @@ priv fn undo(mut st: AppState, forward: bool, mut cmds: Vec<WorkerCmd>) {
     }
     if !done { return }
     st.focus = .Editor
+    st.settle_selection()
+    // Nothing says where the old matches went. The search `after_edit` starts finds them again.
+    if st.matches.len() > 0u64 {
+        st.matches.clear()
+        st.match_index = .None
+        st.match_gen += 1u64
+    }
     // An undo can touch any lines, so rebuild the line-based indexes.
     st.outline = bloodnote.outline.OutlineIndex.from_rope(st.rope)
     st.heights_stale = true
@@ -1215,16 +1367,16 @@ priv fn step(st: AppState, at: u64, forward: bool) -> u64 {
     if forward {
         if at >= r.end { return std.num.min<u64>(at + 1u64, st.rope.byte_len()) }
         let part = st.text_in(at, ceil_boundary(st, std.num.min<u64>(r.end, at + 256u64)))
-        return if part.len() == 0u64 { at } else { at + part.next_grapheme(0u64) }
+        return if part.len() == 0u64 { at } else { at + next_stop(part, 0u64) }
     }
     if at <= r.start { return if at > 0u64 { at - 1u64 } else { 0u64 } }
     let from = floor_boundary(st, if at > r.start + 256u64 { at - 256u64 } else { r.start })
     let part = st.text_in(from, at)
-    if part.len() == 0u64 { at } else { from + part.prev_grapheme(part.len()) }
+    if part.len() == 0u64 { at } else { from + prev_stop(part, part.len()) }
 }
 
 priv fn ceil_boundary(st: AppState, at: u64) -> u64 {
-    let b = at
+    let b = std.num.min<u64>(at, st.rope.byte_len())
     while b < st.rope.byte_len() && !st.rope.is_char_boundary(b) { b += 1u64 }
     b
 }
@@ -1304,8 +1456,8 @@ priv fn move_caret(mut st: AppState, motion: Motion, extend: bool) {
         },
     }
     if !keep_goal { st.goal_x = .None }
-    // Moving past the end of a folded section steps over it.
-    let landed = over_folds(st, to, to >= at)
+    // Moving past the end of a folded section steps over it. The frame may be one edit behind.
+    let landed = over_folds(st, floor_boundary(st, to), to >= at)
     st.selection = if extend { bloodnote.types.Selection { anchor: sel.anchor, caret: landed } } else { bloodnote.types.Selection.caret_only(landed) }
     st.history.break_coalescing()
     st.reveal = match motion { .DocStart => .Start, .DocEnd => .End, _ => .Caret }
@@ -1330,7 +1482,7 @@ priv fn visual_edge(st: AppState, line: u64, at: u64, end: bool) -> u64 {
     let r = line_range(st, line)
     let .Some(i) = st.frame.row_of_line(line) else { return if end { r.end } else { r.start } }
     let row: view PlacedRow = st.frame.rows[i]
-    if at < row.byte_start || row.byte_start != r.start { return if end { r.end } else { r.start } }
+    if row.segs.len() == 0u64 || at < row.byte_start || row.byte_start != r.start { return if end { r.end } else { r.start } }
     let s = row.seg_at(at - row.byte_start)
     if !end {
         let start = row.byte_start + row.segs[s].start
@@ -1347,10 +1499,10 @@ priv fn vertical(st: AppState, line: u64, at: u64, down: bool, goal: f32) -> u64
     let vis = match st.folds.logical_to_visible(line) { .Some(v) => v, .None => return at }
     if down {
         if vis + 1u64 >= st.folds.visible_line_count(total) { return st.rope.byte_len() }
-        return column_byte(st, st.folds.visible_to_logical(vis + 1u64, total), goal)
+        return column_byte(st, st.line_at_row(vis + 1u64), goal)
     }
     if vis == 0u64 { return 0u64 }
-    column_byte(st, st.folds.visible_to_logical(vis - 1u64, total), goal)
+    column_byte(st, st.line_at_row(vis - 1u64), goal)
 }
 
 /// Best guess at `goal` on a line that has not been measured.
@@ -1363,7 +1515,6 @@ priv fn column_byte(st: AppState, line: u64, goal: f32) -> u64 {
 priv fn page(mut st: AppState, line: u64, at: u64, down: bool, goal: f32) -> u64 {
     let (_w, h) = st.editor_size()
     let jump = std.num.max<f64>(h.to_f64() - 80.0, 80.0)
-    let total = st.rope.line_count()
     let .Some(row) = st.folds.logical_to_visible(line) else { return at }
     if row >= st.heights.row_count() { return at }
     let y = st.heights.y_offset_for_row(row)
@@ -1373,7 +1524,7 @@ priv fn page(mut st: AppState, line: u64, at: u64, down: bool, goal: f32) -> u64
     let (target, _off) = st.heights.row_at_y(to)
     st.scroll_y = st.scroll_y + (if down { jump } else { 0.0 - jump })
     st.clamp_scroll()
-    column_byte(st, st.folds.visible_to_logical(target, total), goal)
+    column_byte(st, st.line_at_row(target), goal)
 }
 
 /// Shows Markdown marks on the caret's line. While a drag is under way the line stays put, so
@@ -1396,7 +1547,9 @@ priv fn pointer_down(mut st: AppState, x: f32, y: f32, clicks: u32, extend: bool
     st.goal_x = .None
     st.history.break_coalescing()
     let (px, py) = to_page(st, x, y)
-    let .Some(at) = st.frame.byte_at(px, py) else { return }
+    // Several events can arrive between two frames, so the rows may be from before an edit.
+    let .Some(hit) = st.frame.byte_at(px, py) else { return }
+    let at = floor_boundary(st, hit)
     let line = st.line_of(at)
     let r = line_range(st, line)
     if clicks >= 3u32 {
@@ -1407,9 +1560,7 @@ priv fn pointer_down(mut st: AppState, x: f32, y: f32, clicks: u32, extend: bool
     if clicks == 2u32 {
         let from = floor_boundary(st, if at > r.start + 512u64 { at - 512u64 } else { r.start })
         let text = st.text_in(from, ceil_boundary(st, std.num.min<u64>(r.end, at + 512u64)))
-        let (a, b) = (at - from, at - from)
-        while a > 0u64 && is_word(text.byte(a - 1u64)) { a -= 1u64 }
-        while b < text.len() && is_word(text.byte(b)) { b += 1u64 }
+        let (a, b) = word_around(text, at - from)
         st.selection = bloodnote.types.Selection { anchor: from + a, caret: from + b }
         sync_marks(mut st)
         return
@@ -1428,7 +1579,7 @@ priv fn pointer_drag(mut st: AppState, x: f32, y: f32) {
     if y < 0.0 { st.scroll_y = st.scroll_y + (y * 0.4).to_f64() } else if y > h { st.scroll_y = st.scroll_y + ((y - h) * 0.4).to_f64() }
     st.clamp_scroll()
     let (px, py) = to_page(st, x, std.num.max<f32>(0.0, std.num.min<f32>(y, h)))
-    if st.frame.byte_at(px, py) is .Some(at) { st.selection = bloodnote.types.Selection { anchor: st.selection.anchor, caret: at } }
+    if st.frame.byte_at(px, py) is .Some(at) { st.selection = bloodnote.types.Selection { anchor: st.selection.anchor, caret: floor_boundary(st, at) } }
 }
 
 // --- Folding and jumping -----------------------------------------------------
@@ -1476,12 +1627,13 @@ priv fn jump_to_end(mut st: AppState, motion: Motion) {
     st.scroll_y = if motion is .DocStart { 0.0 } else { st.max_scroll() }
 }
 
-priv fn show_line(mut st: AppState, line: u64, reveal: Reveal) {
+priv fn show_line(mut st: AppState, wanted: u64, reveal: Reveal) {
     let total = st.rope.line_count()
+    let line = std.num.min<u64>(wanted, total - 1u64)
     if st.folds.unfold_containing(st.outline, line, total) || st.heights_stale || st.heights.row_count() != st.folds.visible_line_count(total) {
         st.forget_heights(st.folds.visible_line_count(total))
     }
-    if st.folds.logical_to_visible(line) is .Some(row) {
+    if st.folds.logical_to_visible(line) is .Some(row) && row < st.heights.row_count() {
         let (_w, h) = st.editor_size()
         let lead: f64 = if reveal is .Top { 28.0 } else { h.to_f64() * 0.34 }
         st.scroll_y = st.heights.y_offset_for_row(row) + PROSE_TOP - lead
@@ -1612,8 +1764,8 @@ pub fn short_label(text: str, most: u64) -> str {
     let end: u64 = 0u64
     let n: u64 = 0u64
     while end < text.len() {
-        if n == most { return "${std.text.trim(text[0u64..end])}…" }
-        end = text.next_grapheme(end)
+        if n == most { return "${std.text.trim(safe_slice(text, 0u64, end))}…" }
+        end = next_stop(text, end)
         n += 1u64
     }
     text.clone()
@@ -1729,6 +1881,7 @@ priv fn menu_blocks(mut st: AppState, msg: Msg) -> bool {
     match msg {
         .Escape => { close_menus(mut st); true },
         .Type { .. } | .Compose { .. } | .Newline | .Indent | .Outdent | .Move { .. } | .Delete { .. } | .Accept { .. } | .SwitchFocus { .. } => true,
+        .WindowFocus { on } => { if !on { close_menus(mut st) }; false },
         .Tick | .Resize { .. } | .ToggleSortMenu | .PickMenu { .. } | .ScrollMenu { .. } | .ScrollThumbHover { .. } | .DismissToast => false,
         _ => { close_menus(mut st); false },
     }
@@ -1755,8 +1908,10 @@ pub fn menu_rows(st: AppState) -> Vec<MenuRow> {
     if m.show_folders {
         let names = menu_folders(st)
         // Whole rows only, so none is cut by the edge of another.
-        let first = (m.scroll / MENU_ROW_H.to_f64() + 0.5).to_u64()
-        for i in first..std.num.min<u64>(names.len(), first + menu_folder_room(st)) { out.push(MenuRow.Folder { name: names[i].clone() }) }
+        let room = menu_folder_room(st)
+        let most = if names.len() > room { names.len() - room } else { 0u64 }
+        let first = std.num.min<u64>((m.scroll / MENU_ROW_H.to_f64() + 0.5).to_u64(), most)
+        for i in first..std.num.min<u64>(names.len(), first + room) { out.push(MenuRow.Folder { name: names[i].clone() }) }
         out.push(.NewFolder)
     }
     out.push(.Tags)
@@ -1771,11 +1926,37 @@ pub fn menu_height(rows: Vec<MenuRow>) -> f32 {
     h
 }
 
-/// Where the context menu goes: beside the pointer, moved in as far as the window needs.
+// --- The "⋯" button on a card ---------------------------------------------------
+
+/// Room around a card and inside it, in points.
+pub const CARD_INSET: f32 = 8.0
+pub const CARD_PAD_X: f32 = 11.0
+pub const CARD_PAD_TOP: f32 = 9.0
+pub const MORE_W: f32 = 22.0
+pub const MORE_H: f32 = 20.0
+
+/// Where the "⋯" button of the card at list position `i` is, in window points. It keeps clear of
+/// the scrollbar's strip.
+pub fn card_more_rect(st: AppState, i: u64) -> ui.Rect {
+    let left: f32 = if st.show_rail { RAIL_W } else { 0.0 }
+    let top = (i.to_f64() * NOTE_ROW_H - st.list_scroll).to_f32() + CARD_INSET
+    ui.Rect.new(left + LIST_W - 1.0 - CARD_INSET - CARD_PAD_X - MORE_W, TOOLBAR_H + 1.0 + top + CARD_PAD_TOP, MORE_W, MORE_H)
+}
+
+/// What a click on that button asks for: the card's menu, hanging from the button.
+pub fn card_more_msg(st: AppState, i: u64, id: str) -> Msg {
+    let r = card_more_rect(st, i)
+    Msg.OpenCardMenu { id: id.clone(), x: r.x - 2.0, y: r.y + r.h, beside: r.w + 4.0 }
+}
+
+/// Where the context menu goes: under the button or beside the pointer that opened it, moved in as
+/// far as the window needs.
 pub fn menu_rect(st: AppState) -> Option<ui.Rect> {
     let .Some(m) = st.context_menu else { return .None }
     let h = menu_height(menu_rows(st))
-    let x = std.num.max<f32>(std.num.min<f32>(m.x + 2.0, st.win_w - MENU_W - MENU_MARGIN), MENU_MARGIN)
+    let fits = m.y + 2.0 + h + MENU_MARGIN <= st.win_h
+    let left = m.x + 2.0 + (if fits { 0.0 } else { m.beside })
+    let x = std.num.max<f32>(std.num.min<f32>(left, st.win_w - MENU_W - MENU_MARGIN), MENU_MARGIN)
     let y = std.num.max<f32>(std.num.min<f32>(m.y + 2.0, st.win_h - h - MENU_MARGIN), MENU_MARGIN)
     .Some(ui.Rect.new(x, y, MENU_W, h))
 }
@@ -1784,7 +1965,7 @@ priv fn scroll_menu(mut st: AppState, dy: f64) {
     let .Some(m) = st.context_menu else { return }
     let (n, room) = (menu_folders(st).len(), menu_folder_room(st))
     let most = if n > room { (n - room).to_f64() * MENU_ROW_H.to_f64() } else { 0.0 }
-    st.context_menu = .Some(ContextMenu { note_id: m.note_id.clone(), x: m.x, y: m.y, show_folders: m.show_folders, scroll: clamp_f(m.scroll + dy, most) })
+    st.context_menu = .Some(ContextMenu { note_id: m.note_id.clone(), x: m.x, y: m.y, show_folders: m.show_folders, scroll: clamp_f(m.scroll + dy, most), beside: m.beside })
 }
 
 priv fn pick_menu(mut st: AppState, row: MenuRow, mut cmds: Vec<WorkerCmd>) {
@@ -1792,7 +1973,7 @@ priv fn pick_menu(mut st: AppState, row: MenuRow, mut cmds: Vec<WorkerCmd>) {
     let id = m.note_id.clone()
     if row is .Rule { return }
     if row is .Folders {
-        st.context_menu = .Some(ContextMenu { note_id: id, x: m.x, y: m.y, show_folders: !m.show_folders })
+        st.context_menu = .Some(ContextMenu { note_id: id, x: m.x, y: m.y, show_folders: !m.show_folders, beside: m.beside })
         return
     }
     close_menus(mut st)
@@ -1821,7 +2002,13 @@ priv fn open_prompt(mut st: AppState, id: str, mode: PaletteMode) {
 }
 
 priv fn open_note(mut st: AppState, id: str, mut cmds: Vec<WorkerCmd>) {
-    if st.is_open && st.meta.id == id && st.opening.len() == 0u64 { return }
+    if st.jump is .Some(j) && j.note_id != id { st.jump = .None }
+    if st.is_open && st.meta.id == id {
+        // Back to the open note before another one loaded. Reading it again would lose what was
+        // typed since, and the reader's place.
+        st.opening = ""
+        return
+    }
     for i in 0u64..st.notes.len() {
         if st.notes[i].id == id {
             let path = st.notes[i].path.clone()
@@ -1856,12 +2043,26 @@ priv fn close_note(mut st: AppState) {
     st.is_blank = false
     st.meta = blank_meta("", 0i64)
     st.marks_line = .None
+    st.preedit = ""
+    st.drag_from = .None
+    st.dragging = false
+    thumb_release(mut st)
     st.frame.reset()
+    drop_matches(mut st)
+    st.save_state = .Clean
+    st.save_asked = .None
+    st.autosave.mark_saved(st.now_ms)
+}
+
+/// Forgets the matches, and any answer still on its way: it is about a text no longer shown.
+priv fn drop_matches(mut st: AppState) {
     st.matches.clear()
     st.match_gen += 1u64
     st.match_index = .None
-    st.save_state = .Clean
-    st.autosave.mark_saved(st.now_ms)
+    st.find_gen += 1u64
+    st.find_busy = false
+    st.find_error = ""
+    st.find_truncated = false
 }
 
 /// Puts a loaded note on the page.
@@ -1889,11 +2090,9 @@ priv fn show_note(mut st: AppState, move meta: bloodnote.types.NoteMeta, move ro
     st.dragging = false
     st.preedit = ""
     st.frame.reset()
-    st.matches.clear()
-    st.match_gen += 1u64
-    st.match_index = .None
-    st.find_busy = false
+    drop_matches(mut st)
     st.save_state = .Clean
+    st.save_asked = .None
     st.autosave = bloodnote.storage.AutosaveController.new(AUTOSAVE_MS)
     // Opening is for reading: marks appear once the caret is placed.
     st.marks_line = .None
@@ -1908,7 +2107,9 @@ priv fn fresh_id(st: AppState) -> str {
 }
 
 priv fn new_note(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
+    if !(st.overlay is .None) { close_overlay(mut st) }
     leave_note(mut st, mut cmds)
+    st.jump = .None
     let id = fresh_id(st)
     let meta = blank_meta(id, st.now_ms)
     match st.scope {
@@ -2061,6 +2262,8 @@ priv fn open_overlay(mut st: AppState, overlay: OverlayKind, mut cmds: Vec<Worke
         _ => {
             // The same shortcut again closes the sheet.
             if st.overlay == overlay && st.palette_mode is .Commands { close_overlay(mut st); return }
+            // The find bar takes its highlights with it.
+            if st.overlay is .InNoteFind { close_overlay(mut st) }
             st.overlay = overlay
             st.palette_mode = .Commands
             st.focus = .OverlayInput
@@ -2072,13 +2275,10 @@ priv fn open_overlay(mut st: AppState, overlay: OverlayKind, mut cmds: Vec<Worke
 
 priv fn close_overlay(mut st: AppState) {
     if st.overlay is .InNoteFind {
-        st.matches.clear()
-        st.match_gen += 1u64
-        st.match_index = .None
-        st.find_gen += 1u64
-        st.find_busy = false
-        st.find_error = ""
+        drop_matches(mut st)
+        st.find.preedit = ""
     }
+    st.input.preedit = ""
     if st.overlay is .GlobalSearch { st.search.cancel_current(); st.search_due_ms = .None }
     st.overlay = .None
     st.palette_mode = .Commands
@@ -2190,7 +2390,7 @@ pub fn snippet_rows(text: str) -> Vec<(u64, u64, u64)> {
     let index: u64 = 0u64
     for i in 0u64..text.len() + 1u64 {
         if i < text.len() && text.byte(i) != 10u8 { continue }
-        if out.len() < 5u64 && std.text.trim(text[start..i]).len() > 0u64 { out.push((start, i, index)) }
+        if out.len() < 5u64 && std.text.trim(safe_slice(text, start, i)).len() > 0u64 { out.push((start, i, index)) }
         start = i + 1u64
         index += 1u64
     }
@@ -2244,6 +2444,13 @@ priv fn picked_span(st: AppState) -> (f64, f64) {
             (y, 0.0)
         },
     }
+}
+
+/// Keeps the picked row and the scroll position inside a list that has just changed.
+priv fn settle_results(mut st: AppState) {
+    let n = st.result_count()
+    if st.picked >= n { st.picked = if n > 0u64 { n - 1u64 } else { 0u64 } }
+    st.overlay_scroll = clamp_f(st.overlay_scroll, overlay_max(st))
 }
 
 priv fn pick_step(mut st: AppState, delta: i64) {
@@ -2310,14 +2517,11 @@ priv fn accept(mut st: AppState, back: bool, mut cmds: Vec<WorkerCmd>) {
         .GlobalSearch => {
             let .Some((h, s)) = st.result_at(st.picked) else { return }
             let id = st.hits[h].note_id.clone()
-            let line: u64 = if s < st.hits[h].snippets.len() { st.hits[h].snippets[s].line } else { 0u64 }
-            let needle = if s < st.hits[h].snippets.len() && st.hits[h].snippets[s].highlights.len() > 0u64 {
-                let g = st.hits[h].snippets[s].highlights[0u64]
-                if g.end <= st.hits[h].snippets[s].text.len() { st.hits[h].snippets[s].text[g.start..g.end].clone() } else { "" }
-            } else { "" }
+            let (line, needle): (u64, str) = if s < st.hits[h].snippets.len() { snippet_target(st.hits[h].snippets[s]) } else { (0u64, "") }
             close_overlay(mut st)
+            if note_index(st, id) is .None { st.say("That note is no longer in your vault."); return }
             let jump = PendingJump { note_id: id.clone(), line, needle }
-            if st.is_open && st.meta.id == id && st.opening.len() == 0u64 { land(mut st, jump) }
+            if st.is_open && st.meta.id == id { st.opening = ""; st.jump = .None; land(mut st, jump) }
             else {
                 st.jump = .Some(move jump)
                 open_note(mut st, id, mut cmds)
@@ -2327,22 +2531,40 @@ priv fn accept(mut st: AppState, back: bool, mut cmds: Vec<WorkerCmd>) {
     }
 }
 
+/// The line of a snippet's first match, and the matching words. A snippet starts with a line or two
+/// of context.
+pub fn snippet_target(s: bloodnote.types.SearchSnippet) -> (u64, str) {
+    if s.highlights.len() == 0u64 { return (s.line, "") }
+    let g = s.highlights[0u64]
+    let line = s.line
+    for i in 0u64..std.num.min<u64>(g.start, s.text.len()) { if s.text.byte(i) == 10u8 { line += 1u64 } }
+    (line, safe_slice(s.text, g.start, g.end).to_owned())
+}
+
+/// Lines either side of a search result to look on when the note has changed since it was indexed.
+priv const LAND_NEAR: u64 = 4u64
+
 /// Goes to a search result and selects the matching words.
 priv fn land(mut st: AppState, jump: PendingJump) {
     jump_to_line(mut st, jump.line, Reveal.Center)
-    if jump.needle.len() == 0u64 { return }
-    // The snippet may start a line or two before the match.
-    let last = std.num.min<u64>(jump.line + 3u64, st.rope.line_count())
-    for line in jump.line..last {
-        let r = line_range(st, line)
-        let text = st.text_in(r.start, r.end)
-        let at: Option<u64> = try { .Some(std.text.find_fold_from(text, jump.needle, 0u64)?) } catch { _ => .None }
-        if at is .Some(i) {
-            st.selection = bloodnote.types.Selection { anchor: r.start + i, caret: r.start + i + jump.needle.len() }
-            show_line(mut st, line, Reveal.Center)
-            return
-        }
-    }
+    if !st.is_open || jump.needle.len() == 0u64 { return }
+    let total = st.rope.line_count()
+    let line = std.num.min<u64>(jump.line, total - 1u64)
+    for near in 0u64..LAND_NEAR { if line + near < total && land_on(mut st, line + near, jump.needle) { return } }
+    for near in 1u64..LAND_NEAR { if line >= near && land_on(mut st, line - near, jump.needle) { return } }
+}
+
+/// Selects `needle` on `line` if it is there.
+priv fn land_on(mut st: AppState, line: u64, needle: str) -> bool {
+    let r = line_range(st, line)
+    let text = st.text_in(r.start, r.end)
+    let at: Option<u64> = try { .Some(std.text.find_fold_from(text, needle, 0u64)?) } catch { _ => .None }
+    let .Some(i) = at else { return false }
+    // Letters can change length with their case, so the match may be a byte longer or shorter.
+    let end = clamp_char_boundary_up(text, i + needle.len())
+    st.selection = bloodnote.types.Selection { anchor: r.start + clamp_char_boundary_down(text, i), caret: r.start + end }
+    show_line(mut st, line, Reveal.Center)
+    true
 }
 
 /// Splits "work, #ideas" into clean, unique tag names.
@@ -2357,7 +2579,7 @@ pub fn parse_tags(text: str) -> Vec<str> {
         } else if !is_continuation(c) {
             let e = i + 1u64
             while e < text.len() && is_continuation(text.byte(e)) { e += 1u64 }
-            cur.push(text[i..e])
+            cur.push(safe_slice(text, i, e))
         }
     }
     out
@@ -2429,6 +2651,7 @@ priv fn start_find(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
 }
 
 priv fn request_find(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
+    if !st.is_open { return }
     st.find_gen += 1u64
     st.find_busy = true
     cmds.push(WorkerCmd.FindInNote {
@@ -2439,6 +2662,8 @@ priv fn request_find(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
 priv fn find_step(mut st: AppState, back: bool, mut cmds: Vec<WorkerCmd>) {
     let n = st.matches.len()
     if n == 0u64 { return }
+    // These belong to the query before. The answer on its way picks the first match itself.
+    if st.find_busy && st.match_index is .None { return }
     let to = match st.match_index {
         .Some(i) => if back { if i == 0u64 { n - 1u64 } else { i - 1u64 } } else if i + 1u64 >= n { 0u64 } else { i + 1u64 },
         .None => {
@@ -2452,10 +2677,10 @@ priv fn find_step(mut st: AppState, back: bool, mut cmds: Vec<WorkerCmd>) {
 
 /// Selects match `index` and brings it into view, however far away it is.
 priv fn jump_to_match(mut st: AppState, index: u64) {
-    if index >= st.matches.len() { return }
+    if !st.is_open || index >= st.matches.len() { return }
     let m = st.matches[index]
     st.match_index = .Some(index)
-    st.selection = bloodnote.types.Selection { anchor: m.byte_start, caret: m.byte_end }
+    st.selection = bloodnote.types.Selection { anchor: floor_boundary(st, m.byte_start), caret: floor_boundary(st, m.byte_end) }
     show_line(mut st, m.line, Reveal.Center)
 }
 
@@ -2484,20 +2709,24 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             // Rows may have moved under a held card, and its note or the menu's may be gone.
             if st.card_drag is .Some(d) && note_index(st, d.note_id) is .None { end_drag(mut st) }
             if st.context_menu is .Some(m) && note_index(st, m.note_id) is .None { close_menus(mut st) }
+            st.rail_scroll = clamp_f(st.rail_scroll, rail_max(st))
             retarget(mut st)
             if st.overlay is .QuickSwitcher { st.switcher = bloodnote.search.quick_switch(st.input.text, st.notes.view_of(), 50u64) }
+            settle_results(mut st)
             if first && !st.is_open && st.shown.len() > 0u64 {
                 let id = st.notes[st.shown[0u64]].id.clone()
                 open_note(mut st, id, mut cmds)
             }
         },
-        .NoteOpened { meta, rope, outline, words } => {
+        .NoteOpened { meta, rope, outline, words, unsaved } => {
             if st.opening != meta.id { return cmds }
             // Typing may have continued in the old note while this one loaded.
             flush(mut st, mut cmds)
             // Read before a change made from the list reached the file.
             for i in 0u64..st.meta_edits.len() { if st.meta_edits[i].id == meta.id { st.meta_edits[i].apply(mut meta) } }
             show_note(mut st, move meta, move rope, move outline, words)
+            // Still not on disk, so it is saved again like any other edit.
+            if unsaved { st.autosave.mark_dirty(now_ms); st.save_state = .Error }
             if st.jump is .Some(j) && j.note_id == st.meta.id {
                 let jump = PendingJump { note_id: j.note_id.clone(), line: j.line, needle: j.needle.clone() }
                 st.jump = .None
@@ -2515,6 +2744,7 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
                 if revision == st.revision && !st.autosave.dirty { st.save_state = .Saved { at_ms: now_ms } }
                 st.meta.updated_at = meta.updated_at
                 sync_list_entry(mut st)
+                if st.save_asked is .Some(asked) && revision >= asked { say_saved(mut st) }
             } else if note_index(st, meta.id) is .Some(i) { st.notes[i] = move meta }
             replay_edits(mut st)
             refilter(mut st)
@@ -2531,6 +2761,7 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             if st.is_open && st.meta.id == id {
                 st.autosave.mark_dirty(now_ms)
                 st.save_state = .Error
+                st.save_asked = .None
             }
             st.say("Could not save. BloodNote will keep trying. $detail")
         },
@@ -2543,7 +2774,7 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             }
         },
         .SearchFailed { gen, query, detail } => {
-            if st.search.accept_results(gen, query) { st.hits.clear(); st.search_error = detail }
+            if st.search.accept_results(gen, query) { st.hits.clear(); st.search_error = detail; settle_results(mut st) }
         },
         .FindDone { gen, matches, truncated } => {
             if gen != st.find_gen { return cmds }
@@ -2555,10 +2786,16 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             let typing = st.focus is .FindInput
             let at = st.selection.ordered().start
             let from = if at > 0u64 { at - 1u64 } else { 0u64 }
+            if st.matches.len() == 0u64 { st.match_index = .None; return cmds }
             let next: Option<u64> = if at == 0u64 && st.matches.len() > 0u64 { .Some(0u64) } else { bloodnote.search.next_match_after(st.matches.view_of(), from) }
             let index = match next { .Some(i) => i, .None => 0u64 }
             if typing { jump_to_match(mut st, index) }
-            else if st.match_index is .None && index < st.matches.len() { st.match_index = .Some(index) }
+            else {
+                // Reading or typing in the note: keep the match that was current, never move the page.
+                let keep = if st.match_index is .Some(i) { i } else { index }
+                let n = st.matches.len()
+                st.match_index = if n == 0u64 { .None } else { .Some(std.num.min<u64>(keep, n - 1u64)) }
+            }
         },
         .FindFailed { gen, detail } => {
             if gen != st.find_gen { return cmds }
@@ -2566,6 +2803,7 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             st.matches.clear()
             st.match_gen += 1u64
             st.match_index = .None
+            st.find_truncated = false
             st.find_error = detail
         },
         // The app loop uploads pixels and calls `image_ready`.

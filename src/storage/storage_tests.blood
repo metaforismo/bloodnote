@@ -665,3 +665,87 @@ test "storage: frontmatter escaping and unescaping preserves multi-byte UTF-8 an
         assert parsed_weird.title == "test é ok"
     }
 }
+
+test "storage: degenerate frontmatter, body starting with ---, path traversal rejection, tags_csv escaping, and schema recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. 0-byte .md file via load_note_raw & load_note_rope
+        let empty_path = "/vault/notes/empty.md"
+        std.sys.Fs.write(empty_path, [])?
+        let (em1, eb1) = load_note_raw(empty_path)?
+        assert em1.id == "empty" && em1.byte_len == 0u64 && em1.line_count == 1u64 && eb1 == ""
+        let (em2, er2) = load_note_rope(empty_path)?
+        assert em2.id == "empty" && em2.byte_len == 0u64 && em2.line_count == 1u64 && er2.is_empty()
+
+        // 2. Empty frontmatter, missing closing ---, and unclosed quotes
+        let (mf1, bf1) = parse_frontmatter("---\n---\n", "/vault/notes/efm.md")
+        assert mf1.id == "efm" && bf1 == ""
+        let (mf2, bf2) = parse_frontmatter("---\ntitle: Unclosed\nhello\n", "/vault/notes/noc.md")
+        assert bf2 == "---\ntitle: Unclosed\nhello\n"
+        let (mf3, bf3) = parse_frontmatter("---\ntitle: \"unclosed quote\ntags: [\"a, b, unclosed\n---\nBody", "/vault/notes/uq.md")
+        assert mf3.title == "\"unclosed quote"
+        assert bf3 == "Body"
+
+        // 3. Body starting with --- and CRLF round-trips losslessly with special chars in metadata
+        let tricky_body = "---\r\nfoo: bar\r\n---\r\nLine without trailing newline"
+        let tricky_meta = st_make_meta("tricky", "  \"Title: #1\" \\ 🚀  ", "  Folder: Café  ", ["a,b", "c\\d", "plain"], true, 10i64, 20i64, "")
+        let saved_tricky = save_note(vault, tricky_meta, tricky_body)?
+        let (reloaded_meta, reloaded_body) = load_note_raw(saved_tricky.path)?
+        assert reloaded_meta.title == tricky_meta.title
+        assert reloaded_meta.folder == tricky_meta.folder
+        assert reloaded_meta.tags == tricky_meta.tags
+        assert reloaded_body == tricky_body
+
+        // 4. Path traversal rejected in note & asset APIs
+        let bad_ids: Vec<str> = ["", ".", "..", "../evil", "a/b", "a\\b", "a\u{0}b"]
+        let bi: u64 = 0u64
+        while bi < bad_ids.len() {
+            let bad_m = st_make_meta(bad_ids[bi], "Bad", "Notes", [], false, 0i64, 0i64, "")
+            let r1: std.Result<bloodnote.types.NoteMeta, bloodnote.types.NoteError> = try {
+                save_note(vault, bad_m, "x")?
+            }
+            assert r1 is .Err(bloodnote.types.NoteError.IoFailed { .. })
+            let r2: std.Result<bloodnote.types.NoteMeta, bloodnote.types.NoteError> = try {
+                save_note_rope(vault, bad_m, bloodnote.rope.Rope.from_str("x"))?
+            }
+            assert r2 is .Err(bloodnote.types.NoteError.IoFailed { .. })
+            let r3: std.Result<(), bloodnote.types.NoteError> = try {
+                delete_note_file(vault, bad_ids[bi])?
+            }
+            assert r3 is .Err(bloodnote.types.NoteError.IoFailed { .. })
+            bi += 1u64
+        }
+        let bad_rel: Vec<str> = ["", "/etc/passwd", "assets/../secret", "assets\\foo.png", "assets/a\u{0}b.png"]
+        let ri: u64 = 0u64
+        while ri < bad_rel.len() {
+            let rr: std.Result<Vec<u8>, bloodnote.types.NoteError> = try {
+                read_asset_bytes(vault, bad_rel[ri])?
+            }
+            assert rr is .Err(bloodnote.types.NoteError.IoFailed { .. })
+            ri += 1u64
+        }
+
+        // 5. Tags with comma and backslash survive SQLite index round-trip intact
+        init_index_schema()?
+        let headings = extract_headings_text(tricky_body)
+        upsert_note_index(reloaded_meta, headings, tricky_body)?
+        let got_opt = get_note_meta("tricky")?
+        assert got_opt is .Some(_)
+        if got_opt is .Some(gm) {
+            assert gm.tags == ["a,b", "c\\d", "plain"]
+        }
+
+        // Calling init_index_schema() again on a valid DB must preserve indexed data
+        init_index_schema()?
+        assert indexed_note_count()? == 1u64
+
+        // 6. Corrupted / mismatched SQLite schema auto-recovers cleanly on init_index_schema + rebuild
+        let _ = try sql.exec_script("DROP TABLE notes_meta; CREATE TABLE notes_meta (wrong_col TEXT);")
+        init_index_schema()?
+        let rebuilt = rebuild_index_from_disk(vault)?
+        assert rebuilt >= 1u64
+        assert get_note_meta("tricky")? is .Some(_)
+    }
+}

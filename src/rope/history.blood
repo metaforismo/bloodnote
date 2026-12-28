@@ -75,7 +75,11 @@ priv fn concat_two(a: str, b: str) -> str {
 }
 
 priv fn within_window(prev_ms: i64, next_ms: i64, window_ms: i64) -> bool {
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
     if window_ms <= 0i64 || next_ms < prev_ms {
+        return false
+    }
+    if prev_ms < 0i64 && next_ms > i64_max + prev_ms {
         return false
     }
     (next_ms - prev_ms) <= window_ms
@@ -227,13 +231,28 @@ pub fn EditHistory.undo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
     }
     let op = h.undo_stack.pop() catch { NotFound => return .None }
     h.coalesce_broken = true
-    match op.kind {
+    let apply_err: Option<bloodnote.types.NoteError> = match op.kind {
         .Insert => {
-            let _ = rope.delete(op.byte_offset, op.byte_offset + op.text.len())?
+            let rlen = rope.byte_len()
+            if op.byte_offset > rlen || op.text.len() > rlen - op.byte_offset {
+                .Some(bloodnote.types.NoteError.InvalidRange { start: op.byte_offset, end: rlen, len: rlen })
+            } else {
+                match (try rope.delete(op.byte_offset, op.byte_offset + op.text.len())) {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            }
         },
         .Delete => {
-            rope.insert(op.byte_offset, op.text)?
+            match (try rope.insert(op.byte_offset, op.text)) {
+                .Ok(()) => .None,
+                .Err(e) => .Some(e),
+            }
         },
+    }
+    if apply_err is .Some(e) {
+        h.undo_stack.push(move op)
+        fail e
     }
     let sel = op.before_sel
     h.redo_stack.push(move op)
@@ -247,13 +266,28 @@ pub fn EditHistory.redo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
     }
     let op = h.redo_stack.pop() catch { NotFound => return .None }
     h.coalesce_broken = true
-    match op.kind {
+    let apply_err: Option<bloodnote.types.NoteError> = match op.kind {
         .Insert => {
-            rope.insert(op.byte_offset, op.text)?
+            match (try rope.insert(op.byte_offset, op.text)) {
+                .Ok(()) => .None,
+                .Err(e) => .Some(e),
+            }
         },
         .Delete => {
-            let _ = rope.delete(op.byte_offset, op.byte_offset + op.text.len())?
+            let rlen = rope.byte_len()
+            if op.byte_offset > rlen || op.text.len() > rlen - op.byte_offset {
+                .Some(bloodnote.types.NoteError.InvalidRange { start: op.byte_offset, end: rlen, len: rlen })
+            } else {
+                match (try rope.delete(op.byte_offset, op.byte_offset + op.text.len())) {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(e),
+                }
+            }
         },
+    }
+    if apply_err is .Some(e) {
+        h.redo_stack.push(move op)
+        fail e
     }
     let sel = op.after_sel
     h.undo_stack.push(move op)

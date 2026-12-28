@@ -48,7 +48,7 @@ priv fn draw_scopes(st: AppState, mut v: ui.View<Msg>, p: Palette) {
         }
     })
     v.on_input(|move e| match e.kind {
-        .Wheel { dy, precise, .. } => .Send(Msg.ScrollRail { dy: if precise { dy } else { dy * 3.0 } }),
+        .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollRail { dy: d }), .None => .Take },
         _ => .Pass,
     })
 }
@@ -191,19 +191,20 @@ priv fn draw_cards(st: AppState, mut v: ui.View<Msg>, p: Palette) {
     let current: view str = if st.opening.len() > 0u64 { st.opening } else { st.meta.id }
     v.stack("cards", ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
         for i in w.start_idx..w.end_idx {
-            let y = (i.to_f64() * NOTE_ROW_H - st.list_scroll).to_f32() + 8.0
+            let y = (i.to_f64() * NOTE_ROW_H - st.list_scroll).to_f32() + CARD_INSET
             if y < 0.0 { continue }
             if y > room.to_f32() { break }
+            if st.shown[i] >= st.notes.len() { continue }
             // The key is the slot, so scrolling reuses nodes instead of making new ones.
-            v.stack_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y, right: 8.0 } }, |mut v| {
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: CARD_INSET, top: y, right: CARD_INSET } }, |mut v| {
                 let m: view bloodnote.types.NoteMeta = st.notes[st.shown[i]]
-                draw_card(st, mut v, p, m, m.id == current)
+                draw_card(st, mut v, p, i, m, m.id == current)
             })
         }
         if list_max(st) > 0.0 { draw_list_bar(st, mut v, p) }
     })
     v.on_input(|move e| match e.kind {
-        .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
+        .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollList { dy: d }), .None => .Take },
         _ => .Pass,
     })
 }
@@ -227,13 +228,33 @@ priv fn draw_list_bar(st: AppState, mut v: ui.View<Msg>, p: Palette) {
                 else { .Pass },
             .Up { .. } | .Cancel => .Send(Msg.ScrollThumbUp),
             .Leave => if st.list_thumb_hover { .Send(Msg.ScrollThumbHover { on: false, bar: .List }) } else { .Pass },
-            .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
+            .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollList { dy: d }), .None => .Take },
             _ => .Pass,
         })
     })
 }
 
-priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, m: bloodnote.types.NoteMeta, on: bool) {
+/// Three dots at the top right of a card, for the same menu a Control click opens. It is always there
+/// to be clicked, and shows while the pointer is on the card or the card is the open note.
+priv fn draw_more(st: AppState, mut v: ui.View<Msg>, p: Palette, i: u64, m: bloodnote.types.NoteMeta, shown: bool, open: bool) {
+    let base = ui.Style { hover_bg: .Some(p.pressed), pressed_bg: .Some(p.pressed), radius: 6.0 }
+    let style = v.style(if open { ui.Style { bg: .Some(p.pressed), ..base } } else { base })
+    v.row("more", ui.Box { style, w: .fixed(MORE_W), h: .fixed(MORE_H), gap: 2.5, align: .Center, justify: .Center }, |mut v| {
+        v.on_click(card_more_msg(st, i, m.id))
+        v.describe(0u8, "More actions")
+        let dot = v.style(fill_style(if shown { p.ink_soft } else { ui.Color.clear() }, 1.5))
+        for k in ["a", "b", "c"] { v.rect(k, ui.Box { style: dot, w: .fixed(3.0), h: .fixed(3.0) }) }
+    })
+    // Takes the press before the card does, so it never opens the note or starts a drag.
+    v.on_input(|move e| match e.kind {
+        .Down { button, .. } => if button is .Left || button is .Right { .Send(card_more_msg(st, i, m.id)) } else { .Take },
+        .Up { .. } => .Take,
+        .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollList { dy: d }), .None => .Take },
+        _ => .Pass,
+    })
+}
+
+priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, i: u64, m: bloodnote.types.NoteMeta, on: bool) {
     let focused = on && st.focus is .NoteList
     let base = ghost_style(p, 10.0)
     let held = st.card_drag is .Some(d) && d.note_id == m.id
@@ -241,18 +262,21 @@ priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, m: bloodnote.ty
     let quiet: Option<ui.Color> = if on && focused { .Some(p.accent_wash) } else if on || held { .Some(p.pressed) } else { .None }
     // The menu belongs to the card it was opened on, so that one is outlined.
     let asked = st.context_menu is .Some(c) && c.note_id == m.id
+    // The pointer over the "⋯" button is still over the card.
+    let over = st.card_drag is .None && v.hover_within(v.scope_id().child("card"))
     let card = v.style(ui.Style {
-        bg: quiet, hover_bg: if quiet is .Some { quiet } else { base.hover_bg }, opacity: if lifted { 0.5 } else { 1.0 },
+        bg: if quiet is .None && over { base.hover_bg } else { quiet }, hover_bg: if quiet is .Some { quiet } else { base.hover_bg }, opacity: if lifted { 0.5 } else { 1.0 },
         border_w: if asked { 1.5 } else { 0.0 }, border: if asked { .Some(p.accent.with_alpha(0.7)) } else { .None }, ..base
     })
-    v.col("card", ui.Box { style: card, w: .Fill, h: .fixed((NOTE_ROW_H - 4.0).to_f32()), pad: ui.Insets { left: 11.0, top: 9.0, right: 11.0, bottom: 7.0 } }, |mut v| {
+    v.col("card", ui.Box { style: card, w: .Fill, h: .fixed((NOTE_ROW_H - 4.0).to_f32()), pad: ui.Insets { left: CARD_PAD_X, top: CARD_PAD_TOP, right: CARD_PAD_X, bottom: 7.0 } }, |mut v| {
         v.on_click(Msg.SelectNote { id: m.id.clone() })
         let title = note_title(m)
         v.describe(0u8, title)
-        v.row("top", ui.Box { w: .Fill, h: .fixed(19.0), gap: 5.0, align: .Center }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .fixed(MORE_H), gap: 5.0, align: .Center }, |mut v| {
             if m.pinned { icon(mut v, "pin", .PinFilled, 13.0, p.amber_text) }
             line(mut v, "title", title, 13.5, ui.FACE_SEMIBOLD, if focused { p.accent } else { p.ink }, 19.0)
             word(mut v, "when", when_text(if st.sort is .Created { m.created_at } else { m.updated_at }, st.now_ms), 11.0, ui.FACE_REGULAR, p.ink_faint)
+            draw_more(st, mut v, p, i, m, over || on || asked, st.context_menu is .Some(c) && asked && c.beside > 0.0)
         })
         let body = v.style(ink_style(12.0, ui.FACE_REGULAR, p.ink_soft))
         let excerpt = tidy_excerpt(m.excerpt)
@@ -281,7 +305,7 @@ priv fn draw_card(st: AppState, mut v: ui.View<Msg>, p: Palette, m: bloodnote.ty
             .Move => if dragging { .Send(Msg.CardMove { x, y }) } else { .Pass },
             .Up { .. } => if dragging { .Send(Msg.CardUp { x, y }) } else { .Take },
             .Cancel => if dragging { .Send(Msg.CardCancel) } else { .Pass },
-            .Wheel { dy, precise, .. } => .Send(Msg.ScrollList { dy: if precise { dy } else { dy * 3.0 } }),
+            .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollList { dy: d }), .None => .Take },
             _ => .Pass,
         }
     })
@@ -291,8 +315,12 @@ pub fn short_count(n: u64) -> str {
     if n >= 10_000u64 { "${n / 1_000u64}k" } else { group_digits(n) }
 }
 
+priv const WHEN_MAX_MS: i64 = 9_000_000_000_000i64
+
 /// "Now", "12 min", "3 h", "Yesterday", "4 days", then a date.
-pub fn when_text(at_ms: i64, now_ms: i64) -> str {
+pub fn when_text(stamp_ms: i64, now_ms: i64) -> str {
+    // A note's header can hold any number, and nanoseconds run out in the year 2262.
+    let at_ms = std.num.max<i64>(std.num.min<i64>(stamp_ms, WHEN_MAX_MS), 0i64 - WHEN_MAX_MS)
     let s = (now_ms - at_ms) / 1_000i64
     if s < 60i64 { return "Now" }
     if s < 3_600i64 { return "${s / 60i64} min" }
@@ -312,7 +340,7 @@ pub fn tidy_excerpt(text: str) -> str {
             // Skip "![", keep the description, drop "](...)", even when the excerpt cuts it short.
             let close = i + 2u64
             while close < text.len() && text.byte(close) != 93u8 { close += 1u64 }
-            out.push(text[i + 2u64..close])
+            out.push(safe_slice(text, i + 2u64, close))
             i = close
             while i < text.len() && text.byte(i) != 41u8 { i += 1u64 }
             if i < text.len() { i += 1u64 }
@@ -320,7 +348,7 @@ pub fn tidy_excerpt(text: str) -> str {
         }
         let next = i + 1u64
         while next < text.len() && is_continuation(text.byte(next)) { next += 1u64 }
-        out.push(text[i..next])
+        out.push(safe_slice(text, i, next))
         i = next
     }
     out

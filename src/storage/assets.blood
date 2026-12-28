@@ -226,7 +226,16 @@ pub fn read_asset_bytes(vault_dir: str, rel_path: str) -> Vec<u8>
     needs { std.sys.Fs }
     fails { bloodnote.types.NoteError }
 {
+    let has_bad_char = false
+    for i in 0u64..rel_path.len() {
+        let b = std.text.byte(rel_path, i)
+        if b == 0x5Cu8 || b == 0x00u8 { // '\\' or NUL
+            has_bad_char = true
+            break
+        }
+    }
     if rel_path.len() == 0u64
+        || has_bad_char
         || std.text.starts_with(rel_path, "/")
         || std.text.contains(rel_path, "..")
     {

@@ -46,7 +46,7 @@ pub fn keycaps(mut v: ui.View<Msg>, key: str, keys: str, p: Palette) {
         let n: u64 = 0u64
         for i in 0u64..keys.len() + 1u64 {
             if i == keys.len() || keys.byte(i) == 32u8 {
-                let cap = keys[start..i].clone()
+                let cap = safe_slice(keys, start, i).to_owned()
                 let st = v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..fill_style(p.well, 5.0) })
                 v.row_ix(n, ui.Box { style: st, w: .Hug, h: .fixed(20.0), min_w: 20.0, align: .Center, justify: .Center }, |mut v| {
                     word(mut v, "cap", cap, 11.5, ui.FACE_MEDIUM, p.ink_soft)
@@ -158,7 +158,7 @@ pub fn group_digits(n: u64) -> str {
     let len = digits.len()
     for i in 0u64..len {
         if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
-        out.push(digits[i..i + 1u64])
+        out.push(safe_slice(digits, i, i + 1u64))
     }
     out
 }
@@ -205,7 +205,7 @@ priv fn draw_page(st: AppState, mut v: ui.View<Msg>, p: Palette) {
             },
             .Up { .. } | .Cancel => .Send(if st.thumb_drag is .Some { Msg.ScrollThumbUp } else { Msg.PointerUp }),
             .Leave => if st.thumb_hover { .Send(Msg.ScrollThumbHover { on: false }) } else { .Pass },
-            .Wheel { dy, precise, .. } => .Send(Msg.Scroll { dy: if precise { dy } else { dy * 3.0 } }),
+            .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.Scroll { dy: d }), .None => .Take },
             _ => .Pass,
         }
     })
@@ -275,6 +275,7 @@ pub fn hit_control(st: AppState, x: f32, y: f32) -> Option<Msg> {
 
 /// Left edge of a row's checkbox, if it has one. The box leans into the space its hidden dash left.
 priv fn checkbox_x(r: PlacedRow) -> Option<f32> {
+    if r.segs.len() == 0u64 { return .None }
     for k in 0u64..r.segs[0u64].runs.len() {
         if r.segs[0u64].runs[k].style is .Checkbox { .. } { return .Some(std.num.max<f32>(r.x_at(0u64, r.segs[0u64].runs[k].start) - 6.0, 0.0)) }
     }
@@ -283,9 +284,11 @@ priv fn checkbox_x(r: PlacedRow) -> Option<f32> {
 
 /// The "24 lines" badge that follows a folded heading.
 priv fn badge_rect(r: PlacedRow) -> (f32, f32, f32, f32) {
-    let s = r.segs.len() - 1u64
     let label = badge_text(r.hidden_lines)
+    // The leading "⋯" is three bytes and one character.
     let w = (label.len() - 2u64).to_f32() * 6.0 + 14.0
+    if r.segs.len() == 0u64 { return (12.0, 0.0, w, 21.0) }
+    let s = r.segs.len() - 1u64
     (r.x_at(s, r.segs[s].end) + 12.0, r.segs[s].y + (r.segs[s].h - 21.0) / 2.0, w, 21.0)
 }
 
@@ -404,6 +407,7 @@ priv fn paint_checkbox(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y
 }
 
 priv fn is_checked(r: PlacedRow) -> bool {
+    if r.segs.len() == 0u64 { return false }
     for k in 0u64..r.segs[0u64].runs.len() {
         if r.segs[0u64].runs[k].style is .Checkbox { checked } { return checked }
     }
@@ -418,10 +422,10 @@ priv fn paint_bullet(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y: 
 }
 
 priv fn bullet_run(r: PlacedRow) -> Option<u64> {
-    if checkbox_x(r) is .Some { return .None }
+    if r.segs.len() == 0u64 || checkbox_x(r) is .Some { return .None }
     for k in 0u64..r.segs[0u64].runs.len() {
         let run = r.segs[0u64].runs[k]
-        if run.style is .ListMarker && !is_digit(r.text.byte(run.start)) { return .Some(k) }
+        if run.style is .ListMarker && run.start < r.text.len() && !is_digit(r.text.byte(run.start)) { return .Some(k) }
     }
     .None
 }
@@ -471,7 +475,7 @@ priv fn paint_row_text(mut v: ui.View<Msg>, p: Palette, r: PlacedRow, cx: f32, y
             if run.style is .ListMarker && s == 0u64 && (has_box || bullet == .Some(k)) { continue }
             let (size, face) = run_font(run.style, r.heading, mono)
             let ink = if run.hit is .Current { p.on_found_active } else { run_ink(p, run.style, r, done) }
-            ink_text(mut v, r.text[run.start..run.end], cx + r.x_at(s, run.start), y + r.segs[s].y, r.segs[s].h, size, face, base, ink)
+            ink_text(mut v, safe_slice(r.text, run.start, run.end), cx + r.x_at(s, run.start), y + r.segs[s].y, r.segs[s].h, size, face, base, ink)
         }
     }
     if r.hidden_lines > 0u64 {
@@ -498,13 +502,13 @@ priv fn draw_marks(st: AppState, mut v: ui.View<Msg>, p: Palette) {
     let f: view EditorFrame = st.frame
     let top = PROSE_TOP - st.scroll_y
     let here = st.outline.active_heading_for_line(st.line_of(st.selection.caret))
-    let active: u64 = match here { .Some(i) => st.outline.headings()[i].line, .None => std.u64.MAX }
+    let active: u64 = match here { .Some(i) => if i < st.outline.len() { st.outline.headings()[i].line } else { std.u64.MAX }, .None => std.u64.MAX }
     let (first, end) = f.on_screen(st.scroll_y)
     v.canvas_static("marks", ui.Size { w: f.view_w, h: f.view_h }, |mut c| {
         for i in first..end {
             let r: view PlacedRow = f.rows[i]
             let y = (r.y + top).to_f32()
-            if r.heading > 0u8 {
+            if r.heading > 0u8 && r.segs.len() > 0u64 {
                 let folded = r.hidden_lines > 0u64
                 let ink = if folded || r.line == active { p.accent } else { p.ink_faint.with_alpha(0.7) }
                 paint_icon(mut c, if folded { .ChevronRight } else { .ChevronDown }, f.column_x - 35.0, y + r.segs[0u64].y + (r.segs[0u64].h - 14.0) / 2.0, 14.0, ink)
@@ -592,7 +596,7 @@ priv fn draw_outline_rows(st: AppState, mut v: ui.View<Msg>, p: Palette) {
             if y < 0.0 { continue }
             if y > room.to_f32() { break }
             let on = active == .Some(i)
-            let depth = (heads[i].level.to_u64() - base).to_f32()
+            let depth = (std.num.max<u64>(heads[i].level.to_u64(), base) - base).to_f32()
             v.stack_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: y, right: 8.0 } }, |mut v| {
                 let row = v.style(ghost_style(p, 6.0))
                 v.row("row", ui.Box { style: row, w: .Fill, h: .fixed(OUTLINE_ROW_H.to_f32()), gap: 7.0, align: .Center, pad: ui.Insets { left: 6.0 + depth * 13.0, right: 6.0 } }, |mut v| {
@@ -607,7 +611,7 @@ priv fn draw_outline_rows(st: AppState, mut v: ui.View<Msg>, p: Palette) {
         }
     })
     v.on_input(|move e| match e.kind {
-        .Wheel { dy, precise, .. } => .Send(Msg.ScrollOutline { dy: if precise { dy } else { dy * 3.0 } }),
+        .Wheel { dy, precise, .. } => match wheel_step(dy, precise) { .Some(d) => .Send(Msg.ScrollOutline { dy: d }), .None => .Take },
         _ => .Pass,
     })
 }

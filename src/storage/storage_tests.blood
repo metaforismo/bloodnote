@@ -634,3 +634,34 @@ test "storage: extract_headings_text_from_rope matches extract_headings_text acr
     let actual = extract_headings_text_from_rope(rope)
     assert actual == expected
 }
+
+test "storage: frontmatter escaping and unescaping preserves multi-byte UTF-8 and emoji when quoted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // Title, folder, and tags combine YAML-special characters (`:`, `"`, `\`, `,`) with
+        // multi-byte UTF-8 (`però`, `è`, `«»`) and multi-codepoint emoji (`❤️`, `👍`).
+        let title = "Nota però è: «citazione» con \"virgolette\" e 👍 ❤️"
+        let folder = "Idee: caffè & note — 2026"
+        let tags: Vec<str> = ["però:tag", "caffè,emoji👍", "quote\"è"]
+        let body = "### $title\n\nCorpo della nota con emoji 👍 e ❤️.\n"
+        let meta = st_make_meta("utf8-fm-1", title, folder, tags, true, 100i64, 200i64, "")
+
+        let rope = bloodnote.rope.Rope.from_str(body)
+        let saved = save_note_rope(vault, meta, rope)?
+        let (loaded_meta, loaded_rope) = load_note_rope(saved.path)?
+
+        assert loaded_meta.id == "utf8-fm-1"
+        assert loaded_meta.title == title
+        assert loaded_meta.folder == folder
+        assert loaded_meta.tags == ["però:tag", "caffè,emoji👍", "quote\"è"]
+        assert loaded_meta.pinned == true
+        assert loaded_rope.to_string() == body
+
+        // Also test unknown backslash escape followed by multi-byte UTF-8 character (`\é`)
+        let raw_weird = "---\nid: weird-1\ntitle: \"test \\é ok\"\nfolder: Notes\ntags: []\ncreated_at: 1\nupdated_at: 2\npinned: false\n---\nBody\n"
+        let (parsed_weird, _b) = parse_frontmatter(raw_weird, "/vault/notes/weird-1.md")
+        assert parsed_weird.title == "test é ok"
+    }
+}

@@ -269,6 +269,12 @@ priv struct ScanCursor {
     priv saw_fence_delim: bool,
 }
 
+@overflow(wrap)
+priv fn swar_has_lf(word: u64) -> u64 {
+    let x = word ^ 0x0A0A0A0A0A0A0A0Au64
+    (((x & 0x7F7F7F7F7F7F7F7Fu64) + 0x7F7F7F7F7F7F7F7Fu64) | x | 0x7F7F7F7F7F7F7F7Fu64) ^ 0xFFFFFFFFFFFFFFFFu64
+}
+
 priv fn scan_chunk_bytes(
     chunk_byte: u64,
     chunk: view str,
@@ -282,57 +288,79 @@ priv fn scan_chunk_bytes(
     mut fences: Vec<FenceSpan>,
 ) -> bool {
     let n = std.text.len(chunk)
-    for i: u64 in 0u64..n {
-        if bounded && cursor.cur_line > max_line {
-            return false
-        }
-        let b = std.text.byte(chunk, i)
-        if b == BYTE_LF {
-            if cursor.line_mode == LINE_CAPTURE {
-                if finalize_captured_line(
-                    line_buf.view_of(),
-                    cursor.cur_line,
-                    cursor.cur_line_byte,
-                    mut state,
-                    mut headings,
-                    mut fences,
-                    record_fences,
-                ) {
-                    cursor.saw_fence_delim = true
+    let i: u64 = 0u64
+    if bounded && cursor.cur_line > max_line {
+        return false
+    }
+    while i < n {
+        if cursor.line_mode == LINE_SKIP {
+            // 8-byte SWAR fast skip across ordinary body lines looking for `\n`.
+            while i + 8u64 <= n && swar_has_lf(std.bytes.load_u64_le(chunk, i)) == 0u64 {
+                i = i + 8u64
+            }
+            while i < n && std.text.byte(chunk, i) != BYTE_LF {
+                i = i + 1u64
+            }
+            if i < n {
+                cursor.cur_line = cursor.cur_line + 1u64
+                cursor.cur_line_byte = chunk_byte + i + 1u64
+                cursor.lead_spaces = 0u64
+                cursor.line_mode = LINE_INIT
+                i = i + 1u64
+                if bounded && cursor.cur_line > max_line {
+                    return false
                 }
-                line_buf.clear()
             }
-            cursor.cur_line = cursor.cur_line + 1u64
-            cursor.cur_line_byte = chunk_byte + i + 1u64
-            cursor.lead_spaces = 0u64
-            cursor.line_mode = LINE_INIT
-            if bounded && cursor.cur_line > max_line {
-                return false
-            }
-        } else if cursor.line_mode == LINE_SKIP {
-            // Fast skip for non-heading, non-fence body lines.
-        } else if cursor.line_mode == LINE_CAPTURE {
-            line_buf.push_byte(b)
         } else {
-            // LINE_INIT
-            if b == BYTE_SPACE {
-                if cursor.lead_spaces < 3u64 {
-                    cursor.lead_spaces = cursor.lead_spaces + 1u64
-                } else {
-                    cursor.line_mode = LINE_SKIP
+            let b = std.text.byte(chunk, i)
+            if b == BYTE_LF {
+                if cursor.line_mode == LINE_CAPTURE {
+                    if finalize_captured_line(
+                        line_buf.view_of(),
+                        cursor.cur_line,
+                        cursor.cur_line_byte,
+                        mut state,
+                        mut headings,
+                        mut fences,
+                        record_fences,
+                    ) {
+                        cursor.saw_fence_delim = true
+                    }
+                    line_buf.clear()
                 }
-            } else if b == BYTE_HASH && !state.active {
-                cursor.line_mode = LINE_CAPTURE
+                cursor.cur_line = cursor.cur_line + 1u64
+                cursor.cur_line_byte = chunk_byte + i + 1u64
+                cursor.lead_spaces = 0u64
+                cursor.line_mode = LINE_INIT
+                i = i + 1u64
+                if bounded && cursor.cur_line > max_line {
+                    return false
+                }
+            } else if cursor.line_mode == LINE_CAPTURE {
                 line_buf.push_byte(b)
-            } else if b == BYTE_BACKTICK || b == BYTE_TILDE {
-                if !state.active || b == state.ch {
+                i = i + 1u64
+            } else {
+                // LINE_INIT
+                if b == BYTE_SPACE {
+                    if cursor.lead_spaces < 3u64 {
+                        cursor.lead_spaces = cursor.lead_spaces + 1u64
+                    } else {
+                        cursor.line_mode = LINE_SKIP
+                    }
+                } else if b == BYTE_HASH && !state.active {
                     cursor.line_mode = LINE_CAPTURE
                     line_buf.push_byte(b)
+                } else if b == BYTE_BACKTICK || b == BYTE_TILDE {
+                    if !state.active || b == state.ch {
+                        cursor.line_mode = LINE_CAPTURE
+                        line_buf.push_byte(b)
+                    } else {
+                        cursor.line_mode = LINE_SKIP
+                    }
                 } else {
                     cursor.line_mode = LINE_SKIP
                 }
-            } else {
-                cursor.line_mode = LINE_SKIP
+                i = i + 1u64
             }
         }
     }
@@ -776,39 +804,61 @@ pub fn OutlineIndex.update_after_edit(
     }
     let delta_bytes: i64 = new_total_bytes.to_i64() - o.total_bytes.to_i64()
 
-    // Splice headings: keep [0..first_affected), insert res.headings, keep shifted [after_old..len).
+    // Splice headings: when heading count inside the edited range is unchanged,
+    // update in place with ZERO clones of untouched heading title strings.
     let first_affected = lower_bound_heading(o.items.view_of(), edit_start_line)
     let after_old = upper_bound_heading(o.items.view_of(), old_end_line)
     let old_n = o.items.len()
-    let tail_n = old_n - after_old
-    let new_items: Vec<bloodnote.types.Heading> = Vec.with_capacity(first_affected + res.headings.len() + tail_n)
+    let removed_n = after_old - first_affected
+    let inserted_n = res.headings.len()
+    if removed_n == inserted_n {
+        for i: u64 in 0u64..inserted_n {
+            let h = res.headings[i]
+            o.items[first_affected + i] = bloodnote.types.Heading {
+                line: h.line,
+                byte_offset: h.byte_offset,
+                level: h.level,
+                title: h.title.clone(),
+            }
+        }
+        if delta_lines != 0i64 || delta_bytes != 0i64 {
+            for i: u64 in after_old..old_n {
+                o.items[i].line = shift_u64(o.items[i].line, delta_lines)
+                o.items[i].byte_offset = shift_u64(o.items[i].byte_offset, delta_bytes)
+            }
+        }
+    } else {
+        let tail_n = old_n - after_old
+        let new_items: Vec<bloodnote.types.Heading> = Vec.with_capacity(first_affected + inserted_n + tail_n)
 
-    for i: u64 in 0u64..first_affected {
-        let h = o.items[i]
-        new_items.push(bloodnote.types.Heading {
-            line: h.line,
-            byte_offset: h.byte_offset,
-            level: h.level,
-            title: h.title.clone(),
-        })
-    }
-    for i: u64 in 0u64..res.headings.len() {
-        let h = res.headings[i]
-        new_items.push(bloodnote.types.Heading {
-            line: h.line,
-            byte_offset: h.byte_offset,
-            level: h.level,
-            title: h.title.clone(),
-        })
-    }
-    for i: u64 in after_old..old_n {
-        let h = o.items[i]
-        new_items.push(bloodnote.types.Heading {
-            line: shift_u64(h.line, delta_lines),
-            byte_offset: shift_u64(h.byte_offset, delta_bytes),
-            level: h.level,
-            title: h.title.clone(),
-        })
+        for i: u64 in 0u64..first_affected {
+            let h = o.items[i]
+            new_items.push(bloodnote.types.Heading {
+                line: h.line,
+                byte_offset: h.byte_offset,
+                level: h.level,
+                title: h.title.clone(),
+            })
+        }
+        for i: u64 in 0u64..inserted_n {
+            let h = res.headings[i]
+            new_items.push(bloodnote.types.Heading {
+                line: h.line,
+                byte_offset: h.byte_offset,
+                level: h.level,
+                title: h.title.clone(),
+            })
+        }
+        for i: u64 in after_old..old_n {
+            let h = o.items[i]
+            new_items.push(bloodnote.types.Heading {
+                line: shift_u64(h.line, delta_lines),
+                byte_offset: shift_u64(h.byte_offset, delta_bytes),
+                level: h.level,
+                title: h.title.clone(),
+            })
+        }
+        o.items = new_items
     }
 
     // Shift fence spans outside the untouched edit range.
@@ -837,7 +887,6 @@ pub fn OutlineIndex.update_after_edit(
         }
     }
 
-    o.items = new_items
     o.total_bytes = new_total_bytes
     o.total_lines = new_total_lines
 }
@@ -848,39 +897,44 @@ pub fn OutlineIndex.update_after_edit(
 
 /// Recomputes sorted, non-overlapping top-level `active_ranges` and cumulative
 /// `prefix_hidden` counts from `collapsed_headings` and `outline`.
+/// Uses a monotonic cursor over `outline.items` and skips shadowed child headings
+/// directly in `O(1)` so the pass is strictly `O(h + k)` even under `FoldAll`.
 priv fn FoldState.rebuild_active(mut f: FoldState, outline: OutlineIndex, total_lines: u64) {
     f.active_ranges.clear()
     f.prefix_hidden.clear()
-    if total_lines == 0u64 || f.collapsed_headings.len() == 0u64 || outline.len() == 0u64 {
+    let c_len = f.collapsed_headings.len()
+    let h_len = outline.len()
+    if total_lines == 0u64 || c_len == 0u64 || h_len == 0u64 {
         return
     }
     let has_prev = false
     let prev_heading: u64 = 0u64
     let prev_end: u64 = 0u64
     let running_hidden: u64 = 0u64
+    let h_cursor: u64 = 0u64
 
-    for i: u64 in 0u64..f.collapsed_headings.len() {
+    for i: u64 in 0u64..c_len {
         let hl = f.collapsed_headings[i]
-        if outline.heading_index_at_line(hl) is .Some(h_idx) {
-            let end_line = outline.section_end_line(h_idx, total_lines)
-            if end_line > hl {
-                if !has_prev {
+        // Any collapsed heading inside an active outer fold shares level > parent.level,
+        // so its section always ends at or before `prev_end`.
+        if !has_prev || hl > prev_end {
+            while h_cursor < h_len && outline.items[h_cursor].line < hl {
+                h_cursor = h_cursor + 1u64
+            }
+            if h_cursor < h_len && outline.items[h_cursor].line == hl {
+                let end_line = outline.section_end_line(h_cursor, total_lines)
+                if end_line > hl {
+                    if has_prev {
+                        let r = bloodnote.types.fold_range(prev_heading, prev_end)
+                        running_hidden = running_hidden + (r.end_line - r.start_line + 1u64)
+                        f.active_ranges.push(r)
+                        f.prefix_hidden.push(running_hidden)
+                    }
                     has_prev = true
                     prev_heading = hl
                     prev_end = end_line
-                } else if hl <= prev_end {
-                    // Nested fold inside the active parent fold: merge without double-counting.
-                    if end_line > prev_end {
-                        prev_end = end_line
-                    }
-                } else {
-                    let r = bloodnote.types.fold_range(prev_heading, prev_end)
-                    running_hidden = running_hidden + (r.end_line - r.start_line + 1u64)
-                    f.active_ranges.push(r)
-                    f.prefix_hidden.push(running_hidden)
-                    prev_heading = hl
-                    prev_end = end_line
                 }
+                h_cursor = h_cursor + 1u64
             }
         }
     }
@@ -934,7 +988,7 @@ pub fn FoldState.toggle_fold(mut f: FoldState, outline: OutlineIndex, heading_li
     }
 }
 
-/// Collapses every heading with `level >= min_level`.
+/// Collapses every heading with `level >= min_level` via a single `O(h + k)` sorted merge.
 pub fn FoldState.fold_all_at_level(
     mut f: FoldState,
     outline: OutlineIndex,
@@ -942,18 +996,38 @@ pub fn FoldState.fold_all_at_level(
     total_lines: u64,
 ) {
     let min_lvl: u8 = min_level
-    let changed = false
     let n = outline.len()
-    for i: u64 in 0u64..n {
-        let h = outline.items[i]
+    let c_len = f.collapsed_headings.len()
+    let merged: Vec<u64> = Vec.with_capacity(c_len + n)
+    let changed = false
+    let ci: u64 = 0u64
+    let hi: u64 = 0u64
+
+    while hi < n {
+        let h = outline.items[hi]
         let lvl: u8 = h.level
         if lvl >= min_lvl {
-            if insert_u64_sorted(mut f.collapsed_headings, h.line) {
+            let hl = h.line
+            while ci < c_len && f.collapsed_headings[ci] < hl {
+                merged.push(f.collapsed_headings[ci])
+                ci = ci + 1u64
+            }
+            if ci < c_len && f.collapsed_headings[ci] == hl {
+                merged.push(hl)
+                ci = ci + 1u64
+            } else {
+                merged.push(hl)
                 changed = true
             }
         }
+        hi = hi + 1u64
+    }
+    while ci < c_len {
+        merged.push(f.collapsed_headings[ci])
+        ci = ci + 1u64
     }
     if changed {
+        f.collapsed_headings = merged
         f.rebuild_active(outline, total_lines)
     }
 }
@@ -1111,6 +1185,7 @@ pub fn FoldState.logical_to_visible(f: FoldState, logical_line: u64) -> Option<u
 
 /// Shifts collapsed heading positions after an edit at `edit_line` that changed
 /// the document length by `delta_lines`, then rebuilds active ranges against `outline`.
+/// Uses a monotonic heading cursor and append-only build (`O(h + k)`).
 pub fn FoldState.adjust_after_edit(
     mut f: FoldState,
     outline: OutlineIndex,
@@ -1118,8 +1193,11 @@ pub fn FoldState.adjust_after_edit(
     delta_lines: i64,
     total_lines: u64,
 ) {
-    let next: Vec<u64> = Vec.with_capacity(f.collapsed_headings.len())
-    for i: u64 in 0u64..f.collapsed_headings.len() {
+    let c_len = f.collapsed_headings.len()
+    let h_len = outline.len()
+    let next: Vec<u64> = Vec.with_capacity(c_len)
+    let h_cursor: u64 = 0u64
+    for i: u64 in 0u64..c_len {
         let hl = f.collapsed_headings[i]
         let keep = false
         let mapped: u64 = hl
@@ -1136,8 +1214,17 @@ pub fn FoldState.adjust_after_edit(
                 mapped = hl - del
             }
         }
-        if keep && mapped < total_lines && (outline.heading_index_at_line(mapped) is .Some) {
-            let _ = insert_u64_sorted(mut next, mapped)
+        if keep && mapped < total_lines {
+            while h_cursor < h_len && outline.items[h_cursor].line < mapped {
+                h_cursor = h_cursor + 1u64
+            }
+            if h_cursor < h_len && outline.items[h_cursor].line == mapped {
+                if next.len() == 0u64 || mapped > next[next.len() - 1u64] {
+                    next.push(mapped)
+                } else {
+                    let _ = insert_u64_sorted(mut next, mapped)
+                }
+            }
         }
     }
     f.collapsed_headings = next

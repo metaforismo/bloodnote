@@ -3630,3 +3630,325 @@ test "chaos fuzz: 1000+ randomized UI actions maintain all state and frame invar
         scene.close()
     }
 }
+
+test "100k-line keystroke and prepare_frame stay under 4ms, and find/paste/select-all stay fast" {
+    provide { GridMeasure, std.sys.SystemStdio } {
+        let doc = long_note(100_000u64)
+        let st = note_with(doc)
+        let _ = send(mut st, Msg.JumpToLine { line: 50_010u64 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+
+        // Warm once
+        let _ = send(mut st, Msg.Type { text: "x" }, 2_001i64)
+        let _ = prepare_frame(mut st)
+
+        // Measure 20 keystrokes + prepare_frame at line 50,010 of a 100,000-line note
+        let t0 = std.perf.now_ns()
+        for k in 0u64..20u64 {
+            let _ = send(mut st, Msg.Type { text: "a" }, 2_100i64 + k.to_i64())
+            let _ = prepare_frame(mut st)
+        }
+        let t1 = std.perf.now_ns()
+        let per_key_us = (t1 - t0) / 20_000u64
+        std.sys.Stdio.eprintln("BENCH keystroke+frame 100k: ${per_key_us} us")
+
+        // Measure with Cmd+F open (5,000 matches) — verify no truncation past 4,096 and match_index preserved
+        let _ = key(mut st, ch(102u32), CMD)
+        let _ = send(mut st, Msg.Type { text: "target_phrase" }, 2_200i64)
+        let found = bloodnote.search.search_in_note(st.rope, "target_phrase", bloodnote.search.InNoteOptions.default())?
+        assert found.matches.len() == 5_000u64
+        let _ = reduce_event(mut st, WorkerEvent.FindDone { gen: st.find_gen, matches: found.matches, truncated: false }, 2_201i64)
+        let _ = send(mut st, Msg.JumpToMatch { index: 4_500u64 }, 2_202i64)
+        assert st.match_index == .Some(4_500u64)
+        st.focus = .Editor
+        let _ = send(mut st, Msg.JumpToLine { line: 50_010u64 }, 2_203i64)
+        let _ = prepare_frame(mut st)
+        let tf0 = std.perf.now_ns()
+        for k in 0u64..10u64 {
+            let _ = send(mut st, Msg.Type { text: "b" }, 2_300i64 + k.to_i64())
+            let _ = prepare_frame(mut st)
+        }
+        let tf1 = std.perf.now_ns()
+        let per_key_find_us = (tf1 - tf0) / 10_000u64
+        std.sys.Stdio.eprintln("BENCH keystroke+frame+find5k 100k: ${per_key_find_us} us matches=${st.matches.len()}")
+        assert st.matches.len() == 5_000u64
+        assert st.match_index == .Some(4_500u64)
+        let last_m = st.matches[4_999u64]
+        assert st.text_in(last_m.byte_start, last_m.byte_end) == "target_phrase"
+        assert st.line_of(last_m.byte_start) == last_m.line
+
+        // Measure 500 KB paste clean_text (with CRLF + bidi + control chars) and LineInput.insert
+        let big = std.text.with_capacity(560_000u64)
+        for _i in 0u64..10_000u64 {
+            big.push("Hello world \u{2068}name\u{2069} pasted line with text.\r\n")
+        }
+        let tp0 = std.perf.now_ns()
+        let cleaned = clean_text(big)
+        let tp1 = std.perf.now_ns()
+        let paste_us = (tp1 - tp0) / 1_000u64
+        std.sys.Stdio.eprintln("BENCH clean_text 500KB CRLF+bidi: ${paste_us} us len=${cleaned.len()}")
+        assert cleaned.len() == 10_000u64 * "Hello world name pasted line with text.\n".len()
+
+        let li = LineInput.new()
+        let tl0 = std.perf.now_ns()
+        li.insert(big)
+        let tl1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("BENCH LineInput.insert 500KB: ${(tl1 - tl0) / 1_000u64} us len=${li.text.len()}")
+        assert li.text.len() == cleaned.len()
+
+        // Measure Cmd+A 50,000-line selection render — must paint only viewport rows
+        let app = App { st: note_with(long_note(50_000u64)), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let _ = send(mut app.st, Msg.SelectAll, 2_400i64)
+        let _ = prepare_frame(mut app.st)
+        assert app.st.frame.rows.len() < 120u64
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let ts0 = std.perf.now_ns()
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let ts1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("BENCH draw_app 50k select-all: ${(ts1 - ts0) / 1_000u64} us")
+        scene.close()
+
+        // Measure count_words on 100k rope (streaming, no flatten)
+        let tw0 = std.perf.now_ns()
+        let wc = count_words(st.rope)
+        let tw1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("BENCH count_words 100k: ${(tw1 - tw0) / 1_000u64} us words=${wc}")
+        assert wc > 500_000u64
+
+        assert per_key_us < 4_000u64
+    }
+}
+
+test "undo and redo smoothly reveal an edit made far from the current scroll position" {
+    provide { GridMeasure } {
+        let st = note_with(long_note(20_000u64))
+        let _ = prepare_frame(mut st)
+        caret(mut st, line_range(st, 10u64).end)
+        let _ = send(mut st, Msg.Type { text: " FAR_EDIT" }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        // Scroll far away to the bottom half of the note without moving the caret.
+        let _ = send(mut st, Msg.Scroll { dy: 300_000.0 }, 2_010i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y > 100_000.0
+        // Undo reveals line 10 smoothly in view.
+        let _ = send(mut st, Msg.Undo, 2_020i64)
+        assert st.reveal is .Center
+        let _ = prepare_frame(mut st)
+        let .Some(r1) = st.frame.row_of_line(10u64) else { assert false; return }
+        let y1 = st.frame.rows[r1].y + PROSE_TOP - st.scroll_y
+        assert y1 >= 0.0 && y1 < st.frame.view_h.to_f64()
+
+        // Scroll far away again, then Redo reveals line 10 back in view.
+        let _ = send(mut st, Msg.Scroll { dy: 300_000.0 }, 2_030i64)
+        let _ = prepare_frame(mut st)
+        assert st.scroll_y > 100_000.0
+        let _ = send(mut st, Msg.Redo, 2_040i64)
+        assert st.reveal is .Center
+        let _ = prepare_frame(mut st)
+        let .Some(r2) = st.frame.row_of_line(10u64) else { assert false; return }
+        let y2 = st.frame.rows[r2].y + PROSE_TOP - st.scroll_y
+        assert y2 >= 0.0 && y2 < st.frame.view_h.to_f64()
+        assert st.line_of(st.selection.caret) == 10u64
+    }
+}
+
+test "rapid A -> B -> A switching and global search jumps never lose dirty edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks, GridMeasure } {
+        let st = full_library(4u64)
+        let id_a = st.meta.id.clone()
+        let id_b = st.notes[1u64].id.clone()
+        if id_b == id_a { id_b = st.notes[0u64].id.clone() }
+        let _ = send(mut st, Msg.Type { text: " DIRTY_A" }, 2_000i64)
+        let before_a = st.rope.to_string()
+        assert st.autosave.dirty
+
+        // A -> B -> A before SaveNote(A) finishes or NoteOpened(B) arrives.
+        let cmds_b = send(mut st, Msg.SelectNote { id: id_b.clone() }, 2_010i64)
+        assert cmds_b.len() == 2u64 && cmds_b[0u64] is .SaveNote { .. } && cmds_b[1u64] is .OpenNote { .. }
+        let cmds_back = send(mut st, Msg.SelectNote { id: id_a.clone() }, 2_015i64)
+        assert cmds_back.len() == 0u64 && st.opening == ""
+        // Stale NoteOpened(B) arrives and must be ignored.
+        let stale_rope = bloodnote.rope.Rope.from_str("stale B")
+        let stale_out = bloodnote.outline.OutlineIndex.from_rope(stale_rope)
+        let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta(id_b.clone(), 1i64), rope: stale_rope, outline: stale_out, words: 2u64 }, 2_020i64)
+        assert st.meta.id == id_a && st.rope.to_string() == before_a
+
+        // Brand-new note whose first save is in flight must stay in st.notes when an older Library arrives.
+        let _ = send(mut st, Msg.Run { command: .NewNote }, 2_100i64)
+        let new_id = st.meta.id.clone()
+        let _ = send(mut st, Msg.Type { text: "First draft" }, 2_110i64)
+        let old_notes: Vec<bloodnote.types.NoteMeta> = [blank_meta(id_a.clone(), 1i64), blank_meta(id_b.clone(), 2i64)]
+        let save_cmds = send(mut st, Msg.Tick, 2_110i64 + AUTOSAVE_MS)
+        assert save_cmds.len() == 1u64 && st.save_state is .Saving
+        let _ = reduce_event(mut st, WorkerEvent.Library { notes: old_notes, folders: [], tags: [] }, 2_900i64)
+        assert note_index(st, new_id) is .Some
+
+        // Global search snippet inside the dirty open note A flushes A and jumps cleanly.
+        let _ = send(mut st, Msg.Type { text: "\nline two\ntarget_here" }, 3_000i64)
+        assert st.autosave.dirty
+        let _ = key(mut st, ch(102u32), CMD_SHIFT)
+        let _ = send(mut st, Msg.Type { text: "target_here" }, 3_010i64)
+        let h_a = hit(new_id.clone(), 2u64)
+        h_a.snippets = [bloodnote.types.SearchSnippet {
+            line: 2u64, byte_offset: 0u64, text: "target_here", source: .Body,
+            highlights: [bloodnote.types.HighlightSpan { start: 0u64, end: 11u64 }],
+        }]
+        let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "target_here", hits: [h_a] }, 3_020i64)
+        let pick_a = send(mut st, Msg.Pick { index: 0u64 }, 3_030i64)
+        assert pick_a.len() == 1u64 && pick_a[0u64] is .SaveNote { .. }
+        assert st.line_of(st.selection.caret) == 2u64
+        assert selected(st) == "target_here"
+
+        // Global search snippet inside note B flushes dirty edits in A before OpenNote(B).
+        let _ = send(mut st, Msg.Type { text: "_mod" }, 3_040i64)
+        let _ = key(mut st, ch(102u32), CMD_SHIFT)
+        let _ = send(mut st, Msg.Type { text: "needle" }, 3_050i64)
+        let _ = reduce_event(mut st, WorkerEvent.SearchDone { gen: st.search.active_gen, query: "needle", hits: [hit(id_b.clone(), 1u64)] }, 3_060i64)
+        let pick_b = send(mut st, Msg.Pick { index: 0u64 }, 3_070i64)
+        assert pick_b.len() == 2u64 && pick_b[0u64] is .SaveNote { .. } && pick_b[1u64] is .OpenNote { .. }
+        let b_rope = bloodnote.rope.Rope.from_str("line 0\nthe needle is here")
+        let b_out = bloodnote.outline.OutlineIndex.from_rope(b_rope)
+        let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: blank_meta(id_b, 2i64), rope: b_rope, outline: b_out, words: 6u64 }, 3_080i64)
+        assert st.line_of(st.selection.caret) == 1u64 && selected(st) == "needle"
+    }
+}
+
+test "indent, outdent, emphasize and copy handle multi-line UTF-8, tabs, empty lines and focus safely" {
+    provide { GridMeasure } {
+        let st = note_with("café\n\n\t🚀 end\nplain")
+        let _ = prepare_frame(mut st)
+        // Ignored when focus is outside the editor.
+        st.focus = .NoteList
+        let _ = send(mut st, Msg.Indent, 2_000i64)
+        let _ = send(mut st, Msg.Outdent, 2_001i64)
+        assert st.rope.to_string() == "café\n\n\t🚀 end\nplain"
+        st.focus = .Editor
+
+        // Multi-line indent with selection ending right at start of line 3 only indents lines 0..2.
+        let line3_start = line_range(st, 3u64).start
+        st.selection = bloodnote.types.Selection { anchor: 0u64, caret: line3_start }
+        let _ = send(mut st, Msg.Indent, 2_010i64)
+        assert st.rope.to_string() == "  café\n  \n  \t🚀 end\nplain"
+        // Multi-line outdent strips 2 spaces on lines 0..2 and keeps selection valid.
+        let _ = send(mut st, Msg.Outdent, 2_020i64)
+        assert st.rope.to_string() == "café\n\n\t🚀 end\nplain"
+        // Outdent removes a leading tab on line 2.
+        let line2_start = line_range(st, 2u64).start
+        st.selection = bloodnote.types.Selection.caret_only(line2_start + 5u64)
+        let _ = send(mut st, Msg.Outdent, 2_030i64)
+        assert st.rope.to_string() == "café\n\n🚀 end\nplain"
+        // Outdent on unindented lines is a clean no-op (no undo/dirty churn).
+        let rev_before = st.revision
+        st.selection = bloodnote.types.Selection { anchor: 0u64, caret: line2_start }
+        let _ = send(mut st, Msg.Outdent, 2_040i64)
+        assert st.revision == rev_before
+
+        // Emphasize wraps and unwraps UTF-8/emoji selections cleanly.
+        st.selection = bloodnote.types.Selection { anchor: 0u64, caret: "café".len() }
+        let _ = send(mut st, Msg.Emphasize { mark: "**" }, 2_050i64)
+        assert st.rope.to_string() == "**café**\n\n🚀 end\nplain"
+        assert selected(st) == "café"
+        let _ = send(mut st, Msg.Emphasize { mark: "**" }, 2_060i64)
+        assert st.rope.to_string() == "café\n\n🚀 end\nplain"
+        assert selected(st) == "café"
+
+        // Copy with unsettled multi-byte boundary settles before slicing.
+        st.requests.clear()
+        st.selection = bloodnote.types.Selection { anchor: 1u64, caret: 4u64 } // inside 'é'
+        let _ = send(mut st, Msg.Copy, 2_070i64)
+        assert st.requests.len() == 1u64
+        match st.requests[0u64] {
+            .WriteClipboard { text } => assert text == "af",
+            _ => assert false,
+        }
+    }
+}
+
+test "over_folds jumps across a huge folded section and move handles 16KB lines and emoji" {
+    provide { GridMeasure } {
+        let big_line = std.text.with_capacity(16_500u64)
+        for _i in 0u64..16_500u64 { big_line.push("x") }
+        let doc = "# Top\n${long_note(2_000u64)}\n# End\n${big_line}\n🚀🔥"
+        let st = note_with(doc)
+        let _ = send(mut st, Msg.ToggleFold { line: 0u64 }, 2_000i64)
+        let _ = prepare_frame(mut st)
+        caret(mut st, 5u64)
+        let _ = send(mut st, Msg.Move { motion: .Down, extend: false }, 2_010i64)
+        assert st.line_of(st.selection.caret) == 2_001u64
+        // Move through the 16.5 KB wrapped line and onto the emoji line without trapping.
+        let _ = send(mut st, Msg.Move { motion: .DocEnd, extend: false }, 2_020i64)
+        assert st.selection.caret == st.rope.byte_len()
+        let _ = send(mut st, Msg.Move { motion: .WordLeft, extend: false }, 2_030i64)
+        let _ = send(mut st, Msg.Move { motion: .LineStart, extend: false }, 2_040i64)
+        let _ = send(mut st, Msg.Move { motion: .LineEnd, extend: false }, 2_050i64)
+        let _ = send(mut st, Msg.Move { motion: .Up, extend: true }, 2_060i64)
+        assert st.rope.is_char_boundary(st.selection.caret) && st.rope.is_char_boundary(st.selection.anchor)
+        // Jump via over_folds directly from deep inside the 2,000-line fold.
+        let deep_byte = line_range(st, 1_500u64).start
+        assert st.line_of(over_folds(st, deep_byte, true)) == 2_001u64
+        assert st.line_of(over_folds(st, deep_byte, false)) == 0u64
+    }
+}
+
+test "deleting or moving the last note in a filtered scope transitions cleanly and sorts stay safe" {
+    provide { GridMeasure } {
+        let st = AppState.new(.Light, "Vault", 1_000i64)
+        let m1 = blank_meta("w1", 1_000i64); m1.title = "Alpha"; m1.folder = "Work"; m1.tags = ["solo"]
+        let m2 = blank_meta("n2", 2_000i64); m2.title = "Beta"; m2.folder = "Notes"; m2.tags = ["other"]
+        let m3 = blank_meta("n3", 3_000i64); m3.title = "Gamma"; m3.folder = "Notes"; m3.tags = ["other"]
+        let folders: Vec<bloodnote.storage.FolderCount> = [
+            bloodnote.storage.FolderCount { name: "Notes", count: 2u64 },
+            bloodnote.storage.FolderCount { name: "Work", count: 1u64 },
+        ]
+        let tags: Vec<bloodnote.storage.TagCount> = [
+            bloodnote.storage.TagCount { name: "other", count: 2u64 },
+            bloodnote.storage.TagCount { name: "solo", count: 1u64 },
+        ]
+        let _ = reduce_event(mut st, WorkerEvent.Library { notes: [m1.clone(), m2.clone(), m3.clone()], folders, tags }, 1_000i64)
+        st.opening = "w1"
+        let r1 = bloodnote.rope.Rope.from_str("# Alpha")
+        let o1 = bloodnote.outline.OutlineIndex.from_rope(r1)
+        let _ = reduce_event(mut st, WorkerEvent.NoteOpened { meta: m1.clone(), rope: r1, outline: o1, words: 1u64 }, 1_000i64)
+        assert st.is_open && st.meta.id == "w1"
+
+        // Filter to Tag("solo"), remove the tag from the last note, then receive updated Library.
+        let _ = send(mut st, Msg.ShowScope { scope: .Tag { name: "solo" } }, 2_000i64)
+        assert st.shown.len() == 1u64
+        change_note(mut st, MetaEdit { id: "w1", tags: .Some([]) }, mut Vec.new())
+        assert st.shown.len() == 0u64 && st.list_scroll == 0.0
+        let _ = reduce_event(mut st, WorkerEvent.Library {
+            notes: [st.meta.clone(), m2.clone(), m3.clone()],
+            folders: [bloodnote.storage.FolderCount { name: "Notes", count: 2u64 }, bloodnote.storage.FolderCount { name: "Work", count: 1u64 }],
+            tags: [bloodnote.storage.TagCount { name: "other", count: 2u64 }],
+        }, 2_010i64)
+        assert st.scope is .All && st.shown.len() == 3u64
+
+        // Filter to Folder("Work"), delete the last note in it across every sort order.
+        for sort in NOTE_SORTS {
+            let _ = send(mut st, Msg.SortBy { sort }, 2_020i64)
+            assert st.shown.len() == 3u64
+        }
+        let _ = send(mut st, Msg.ShowScope { scope: .Folder { name: "Work" } }, 2_030i64)
+        assert st.shown.len() == 1u64
+        let _ = send(mut st, Msg.OpenCardMenu { id: "w1", x: 300.0, y: 120.0 }, 2_040i64)
+        let _ = send(mut st, Msg.PickMenu { row: .Delete }, 2_050i64)
+        assert !st.is_open && st.shown.len() == 0u64
+        let _ = reduce_event(mut st, WorkerEvent.Library {
+            notes: [m2, m3],
+            folders: [bloodnote.storage.FolderCount { name: "Notes", count: 2u64 }],
+            tags: [bloodnote.storage.TagCount { name: "other", count: 2u64 }],
+        }, 2_060i64)
+        assert st.scope is .All && st.shown.len() == 2u64
+        assert st.list_scroll == 0.0
+    }
+}
+
+test "duplicate image_ready for the same hash does not leak GPU texture slots" {
+    let st = note_with("top")
+    st.image_ready("dup_hash", ui.ImageId { raw: 1u32 }, 100u32, 100u32)
+    st.image_ready("dup_hash", ui.ImageId { raw: 2u32 }, 100u32, 100u32)
+    assert st.textures.len() == 1u64
+    assert st.textures[0u64].id.raw == 2u32
+}

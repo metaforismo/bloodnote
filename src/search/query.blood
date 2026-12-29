@@ -10,6 +10,7 @@ namespace bloodnote.search
 //   - `tag:<name>`
 //   - `folder:<name>`
 //   - `title:<term>` (supports `title:"multi word"`)
+//   - `is:pinned` / `-is:pinned` / `is:unpinned` / `pinned:true` / `pinned:false`
 //   - `updated:>YYYY-MM-DD`, `updated:>=YYYY-MM-DD`, `updated:<YYYY-MM-DD`,
 //     `updated:<=YYYY-MM-DD`, `updated:YYYY-MM-DD`
 //   - Relative dates: `updated:>7d`, `updated:>=24h`, `updated:<30d`,
@@ -78,6 +79,7 @@ pub struct ParsedQuery {
     pub tag_filters: Vec<str>,
     pub title_filters: Vec<str>,
     pub updated_filters: Vec<UpdatedFilter>,
+    pub pinned_filter: Option<bool>,
     pub has_regex: bool,
     pub has_or: bool,
     pub has_negation: bool,
@@ -392,6 +394,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
     let tag_filters: Vec<str> = []
     let title_filters: Vec<str> = []
     let updated_filters: Vec<UpdatedFilter> = []
+    let pinned_filter: Option<bool> = .None
     let has_regex = false
     let has_or = false
     let has_negation = false
@@ -467,6 +470,40 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
                     negated,
                     is_or: is_or_term,
                 })
+                pending_or = false
+                continue
+            }
+        }
+
+        // Check `is:pinned` / `-is:pinned` / `pinned:true` / `pinned:false` before other filters
+        if q_starts_with_ci_at(raw, i, "is:") {
+            let (val, next_i) = read_filter_value(raw, i + 3u64)
+            let clean = std.text.trim(val)
+            if q_eq_ci(clean, "pinned") {
+                pinned_filter = .Some(!negated)
+                i = next_i
+                pending_or = false
+                continue
+            }
+            if q_eq_ci(clean, "unpinned") {
+                pinned_filter = .Some(negated)
+                i = next_i
+                pending_or = false
+                continue
+            }
+        }
+        if q_starts_with_ci_at(raw, i, "pinned:") {
+            let (val, next_i) = read_filter_value(raw, i + 7u64)
+            let clean = std.text.trim(val)
+            if q_eq_ci(clean, "true") || q_eq_ci(clean, "yes") || clean == "1" {
+                pinned_filter = .Some(!negated)
+                i = next_i
+                pending_or = false
+                continue
+            }
+            if q_eq_ci(clean, "false") || q_eq_ci(clean, "no") || clean == "0" {
+                pinned_filter = .Some(negated)
+                i = next_i
                 pending_or = false
                 continue
             }
@@ -560,6 +597,7 @@ pub fn parse_query(raw: str, now_ms: i64) -> ParsedQuery {
         tag_filters,
         title_filters,
         updated_filters,
+        pinned_filter,
         has_regex,
         has_or,
         has_negation,
@@ -573,6 +611,7 @@ pub fn ParsedQuery.is_empty(q: ParsedQuery) -> bool {
         && q.tag_filters.len() == 0u64
         && q.title_filters.len() == 0u64
         && q.updated_filters.len() == 0u64
+        && (q.pinned_filter is .None)
 }
 
 /// Returns `true` when the query has at least one term or `title:` content requirement.

@@ -388,7 +388,7 @@ priv fn atom_recover_single_dir(dir: str, mut events: Vec<RecoveryEvent>) needs 
         } else {
             continue
         }
-        if base_name.len() == 0u64 {
+        if base_name.len() == 0u64 || base_name == "." || base_name == ".." {
             continue
         }
         let base_path: str = std.path.join(dir, base_name)

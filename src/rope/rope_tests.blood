@@ -1489,3 +1489,284 @@ test "rope adversarial 3-level btree seam deletions preserve all invariants" {
     }
     assert verify_matches_oracle(r, oracle)
 }
+
+@overflow(wrap)
+priv fn stress_xorshift64(state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+test "rope 10000-edit btree balance, arena reuse, undo/redo, and oracle stress test" {
+    let initial = build_large_chunk(0u64, 24_000u64)
+    let r = Rope.from_str(initial)
+    let oracle = initial.clone()
+    let h = EditHistory.with_limits(400i64, 256u64, 1_048_576u64)
+    let rng: u64 = 0xD1B5_4A32_D192_ED03u64
+    let cursor: u64 = std.text.floor_char_boundary(oracle, oracle.len() / 2u64)
+    let ts: i64 = 1000i64
+    let edits_done: u64 = 0u64
+
+    // Phase 1 (3,000 edits): continuous typing & occasional backspacing in the middle of the note
+    for i: u64 in 0u64..3_000u64 {
+        rng = stress_xorshift64(rng)
+        ts += if (rng & 7u64) == 0u64 { 600i64 } else { 40i64 }
+        if (i % 5u64) == 4u64 && cursor > 0u64 {
+            let back_raw = if cursor > 6u64 { cursor - (1u64 + (rng % 5u64)) } else { 0u64 }
+            let start = std.text.floor_char_boundary(oracle, back_raw)
+            if cursor > start {
+                let (next_o, want_del) = oracle_delete(oracle, start, cursor)
+                let got_del = Rope.delete(mut r, start, cursor)?
+                assert got_del == want_del
+                h.record_delete(
+                    start,
+                    got_del,
+                    bloodnote.types.Selection.caret_only(cursor),
+                    bloodnote.types.Selection.caret_only(start),
+                    ts,
+                )
+                oracle = next_o
+                cursor = start
+            }
+        } else {
+            let tok = sample_utf8_token(rng % 14u64)
+            if tok.len() > 0u64 {
+                Rope.insert(mut r, cursor, tok)?
+                h.record_insert(
+                    cursor,
+                    tok,
+                    bloodnote.types.Selection.caret_only(cursor),
+                    bloodnote.types.Selection.caret_only(cursor + tok.len()),
+                    ts,
+                )
+                oracle = oracle_insert(oracle, cursor, tok)
+                cursor += tok.len()
+            }
+        }
+        edits_done += 1u64
+        if (i % 100u64) == 99u64 {
+            assert r.check_invariants()
+            assert r.byte_len() == oracle.len()
+            if r.leaf_count() > 1u64 {
+                assert r.leaf_count() <= (r.byte_len() / MIN_LEAF_BYTES) + 1u64
+            }
+        }
+    }
+    assert verify_matches_oracle(r, oracle)
+
+    // Phase 2 (2,500 edits): repeated small deletions at the middle to stress leaf merging & rebalancing
+    for i: u64 in 0u64..2_500u64 {
+        rng = stress_xorshift64(rng)
+        ts += 100i64
+        if oracle.len() < 4_500u64 {
+            let refill = build_large_chunk(rng % 4u64, 6_000u64)
+            let mid = std.text.floor_char_boundary(oracle, oracle.len() / 2u64)
+            Rope.insert(mut r, mid, refill)?
+            h.record_insert(
+                mid,
+                refill,
+                bloodnote.types.Selection.caret_only(mid),
+                bloodnote.types.Selection.caret_only(mid + refill.len()),
+                ts,
+            )
+            oracle = oracle_insert(oracle, mid, refill)
+            cursor = mid + refill.len()
+        } else {
+            let cur_len = oracle.len()
+            let raw_s = (cur_len / 2u64) - (rng % 512u64)
+            let start = std.text.floor_char_boundary(oracle, raw_s)
+            let del_w = 1u64 + (rng % 32u64)
+            let raw_e = if start + del_w < cur_len { start + del_w } else { cur_len }
+            let end = std.text.floor_char_boundary(oracle, raw_e)
+            if end > start {
+                let (next_o, want_del) = oracle_delete(oracle, start, end)
+                let got_del = Rope.delete(mut r, start, end)?
+                assert got_del == want_del
+                h.record_delete(
+                    start,
+                    got_del,
+                    bloodnote.types.Selection { anchor: start, caret: end },
+                    bloodnote.types.Selection.caret_only(start),
+                    ts,
+                )
+                oracle = next_o
+                cursor = start
+            }
+        }
+        edits_done += 1u64
+        if (i % 100u64) == 99u64 {
+            assert r.check_invariants()
+            assert r.byte_len() == oracle.len()
+            if r.leaf_count() > 1u64 {
+                assert r.leaf_count() <= (r.byte_len() / MIN_LEAF_BYTES) + 1u64
+            }
+        }
+    }
+    assert verify_matches_oracle(r, oracle)
+
+    // Phase 3 (2,500 edits): random-position inserts, deletes, replaces, and periodic multi-KB pastes/cuts
+    for i: u64 in 0u64..2_500u64 {
+        rng = stress_xorshift64(rng)
+        let action = rng % 100u64
+        let cur_len = oracle.len()
+        if action < 4u64 && cur_len < 180_000u64 {
+            // Multi-KB paste forcing leaf & internal splits
+            let pos = std.text.floor_char_boundary(oracle, rng % (cur_len + 1u64))
+            let paste = build_large_chunk(rng % 4u64, 4_500u64)
+            Rope.insert(mut r, pos, paste)?
+            oracle = oracle_insert(oracle, pos, paste)
+        } else if action < 8u64 && cur_len > 12_000u64 {
+            // Multi-leaf cut forcing internal underflow handling & seam rebalancing
+            let start = std.text.floor_char_boundary(oracle, rng % (cur_len - 6_000u64))
+            let end = std.text.floor_char_boundary(oracle, start + 2_000u64 + (rng % 4_000u64))
+            if end > start {
+                let (next_o, want_del) = oracle_delete(oracle, start, end)
+                let got_del = Rope.delete(mut r, start, end)?
+                assert got_del == want_del
+                oracle = next_o
+            }
+        } else if action < 52u64 {
+            // Small random UTF-8 insert
+            let pos = std.text.floor_char_boundary(oracle, rng % (cur_len + 1u64))
+            let tok = sample_utf8_token(rng % 14u64)
+            if tok.len() > 0u64 {
+                Rope.insert(mut r, pos, tok)?
+                oracle = oracle_insert(oracle, pos, tok)
+            }
+        } else if action < 85u64 && cur_len > 0u64 {
+            // Small random delete
+            let start = std.text.floor_char_boundary(oracle, rng % cur_len)
+            let span = 1u64 + (rng % 48u64)
+            let raw_e = if start + span <= cur_len { start + span } else { cur_len }
+            let end = std.text.floor_char_boundary(oracle, raw_e)
+            if end > start {
+                let (next_o, want_del) = oracle_delete(oracle, start, end)
+                let got_del = Rope.delete(mut r, start, end)?
+                assert got_del == want_del
+                oracle = next_o
+            }
+        } else if cur_len > 0u64 {
+            // Small random replace across potential char boundaries
+            let start = std.text.floor_char_boundary(oracle, rng % cur_len)
+            let span = rng % 24u64
+            let raw_e = if start + span <= cur_len { start + span } else { cur_len }
+            let end = std.text.floor_char_boundary(oracle, raw_e)
+            let tok = sample_utf8_token(rng % 14u64)
+            let (next_o, want_del) = oracle_replace(oracle, start, end, tok)
+            let got_del = Rope.replace(mut r, start, end, tok)?
+            assert got_del == want_del
+            oracle = next_o
+        }
+        edits_done += 1u64
+        if (i % 100u64) == 99u64 {
+            assert r.check_invariants()
+            assert r.byte_len() == oracle.len()
+            if r.leaf_count() > 1u64 {
+                assert r.leaf_count() <= (r.byte_len() / MIN_LEAF_BYTES) + 1u64
+            }
+        }
+    }
+    assert verify_matches_oracle(r, oracle)
+
+    // Phase 4 (2,000 edits): burst typing + undo/redo cycle across leaf seams
+    let h4 = EditHistory.with_limits(500i64, 2_000u64, 2_097_152u64)
+    let p4_start = oracle.clone()
+    let c4 = std.text.floor_char_boundary(oracle, oracle.len() / 2u64)
+    let ts4: i64 = 10_000i64
+    for i: u64 in 0u64..1_000u64 {
+        rng = stress_xorshift64(rng)
+        ts4 += if (i % 10u64) == 0u64 { 600i64 } else { 50i64 }
+        let tok = sample_utf8_token(rng % 12u64)
+        if tok.len() > 0u64 {
+            Rope.insert(mut r, c4, tok)?
+            h4.record_insert(
+                c4,
+                tok,
+                bloodnote.types.Selection.caret_only(c4),
+                bloodnote.types.Selection.caret_only(c4 + tok.len()),
+                ts4,
+            )
+            oracle = oracle_insert(oracle, c4, tok)
+            c4 += tok.len()
+            edits_done += 1u64
+        }
+    }
+    assert verify_matches_oracle(r, oracle)
+    let after_p4 = oracle.clone()
+    let undo_steps: u64 = 0u64
+    while h4.can_undo() {
+        assert h4.undo(mut r)? is .Some(_)
+        undo_steps += 1u64
+        edits_done += 1u64
+    }
+    assert verify_matches_oracle(r, p4_start)
+    let redo_steps: u64 = 0u64
+    while h4.can_redo() {
+        assert h4.redo(mut r)? is .Some(_)
+        redo_steps += 1u64
+        edits_done += 1u64
+    }
+    assert undo_steps == redo_steps
+    assert verify_matches_oracle(r, after_p4)
+    assert edits_done >= 10_000u64
+
+    // Final tree-height & leaf-density sanity check
+    let lc = r.leaf_count()
+    if lc > 1u64 {
+        assert lc <= (r.byte_len() / MIN_LEAF_BYTES) + 1u64
+        assert r.height() <= 4u64
+    }
+    // Line mapping spot check across whole stressed tree
+    let lines = r.line_count()
+    let step_l = if lines > 20u64 { lines / 20u64 } else { 1u64 }
+    let l: u64 = 0u64
+    while l < lines {
+        let br = r.line_byte_range(l)?
+        assert br == oracle_line_byte_range(oracle, l)
+        assert r.byte_to_line(br.start)? == l
+        assert r.byte_to_line(br.end)? == l
+        assert r.line_text(l)? == oracle_line_text(oracle, l)
+        l += step_l
+    }
+}
+
+test "edit history amortized pruning past 1200 ops and empty edit preserves redo stack" {
+    let r = Rope.new()
+    let h = EditHistory.with_limits(500i64, 100u64, 1024u64 * 1024u64)
+
+    for i: u64 in 0u64..1_200u64 {
+        let ch = if (i % 2u64) == 0u64 { "x" } else { "y" }
+        h.break_coalescing()
+        let off = r.byte_len()
+        Rope.insert(mut r, off, ch)?
+        h.record_insert(
+            off,
+            ch,
+            bloodnote.types.Selection.caret_only(off),
+            bloodnote.types.Selection.caret_only(off + 1u64),
+            (i.to_i64() + 1i64) * 1000i64,
+        )
+    }
+    assert h.undo_len() == 100u64
+    assert h.undo_bytes() == 100u64
+
+    // Undo one op, then verify empty insert and empty delete do NOT clear redo stack
+    assert h.undo(mut r)? is .Some(_)
+    assert h.redo_len() == 1u64
+    h.record_insert(r.byte_len(), "", bloodnote.types.Selection.caret_only(r.byte_len()), bloodnote.types.Selection.caret_only(r.byte_len()), 2_000_000i64)
+    h.record_delete(r.byte_len(), "", bloodnote.types.Selection.caret_only(r.byte_len()), bloodnote.types.Selection.caret_only(r.byte_len()), 2_000_100i64)
+    assert h.redo_len() == 1u64
+
+    // Undo remaining 99 ops -> exactly 100 total bytes removed, leaving 1100 bytes
+    for _k: u64 in 0u64..99u64 {
+        assert h.undo(mut r)? is .Some(_)
+    }
+    assert !h.can_undo()
+    assert h.undo_len() == 0u64
+    assert h.undo_bytes() == 0u64
+    assert h.redo_len() == 100u64
+    assert r.byte_len() == 1_100u64
+    assert r.check_invariants()
+}

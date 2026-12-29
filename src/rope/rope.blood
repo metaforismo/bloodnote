@@ -1806,7 +1806,22 @@ priv fn Rope.check_node(r: Rope, node_id: u32, level: u64, is_root: bool, expect
     }
 }
 
-/// Verifies every structural, UTF-8, metadata, and B-tree balance invariant on `r`.
+priv fn Rope.count_internals_node(r: Rope, node_id: u32, level: u64) -> u64 {
+    if level == 0u64 {
+        return 0u64
+    }
+    let idx = node_id.to_u64()
+    let count = r.internals[idx].child_count
+    loop (i: u64 = 0u64, sum: u64 = 1u64) {
+        if i >= count {
+            break sum
+        }
+        let cid = r.internals[idx].child_ids[i]
+        continue(i + 1u64, sum + r.count_internals_node(cid, level - 1u64))
+    }
+}
+
+/// Verifies every structural, UTF-8, metadata, arena-accounting, and B-tree balance invariant on `r`.
 pub fn Rope.check_invariants(r: Rope) -> bool {
     let multi_leaf = r.root_level > 0u64
     let .Some(root_e) = r.check_node(r.root_id, r.root_level, true, multi_leaf) else {
@@ -1818,6 +1833,37 @@ pub fn Rope.check_invariants(r: Rope) -> bool {
     let actual_leaves = r.count_leaves_node(r.root_id, r.root_level)
     if actual_leaves != r.leaf_count_val {
         return false
+    }
+    let actual_internals = r.count_internals_node(r.root_id, r.root_level)
+    let live_leaves: u64 = 0u64
+    for i in 0u64..r.leaves.len() {
+        if r.leaves[i].alive {
+            live_leaves += 1u64
+        }
+    }
+    if live_leaves != actual_leaves || live_leaves + r.free_leaves.len() != r.leaves.len() {
+        return false
+    }
+    for i in 0u64..r.free_leaves.len() {
+        let fid = r.free_leaves[i].to_u64()
+        if fid >= r.leaves.len() || r.leaves[fid].alive {
+            return false
+        }
+    }
+    let live_internals: u64 = 0u64
+    for i in 0u64..r.internals.len() {
+        if r.internals[i].alive {
+            live_internals += 1u64
+        }
+    }
+    if live_internals != actual_internals || live_internals + r.free_internals.len() != r.internals.len() {
+        return false
+    }
+    for i in 0u64..r.free_internals.len() {
+        let fid = r.free_internals[i].to_u64()
+        if fid >= r.internals.len() || r.internals[fid].alive {
+            return false
+        }
     }
     true
 }

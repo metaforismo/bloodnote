@@ -813,3 +813,175 @@ test "differential: FoldState matches boolean oracle across nested folds and edi
     assert check_fold_invariants(f, r.line_count())
     assert f.active_range_count() == 0u64
 }
+
+// ---------------------------------------------------------------------------
+// Performance & 10 MB / 150k-line equivalence tests
+// ---------------------------------------------------------------------------
+
+priv fn line_by_line_oracle_headings(r: bloodnote.rope.Rope) -> Vec<bloodnote.types.Heading> {
+    let headings: Vec<bloodnote.types.Heading> = Vec.new()
+    let lc = r.line_count()
+    let state = FenceState { active: false, ch: 0u8, len: 0u64, start_line: 0u64 }
+    let fences: Vec<FenceSpan> = Vec.new()
+    for l: u64 in 0u64..lc {
+        let text_res: Result<str, bloodnote.types.NoteError> = try { r.line_text(l)? }
+        let line = match text_res {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let bytes: [u8] = line
+        let n = bytes.len
+        let lead: u64 = 0u64
+        while lead < n && lead < 3u64 && bytes[lead] == 32u8 {
+            lead = lead + 1u64
+        }
+        if lead < n {
+            let b_off_res: Result<u64, bloodnote.types.NoteError> = try { r.line_to_byte(l)? }
+            let b_off = match b_off_res {
+                .Ok(b) => b,
+                .Err(_) => 0u64,
+            }
+            let _ = finalize_captured_line(bytes[lead..n], l, b_off, mut state, mut headings, mut fences, false)
+        }
+    }
+    headings
+}
+
+test "outline chunked scan matches line-by-line oracle across 4KB seams, CRLF, fences, and UTF-8" {
+    let doc = std.text.with_capacity(20_000u64)
+    doc.push("# Alpha ###\r\n")
+    doc.push("   ## Café 🚀\r\n")
+    doc.push("```rust\r\n# hidden inside backticks\r\n~~~\r\n## still hidden\r\n```\r\n")
+    doc.push("````md\n# hidden inside 4 ticks\n```\n````\n")
+    doc.push("~~~info~tilde\n# hidden inside tildes\n~~~\n")
+    doc.push("```inline`tick\n### Visible After Fake Fence\r\n")
+    doc.push("    # Indented 4 spaces ignored\n")
+    // Force headings & fences right across multiple ~3840-byte BULK_LEAF_BYTES boundaries.
+    let target: u64 = 3835u64
+    while doc.len() < target {
+        doc.push("ordinary body line with words and numbers 0123456789\n")
+    }
+    doc.push("### Seam Heading 日本語 🚀 ###\r\n")
+    while doc.len() < 7675u64 {
+        doc.push("more ordinary body content 0123456789abcdef\r\n")
+    }
+    doc.push("   ```python\r\n# Fake Heading Across Seam\n   ```\r\n")
+    doc.push("#### Final CRLF\r\n")
+    doc.push("##### Trailing No Newline")
+
+    let r = bloodnote.rope.Rope.from_str(doc)
+    assert r.leaf_count() >= 2u64
+    let o = OutlineIndex.from_rope(r)
+    let expected = line_by_line_oracle_headings(r)
+    assert o.len() == expected.len()
+    for i: u64 in 0u64..expected.len() {
+        let got = o.headings()[i]
+        let exp = expected[i]
+        assert got.line == exp.line
+        assert got.byte_offset == exp.byte_offset
+        assert got.level == exp.level
+        assert got.title == exp.title
+    }
+}
+
+test "perf: 10MB 150k-line OutlineIndex.from_rope, update_after_edit, and FoldAll" {
+    let lines: u64 = 150_000u64
+    let doc = std.text.with_capacity(lines * 74u64)
+    let expected_headings: u64 = 0u64
+    for i: u64 in 0u64..lines {
+        if (i % 75u64) == 0u64 {
+            let lvl = ((i / 75u64) % 6u64) + 1u64
+            for _k: u64 in 0u64..lvl {
+                doc.push("#")
+            }
+            doc.push(" Section ")
+            std.text.push_u64(mut doc, i / 75u64)
+            doc.push(" — Café 🚀 Notes\r\n")
+            expected_headings = expected_headings + 1u64
+        } else if (i % 75u64) == 10u64 {
+            doc.push("```rust\n")
+        } else if (i % 75u64) == 11u64 {
+            doc.push("# fake heading inside code fence should never appear in outline!\n")
+        } else if (i % 75u64) == 12u64 {
+            doc.push("```\n")
+        } else {
+            doc.push("Ordinary paragraph body line with markdown text, numbers 0123456789.\n")
+        }
+    }
+    let byte_len = doc.len()
+    assert byte_len >= 9_500_000u64
+    let r = bloodnote.rope.Rope.from_str(doc)
+    assert r.line_count() == lines + 1u64
+
+    provide { std.sys.Clock.Live } {
+        // Warm up once, then measure 3 runs.
+        let o = OutlineIndex.from_rope(r)
+        assert o.len() == expected_headings
+
+        let best_ns: u64 = 0xFFFFFFFFFFFFFFFFu64
+        for _run: u64 in 0u64..3u64 {
+            let t0 = std.sys.Clock.now()
+            let ox = OutlineIndex.from_rope(r)
+            let dt = std.sys.Clock.now() - t0
+            assert ox.len() == expected_headings
+            if dt < best_ns {
+                best_ns = dt
+            }
+        }
+
+        // Verify byte_offset exactness for every heading.
+        let off_ok = true
+        for i: u64 in 0u64..o.len() {
+            let h = o.headings()[i]
+            let b_res: Result<u64, bloodnote.types.NoteError> = try { r.line_to_byte(h.line)? }
+            match b_res {
+                .Ok(b) => { if b != h.byte_offset { off_ok = false; break } },
+                .Err(_) => { off_ok = false; break },
+            }
+        }
+        assert off_ok
+
+        // Measure FoldAll over 2,000 headings + 1,000 visible_to_logical/logical_to_visible lookups.
+        let f = FoldState.new()
+        let tf0 = std.sys.Clock.now()
+        if bloodnote.types.HeadingLevel.check(1u8) is .Some(l1) {
+            f.fold_all_at_level(o, l1, r.line_count())
+        } else {
+            assert false
+        }
+        let fold_all_ns = std.sys.Clock.now() - tf0
+        let vis_n = f.visible_line_count(r.line_count())
+        let tl0 = std.sys.Clock.now()
+        let sink: u64 = 0u64
+        for k: u64 in 0u64..1000u64 {
+            let v = (k * 3u64) % vis_n
+            let log = f.visible_to_logical(v, r.line_count())
+            sink = sink + log
+            if f.logical_to_visible(log) is .Some(back) {
+                assert back == v
+            } else {
+                assert false
+            }
+        }
+        let lookup_ns = std.sys.Clock.now() - tl0
+        assert sink > 0u64
+
+        // Measure incremental update_after_edit on a paragraph line in the middle of the 10 MB note.
+        let edit_res: Result<u64, bloodnote.types.NoteError> = try {
+            let br = r.line_byte_range(75_005u64)?
+            let _ = bloodnote.rope.Rope.replace(mut r, br.start, br.end, "Updated ordinary paragraph text right in the middle of 10MB.")?
+            let te0 = std.sys.Clock.now()
+            o.update_after_edit(r, 75_005u64, 75_005u64, 75_005u64)
+            std.sys.Clock.now() - te0
+        }
+        let edit_ns = match edit_res {
+            .Ok(ns) => ns,
+            .Err(_) => { assert false; 0u64 },
+        }
+        assert o.len() == expected_headings
+
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("perf outline_10mb: bytes=${byte_len} lines=${lines} headings=${expected_headings} from_rope_best_us=${best_ns / 1000u64} fold_all_us=${fold_all_ns / 1000u64} fold_1k_lookup_us=${lookup_ns / 1000u64} update_edit_us=${edit_ns / 1000u64}")
+        }
+    }
+}

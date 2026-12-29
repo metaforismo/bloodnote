@@ -831,6 +831,23 @@ priv fn is_ascii_space(b: u8) -> bool {
     b == 32u8 || b == 9u8
 }
 
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn is_escaped_at(bytes: [u8], floor: u64, pos: u64) -> bool {
+    let backslashes: u64 = 0u64
+    let k: u64 = pos
+    while k > floor && bytes[k - 1u64] == 92u8 {
+        backslashes = backslashes + 1u64
+        k = k - 1u64
+    }
+    (backslashes & 1u64) == 1u64
+}
+
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
@@ -841,25 +858,42 @@ priv fn is_word_byte(b: u8) -> bool {
 
 priv fn is_fence_prefix(bytes: [u8]) -> bool {
     let n = bytes.len
+    let end = if n > 0u64 && bytes[n - 1u64] == 13u8 { n - 1u64 } else { n }
     let pos = loop (i: u64 = 0u64) {
-        if i >= n || i >= 3u64 || bytes[i] != 32u8 {
+        if i >= end || i >= 3u64 || bytes[i] != 32u8 {
             break i
         }
         continue(i + 1u64)
     }
-    if pos + 3u64 > n {
+    if pos + 3u64 > end {
         return false
     }
     let ch = bytes[pos]
     if ch != 96u8 && ch != 126u8 {
         return false
     }
-    bytes[pos + 1u64] == ch && bytes[pos + 2u64] == ch
+    let run_end = loop (i: u64 = pos) {
+        if i >= end || bytes[i] != ch {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    if run_end - pos < 3u64 {
+        return false
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if ch == 96u8 {
+        for i: u64 in run_end..end {
+            if bytes[i] == 96u8 {
+                return false
+            }
+        }
+    }
+    true
 }
 
-priv fn is_horizontal_rule(bytes: [u8], start: u64) -> bool {
-    let n = bytes.len
-    if start >= n {
+priv fn is_horizontal_rule(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
         return false
     }
     let marker = bytes[start]
@@ -867,7 +901,7 @@ priv fn is_horizontal_rule(bytes: [u8], start: u64) -> bool {
         return false
     }
     loop (i: u64 = start, count: u64 = 0u64) {
-        if i >= n {
+        if i >= end {
             break count >= 3u64
         }
         let b = bytes[i]
@@ -984,6 +1018,140 @@ priv fn find_repeated_byte_cached(
     }
 }
 
+priv fn find_unescaped_byte_cached(
+    mut cache: NextScanCache,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    needle: u8,
+    escape_floor: u64,
+) -> Option<u64> {
+    if cache.valid && start >= cache.searched_from {
+        if !cache.found {
+            return .None
+        }
+        if cache.pos >= start {
+            return .Some(cache.pos)
+        }
+    }
+    let cur = start
+    while cur < end {
+        match find_byte_bounded(bytes, cur, end, needle) {
+            .Some(p) => {
+                if p > escape_floor && bytes[p - 1u64] == 92u8 && is_escaped_at(bytes, escape_floor, p) {
+                    cur = p + 1u64
+                } else {
+                    cache = NextScanCache { valid: true, searched_from: start, found: true, pos: p }
+                    return .Some(p)
+                }
+            },
+            .None => {
+                break ()
+            },
+        }
+    }
+    cache = NextScanCache { valid: true, searched_from: start, found: false, pos: 0u64 }
+    .None
+}
+
+priv fn find_unescaped_repeated_byte_cached(
+    mut cache: NextScanCache,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    needle: u8,
+    count: u64,
+    escape_floor: u64,
+) -> Option<u64> {
+    if cache.valid && start >= cache.searched_from {
+        if !cache.found {
+            return .None
+        }
+        if cache.pos >= start {
+            return .Some(cache.pos)
+        }
+    }
+    let cur = start
+    while cur < end {
+        match find_repeated_byte_bounded(bytes, cur, end, needle, count) {
+            .Some(p) => {
+                if p > escape_floor && bytes[p - 1u64] == 92u8 && is_escaped_at(bytes, escape_floor, p) {
+                    cur = p + 1u64
+                } else {
+                    cache = NextScanCache { valid: true, searched_from: start, found: true, pos: p }
+                    return .Some(p)
+                }
+            },
+            .None => {
+                break ()
+            },
+        }
+    }
+    cache = NextScanCache { valid: true, searched_from: start, found: false, pos: 0u64 }
+    .None
+}
+
+/// Finds the matching unescaped `)` for a link/image destination starting at `url_start`,
+/// supporting balanced nested parentheses like `[Wiki](https://host/a(b))`.
+/// Uses a shared per-line `paren_budget` to stay strictly `O(n)` on adversarial inputs.
+priv fn find_matching_rparen_cached(
+    mut cache_rparen: NextScanCache,
+    mut paren_budget: u64,
+    bytes: [u8],
+    url_start: u64,
+    end: u64,
+    escape_floor: u64,
+) -> Option<u64> {
+    let first_rp = match find_unescaped_byte_cached(mut cache_rparen, bytes, url_start, end, 41u8, escape_floor) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    // Fast path: no unescaped `(` before the first `)` (vast majority of links).
+    let lp_pos: Option<u64> = .None
+    let s = url_start
+    while s < first_rp {
+        match find_byte_bounded(bytes, s, first_rp, 40u8) {
+            .Some(p) => {
+                if p > escape_floor && bytes[p - 1u64] == 92u8 && is_escaped_at(bytes, escape_floor, p) {
+                    s = p + 1u64
+                } else {
+                    lp_pos = .Some(p)
+                    break ()
+                }
+            },
+            .None => break (),
+        }
+    }
+    let first_lp = match lp_pos {
+        .Some(p) => p,
+        .None => return .Some(first_rp),
+    }
+    // Balanced scan starting at `first_lp` (depth 1 -> 2 on `first_lp`).
+    let depth: u64 = 2u64
+    let i: u64 = first_lp + 1u64
+    while i < end {
+        if paren_budget == 0u64 {
+            return .None
+        }
+        paren_budget = paren_budget - 1u64
+        let b = bytes[i]
+        if b == 92u8 && i + 1u64 < end && is_ascii_punct(bytes[i + 1u64]) {
+            i = i + 2u64
+        } else {
+            if b == 40u8 {
+                depth = depth + 1u64
+            } else if b == 41u8 {
+                depth = depth - 1u64
+                if depth == 0u64 {
+                    return .Some(i)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
 /// Counts leading spaces (up to `max_spaces`).
 priv fn skip_leading_spaces(bytes: [u8], start: u64, max_spaces: u64) -> u64 {
     let n = bytes.len
@@ -1015,6 +1183,7 @@ priv fn style_inline_spans(
     let cache_double_under = new_scan_cache()
     let cache_rbracket = new_scan_cache()
     let cache_rparen = new_scan_cache()
+    let paren_budget: u64 = if end > start { end - start } else { 0u64 }
 
     loop (i: u64 = start, plain_start: u64 = start) {
         if i >= end {
@@ -1023,12 +1192,12 @@ priv fn style_inline_spans(
         }
         let b = bytes[i]
 
-        // Backslash escape for ASCII punctuation.
-        if b == 92u8 && i + 1u64 < end {
+        // Backslash escape for ASCII punctuation only (never step mid-UTF-8).
+        if b == 92u8 && i + 1u64 < end && is_ascii_punct(bytes[i + 1u64]) {
             continue(i + 2u64, plain_start)
         }
 
-        // Inline code: `...`
+        // Inline code: `...` (backslashes are literal inside code spans).
         if b == 96u8 {
             match find_byte_cached(mut cache_tick, bytes, i + 1u64, end, 96u8) {
                 .Some(close) => {
@@ -1050,15 +1219,15 @@ priv fn style_inline_spans(
         // Image tag: ![alt](path)
         if b == 33u8 && i + 1u64 < end && bytes[i + 1u64] == 91u8 {
             let alt_start = i + 2u64
-            match find_byte_cached(mut cache_rbracket, bytes, alt_start, end, 93u8) {
+            match find_unescaped_byte_cached(mut cache_rbracket, bytes, alt_start, end, 93u8, start) {
                 .Some(alt_end) => {
                     if alt_end + 1u64 < end && bytes[alt_end + 1u64] == 40u8 {
                         let path_start = alt_end + 2u64
-                        match find_byte_cached(mut cache_rparen, bytes, path_start, end, 41u8) {
+                        match find_matching_rparen_cached(mut cache_rparen, mut paren_budget, bytes, path_start, end, start) {
                             .Some(path_end) => {
                                 push_run(mut runs, plain_start, i, base_style)
                                 push_run(mut runs, i, path_end + 1u64, RunStyle.ImageTag)
-                                if first_img.is_none() {
+                                if first_img.is_none() && path_end > path_start {
                                     let alt_s = line_text[alt_start..alt_end].clone()
                                     let path_s = line_text[path_start..path_end].clone()
                                     first_img = .Some(InlineImageRef { alt: alt_s, rel_path: path_s })
@@ -1077,11 +1246,11 @@ priv fn style_inline_spans(
         // Link: [label](url)
         if b == 91u8 {
             let label_start = i + 1u64
-            match find_byte_cached(mut cache_rbracket, bytes, label_start, end, 93u8) {
+            match find_unescaped_byte_cached(mut cache_rbracket, bytes, label_start, end, 93u8, start) {
                 .Some(label_end) => {
                     if label_end + 1u64 < end && bytes[label_end + 1u64] == 40u8 {
                         let url_start = label_end + 2u64
-                        match find_byte_cached(mut cache_rparen, bytes, url_start, end, 41u8) {
+                        match find_matching_rparen_cached(mut cache_rparen, mut paren_budget, bytes, url_start, end, start) {
                             .Some(url_end) => {
                                 push_run(mut runs, plain_start, i, base_style)
                                 push_run(mut runs, i, label_start, RunStyle.SyntaxDim)
@@ -1101,7 +1270,7 @@ priv fn style_inline_spans(
         // Asterisk emphasis: ***bold-italic***, **bold**, *italic*
         if b == 42u8 {
             if i + 2u64 < end && bytes[i + 1u64] == 42u8 && bytes[i + 2u64] == 42u8 {
-                match find_repeated_byte_cached(mut cache_triple_star, bytes, i + 3u64, end, 42u8, 3u64) {
+                match find_unescaped_repeated_byte_cached(mut cache_triple_star, bytes, i + 3u64, end, 42u8, 3u64, start) {
                     .Some(close) => {
                         if close > i + 3u64 {
                             push_run(mut runs, plain_start, i, base_style)
@@ -1115,7 +1284,7 @@ priv fn style_inline_spans(
                 }
             }
             if i + 1u64 < end && bytes[i + 1u64] == 42u8 {
-                match find_repeated_byte_cached(mut cache_double_star, bytes, i + 2u64, end, 42u8, 2u64) {
+                match find_unescaped_repeated_byte_cached(mut cache_double_star, bytes, i + 2u64, end, 42u8, 2u64, start) {
                     .Some(close) => {
                         if close > i + 2u64 {
                             push_run(mut runs, plain_start, i, base_style)
@@ -1129,7 +1298,7 @@ priv fn style_inline_spans(
                 }
                 continue(i + 2u64, plain_start)
             }
-            match find_byte_cached(mut cache_star, bytes, i + 1u64, end, 42u8) {
+            match find_unescaped_byte_cached(mut cache_star, bytes, i + 1u64, end, 42u8, start) {
                 .Some(close) => {
                     if close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) {
                         push_run(mut runs, plain_start, i, base_style)
@@ -1151,7 +1320,7 @@ priv fn style_inline_spans(
             let prev_is_word = if i > start { is_word_byte(bytes[i - 1u64]) } else { false }
             if !prev_is_word {
                 if i + 1u64 < end && bytes[i + 1u64] == 95u8 {
-                    match find_repeated_byte_cached(mut cache_double_under, bytes, i + 2u64, end, 95u8, 2u64) {
+                    match find_unescaped_repeated_byte_cached(mut cache_double_under, bytes, i + 2u64, end, 95u8, 2u64, start) {
                         .Some(close) => {
                             if close > i + 2u64 {
                                 push_run(mut runs, plain_start, i, base_style)
@@ -1165,7 +1334,7 @@ priv fn style_inline_spans(
                     }
                     continue(i + 2u64, plain_start)
                 }
-                match find_byte_cached(mut cache_under, bytes, i + 1u64, end, 95u8) {
+                match find_unescaped_byte_cached(mut cache_under, bytes, i + 1u64, end, 95u8, start) {
                     .Some(close) => {
                         let after_is_word = if close + 1u64 < end { is_word_byte(bytes[close + 1u64]) } else { false }
                         if close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) && !after_is_word {
@@ -1198,44 +1367,51 @@ pub fn style_markdown_line(
 ) -> (Vec<StyledRun>, u8, Option<InlineImageRef>) {
     let bytes: [u8] = line_text
     let n = bytes.len
-    let runs: Vec<StyledRun> = Vec.with_capacity(8u64)
     if n == 0u64 {
-        return (runs, 0u8, .None)
+        return (Vec.new(), 0u8, .None)
     }
 
     // Fast-path giant single lines (e.g. minified JSON) in O(1) to prevent frame drops.
     if n > MAX_STYLED_LINE_BYTES {
+        let runs: Vec<StyledRun> = Vec.with_capacity(1u64)
         let style = if in_code_fence { RunStyle.CodeBlock } else { RunStyle.Plain }
         push_run(mut runs, 0u64, n, style)
         return (runs, 0u8, .None)
     }
 
+    // Exclude optional trailing `\r` (CRLF) from block/inline syntax checks while
+    // keeping returned runs covering the full `[0, n)` range.
+    let content_end = if bytes[n - 1u64] == 13u8 { n - 1u64 } else { n }
+
     // Inside or closing/opening a fenced code block.
     if is_fence_prefix(bytes) {
+        let runs: Vec<StyledRun> = Vec.with_capacity(1u64)
         push_run(mut runs, 0u64, n, RunStyle.SyntaxDim)
         return (runs, 0u8, .None)
     }
     if in_code_fence {
+        let runs: Vec<StyledRun> = Vec.with_capacity(1u64)
         push_run(mut runs, 0u64, n, RunStyle.CodeBlock)
         return (runs, 0u8, .None)
     }
 
+    let runs: Vec<StyledRun> = Vec.with_capacity(8u64)
     let lead = skip_leading_spaces(bytes, 0u64, 3u64)
 
-    // ATX heading: `#`..`######` followed by whitespace or end of line.
-    if lead < n && bytes[lead] == 35u8 {
+    // ATX heading: `#`..`######` followed by whitespace or end of line (ignoring `\r`).
+    if lead < content_end && bytes[lead] == 35u8 {
         let hashes_end = loop (i: u64 = lead) {
-            if i >= n || bytes[i] != 35u8 {
+            if i >= content_end || bytes[i] != 35u8 {
                 break i
             }
             continue(i + 1u64)
         }
         let hash_count = hashes_end - lead
         if hash_count >= 1u64 && hash_count <= 6u64 {
-            let valid = hashes_end == n || is_ascii_space(bytes[hashes_end])
+            let valid = hashes_end == content_end || is_ascii_space(bytes[hashes_end])
             if valid {
                 let level = hash_count.to_u8()
-                let content_start = if hashes_end < n && is_ascii_space(bytes[hashes_end]) {
+                let content_start = if hashes_end < content_end && is_ascii_space(bytes[hashes_end]) {
                     hashes_end + 1u64
                 } else {
                     hashes_end
@@ -1245,92 +1421,100 @@ pub fn style_markdown_line(
                     line_text,
                     bytes,
                     content_start,
-                    n,
+                    content_end,
                     RunStyle.Heading { level },
                     mut runs,
                 )
+                let tail_style = if content_start == content_end { RunStyle.SyntaxDim } else { RunStyle.Heading { level } }
+                push_run(mut runs, content_end, n, tail_style)
                 return (runs, level, img)
             }
         }
     }
 
     // Horizontal rule: `---`, `***`, `___`.
-    if is_horizontal_rule(bytes, lead) {
+    if is_horizontal_rule(bytes, lead, content_end) {
         push_run(mut runs, 0u64, n, RunStyle.HorizontalRule)
         return (runs, 0u8, .None)
     }
 
     // Blockquote: `> ...`
-    if lead < n && bytes[lead] == 62u8 {
-        let after_gt = if lead + 1u64 < n && is_ascii_space(bytes[lead + 1u64]) {
+    if lead < content_end && bytes[lead] == 62u8 {
+        let after_gt = if lead + 1u64 < content_end && is_ascii_space(bytes[lead + 1u64]) {
             lead + 2u64
         } else {
             lead + 1u64
         }
         push_run(mut runs, 0u64, after_gt, RunStyle.SyntaxDim)
-        let img = style_inline_spans(line_text, bytes, after_gt, n, RunStyle.Blockquote, mut runs)
+        let img = style_inline_spans(line_text, bytes, after_gt, content_end, RunStyle.Blockquote, mut runs)
+        let tail_style = if after_gt == content_end { RunStyle.SyntaxDim } else { RunStyle.Blockquote }
+        push_run(mut runs, content_end, n, tail_style)
         return (runs, 0u8, img)
     }
 
     // Arbitrary leading indentation for list items / checkboxes.
     let indent_end = loop (i: u64 = 0u64) {
-        if i >= n || !is_ascii_space(bytes[i]) {
+        if i >= content_end || !is_ascii_space(bytes[i]) {
             break i
         }
         continue(i + 1u64)
     }
 
     // Unordered list marker: `- `, `* `, `+ ` (+ optional checkbox `- [ ]` / `- [x]`)
-    if indent_end + 1u64 < n {
+    if indent_end + 1u64 < content_end {
         let m = bytes[indent_end]
         if (m == 45u8 || m == 42u8 || m == 43u8) && is_ascii_space(bytes[indent_end + 1u64]) {
             let after_marker = indent_end + 2u64
             push_run(mut runs, 0u64, indent_end, RunStyle.Plain)
             push_run(mut runs, indent_end, after_marker, RunStyle.ListMarker)
             // Optional checkbox: `[ ]`, `[x]`, `[X]`
-            if after_marker + 2u64 < n
+            if after_marker + 2u64 < content_end
                 && bytes[after_marker] == 91u8
                 && bytes[after_marker + 2u64] == 93u8
             {
                 let mark = bytes[after_marker + 1u64]
                 if mark == 32u8 || mark == 120u8 || mark == 88u8 {
                     let after_cb = after_marker + 3u64
-                    if after_cb == n || is_ascii_space(bytes[after_cb]) {
+                    if after_cb == content_end || is_ascii_space(bytes[after_cb]) {
                         let checked = mark == 120u8 || mark == 88u8
                         push_run(mut runs, after_marker, after_cb, RunStyle.Checkbox { checked })
-                        let rest_start = if after_cb < n { after_cb + 1u64 } else { after_cb }
+                        let rest_start = if after_cb < content_end { after_cb + 1u64 } else { after_cb }
                         push_run(mut runs, after_cb, rest_start, RunStyle.Plain)
-                        let img = style_inline_spans(line_text, bytes, rest_start, n, RunStyle.Plain, mut runs)
+                        let img = style_inline_spans(line_text, bytes, rest_start, content_end, RunStyle.Plain, mut runs)
+                        push_run(mut runs, content_end, n, RunStyle.Plain)
                         return (runs, 0u8, img)
                     }
                 }
             }
-            let img = style_inline_spans(line_text, bytes, after_marker, n, RunStyle.Plain, mut runs)
+            let img = style_inline_spans(line_text, bytes, after_marker, content_end, RunStyle.Plain, mut runs)
+            push_run(mut runs, content_end, n, RunStyle.Plain)
             return (runs, 0u8, img)
         }
     }
 
     // Ordered list marker: `1. ` or `1) `
-    if indent_end < n && is_ascii_digit(bytes[indent_end]) {
+    if indent_end < content_end && is_ascii_digit(bytes[indent_end]) {
         let digits_end = loop (i: u64 = indent_end) {
-            if i >= n || (i - indent_end) >= 9u64 || !is_ascii_digit(bytes[i]) {
+            if i >= content_end || (i - indent_end) >= 9u64 || !is_ascii_digit(bytes[i]) {
                 break i
             }
             continue(i + 1u64)
         }
-        if digits_end > indent_end && digits_end + 1u64 < n {
+        if digits_end > indent_end && digits_end + 1u64 < content_end {
             let delim = bytes[digits_end]
             if (delim == 46u8 || delim == 41u8) && is_ascii_space(bytes[digits_end + 1u64]) {
                 let after_marker = digits_end + 2u64
                 push_run(mut runs, 0u64, indent_end, RunStyle.Plain)
                 push_run(mut runs, indent_end, after_marker, RunStyle.ListMarker)
-                let img = style_inline_spans(line_text, bytes, after_marker, n, RunStyle.Plain, mut runs)
+                let img = style_inline_spans(line_text, bytes, after_marker, content_end, RunStyle.Plain, mut runs)
+                push_run(mut runs, content_end, n, RunStyle.Plain)
                 return (runs, 0u8, img)
             }
         }
     }
 
-    let img = style_inline_spans(line_text, bytes, 0u64, n, RunStyle.Plain, mut runs)
+    let img = style_inline_spans(line_text, bytes, 0u64, content_end, RunStyle.Plain, mut runs)
+    push_run(mut runs, content_end, n, RunStyle.Plain)
     (runs, 0u8, img)
 }
 
@@ -1749,13 +1933,17 @@ pub fn layout_viewport_rows_anchored(
             (br, hl, ir, code_blk)
         }
 
-        let styled_runs = overlay_search_matches_utf8(
-            base_runs.view_of(),
-            text,
-            line_range.start,
-            matches,
-            active_match_byte,
-        )
+        let styled_runs = if matches.len == 0u64 {
+            move base_runs
+        } else {
+            overlay_search_matches_utf8(
+                base_runs.view_of(),
+                text,
+                line_range.start,
+                matches,
+                active_match_byte,
+            )
+        }
 
         let wrap_ranges = wrap_line_utf8(text, cfg.max_cols)
         let seg_count = wrap_ranges.len()
@@ -1931,13 +2119,17 @@ pub fn style_single_viewport_row(
         }
         (br, hl, ir, code_blk)
     }
-    let styled_runs = overlay_search_matches_utf8(
-        base_runs.view_of(),
-        text,
-        line_range.start,
-        matches,
-        active_match_byte,
-    )
+    let styled_runs = if matches.len == 0u64 {
+        move base_runs
+    } else {
+        overlay_search_matches_utf8(
+            base_runs.view_of(),
+            text,
+            line_range.start,
+            matches,
+            active_match_byte,
+        )
+    }
     let segments: Vec<WrappedSegment> = Vec.with_capacity(1u64)
     segments.push(WrappedSegment {
         byte_start: 0u64,

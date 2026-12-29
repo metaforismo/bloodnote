@@ -559,6 +559,7 @@ pub fn extract_title_and_excerpt(body: str, fallback_title: str) -> (str, str) {
 }
 
 priv const FM_PREVIEW_MAX_BYTES: u64 = 2048u64
+priv const FM_MAX_BLOCK_BYTES: u64 = 1_048_576u64
 
 priv struct FmFields {
     priv id: str,
@@ -668,10 +669,15 @@ priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
     }
 
     if fm_start > 0u64 {
+        let scan_limit: u64 = if n - fm_start > FM_MAX_BLOCK_BYTES {
+            fm_start + FM_MAX_BLOCK_BYTES
+        } else {
+            n
+        }
         let pos: u64 = fm_start
-        while pos <= n {
+        while pos <= scan_limit {
             let line_end: u64 = pos
-            while line_end < n && bytes[line_end] != 10u8 && bytes[line_end] != 13u8 {
+            while line_end < scan_limit && bytes[line_end] != 10u8 && bytes[line_end] != 13u8 {
                 line_end = line_end + 1u64
             }
             if fm_line_is_triple_dash_bytes(bytes, pos, line_end) {
@@ -686,10 +692,10 @@ priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
                 }
                 return (true, fm_start, pos, body_start)
             }
-            if line_end >= n {
+            if line_end >= scan_limit {
                 break
             }
-            pos = if bytes[line_end] == 13u8 && line_end + 1u64 < n && bytes[line_end + 1u64] == 10u8 {
+            pos = if bytes[line_end] == 13u8 && line_end + 1u64 < scan_limit && bytes[line_end + 1u64] == 10u8 {
                 line_end + 2u64
             } else {
                 line_end + 1u64

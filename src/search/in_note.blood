@@ -226,6 +226,118 @@ priv fn in_fold_query_bytes(raw: [u8]) -> std.bytes.Bytes {
     out
 }
 
+priv fn in_is_fold_target_byte(b: u8) -> bool {
+    b == 0x61u8
+        || b == 0x63u8
+        || b == 0x65u8
+        || b == 0x69u8
+        || b == 0x6Eu8
+        || b == 0x6Fu8
+        || b == 0x75u8
+        || b == 0x79u8
+        || b == 0x27u8
+        || b == 0x22u8
+        || b == 0x2Du8
+}
+
+priv fn in_has_fold_target_byte(bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n = bytes.len
+    while i < n {
+        if in_is_fold_target_byte(bytes[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Picks the best maximal non-foldable ASCII substring inside `folded`.
+/// Prefers the longest run; on ties prefers a non-space start, then earliest offset.
+priv fn in_pick_folded_anchor(folded: [u8]) -> (u64, u64) {
+    let n = folded.len
+    let best_off: u64 = 0u64
+    let best_len: u64 = 0u64
+    let best_is_space = true
+    let i: u64 = 0u64
+    while i < n {
+        if in_is_fold_target_byte(folded[i]) {
+            i += 1u64
+            continue
+        }
+        let s = i
+        while i < n && !in_is_fold_target_byte(folded[i]) {
+            i += 1u64
+        }
+        let rlen = i - s
+        let starts_space = folded[s] == 0x20u8
+        let better = if rlen > best_len {
+            true
+        } else if rlen == best_len && best_len > 0u64 {
+            if starts_space != best_is_space {
+                !starts_space
+            } else {
+                s < best_off
+            }
+        } else {
+            false
+        }
+        if better {
+            best_off = s
+            best_len = rlen
+            best_is_space = starts_space
+        }
+    }
+    (best_off, best_len)
+}
+
+priv fn in_step_back_chars(bytes: [u8], pos: u64, count: u64) -> Option<u64> {
+    let cur = pos
+    let rem = count
+    while rem > 0u64 {
+        if cur == 0u64 {
+            return .None
+        }
+        cur -= 1u64
+        while cur > 0u64 && in_is_utf8_cont(bytes[cur]) {
+            cur -= 1u64
+        }
+        rem -= 1u64
+    }
+    .Some(cur)
+}
+
+/// Zero-allocation smart-folded match verification starting at `start` in `src`.
+/// Precondition: `folded` is pure ASCII (each byte maps 1-to-1 to a single UTF-8 codepoint).
+priv fn in_fold_match_at(src: [u8], start: u64, folded: [u8]) -> Option<u64> {
+    let slen = src.len
+    let flen = folded.len
+    let sp = start
+    let fp: u64 = 0u64
+    while fp < flen {
+        if sp >= slen {
+            return .None
+        }
+        let (fb, w, ok) = in_fold_char_ascii(src, sp)
+        if !ok || w == 0u64 || fb != folded[fp] {
+            return .None
+        }
+        sp += w
+        fp += 1u64
+    }
+    .Some(sp)
+}
+
+priv fn in_bytes_subslice_str(bytes: [u8], off: u64, len: u64) -> str {
+    if len == 0u64 || off >= bytes.len || off + len > bytes.len {
+        return ""
+    }
+    match (try std.text.from_utf8_slice(bytes[off..(off + len)])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
 priv fn in_fold_with_offsets(
     src: [u8],
     mut out_bytes: std.bytes.Bytes,
@@ -493,10 +605,24 @@ priv fn in_search_folded_chunks(
     let lp = regex.fast_lit_pair_new(folded_query)
     let ip = regex.fast_icase_pair_new(folded_query)
 
+    let folded_bytes: [u8] = folded_query
+    let all_non_foldable = folded_len > 0u64 && !in_has_fold_target_byte(folded_bytes)
+    let (anchor_off, anchor_len) = if !all_non_foldable {
+        in_pick_folded_anchor(folded_bytes)
+    } else {
+        (0u64, 0u64)
+    }
+    let anchor_str = in_bytes_subslice_str(folded_bytes, anchor_off, anchor_len)
+    let anchor_ip = regex.fast_icase_pair_new(anchor_str)
+    let fq0 = folded_bytes[0u64]
+    let fq0_is_latin = (fq0 == 0x61u8 || fq0 == 0x63u8 || fq0 == 0x65u8 || fq0 == 0x69u8
+        || fq0 == 0x6Eu8 || fq0 == 0x6Fu8 || fq0 == 0x75u8 || fq0 == 0x79u8)
+    let fq0_is_punct = (fq0 == 0x27u8 || fq0 == 0x22u8 || fq0 == 0x2Du8)
+
     let overlap_cap = if folded_len > 1u64 { folded_len - 1u64 } else { 0u64 }
     let tail = std.bytes.Bytes.with_capacity(overlap_cap * 4u64)
     let bridge = std.bytes.Bytes.with_capacity(overlap_cap * 8u64)
-    let fold_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let fold_buf = std.bytes.Bytes.with_capacity(256u64)
     let fold_starts: Vec<u64> = []
     let fold_ends: Vec<u64> = []
     let tail_has_non_ascii = false
@@ -635,8 +761,8 @@ priv fn in_search_folded_chunks(
             0u64
         }
 
-        if !chunk_has_non_ascii {
-            // Pure ASCII chunk: full SIMD fast_icase_find_from path
+        if !chunk_has_non_ascii || all_non_foldable {
+            // Pure ASCII chunk or query with zero foldable bytes: full SIMD fast_icase_find_from path
             if clen >= folded_len && start_rel <= clen - folded_len {
                 let starts = (clen - folded_len) + 1u64
                 let pos = start_rel
@@ -647,7 +773,7 @@ priv fn in_search_folded_chunks(
                     }
                     let global_start = chunk_byte + hit
                     let global_end = global_start + folded_len
-                    if global_end <= total_bytes {
+                    if global_end <= total_bytes && in_is_valid_match_bounds(cbytes, hit, hit + folded_len) {
                         if matches.len() >= max_matches {
                             truncated = true
                             return false
@@ -669,47 +795,113 @@ priv fn in_search_folded_chunks(
                     }
                 }
             }
-        } else {
-            // Non-ASCII chunk: smart-fold Latin accents & curly punctuation with exact offset map
-            in_fold_with_offsets(cbytes, mut fold_buf, mut fold_starts, mut fold_ends)
-            let fb = fold_buf.view_of()
-            if fb.len >= folded_len {
-                let starts = (fb.len - folded_len) + 1u64
-                let pos: u64 = 0u64
-                while pos < starts {
-                    let hit = regex.fast_lit_find_from(fb, pos, starts, folded_query, lp)
+        } else if anchor_len > 0u64 {
+            // Non-ASCII chunk with non-foldable ASCII anchor: zero-alloc SIMD anchor skip
+            if clen >= anchor_len {
+                let starts = (clen - anchor_len) + 1u64
+                let search_from = start_rel + anchor_off
+                while search_from < starts {
+                    let hit = regex.fast_icase_find_from(cbytes, search_from, starts, anchor_str, anchor_ip)
                     if hit >= starts {
                         break
                     }
-                    let orig_s = fold_starts[hit]
-                    let orig_e = fold_ends[hit + folded_len - 1u64]
-                    let global_start = chunk_byte + orig_s
-                    let global_end = chunk_byte + orig_e
-                    if global_start < skip_until_global {
-                        pos = hit + 1u64
-                        continue
-                    }
-                    if global_end <= total_bytes && in_is_valid_match_bounds(cbytes, orig_s, orig_e) {
-                        if matches.len() >= max_matches {
-                            truncated = true
-                            return false
-                        }
-                        let (nl_l, nl_s) = in_advance_lines(cbytes, chunk_byte, scan_nl_from, orig_s, cur_line, cur_line_start)
-                        cur_line = nl_l
-                        cur_line_start = nl_s
-                        scan_nl_from = orig_s
-                        matches.push(bloodnote.types.InNoteMatch {
-                            byte_start: global_start,
-                            byte_end: global_end,
-                            line: cur_line,
-                            col: if global_start >= cur_line_start { global_start - cur_line_start } else { 0u64 },
-                        })
-                        skip_until_global = global_end
-                        pos = hit + folded_len
+                    let cand_opt: Option<u64> = if anchor_off == 0u64 {
+                        .Some(hit)
                     } else {
-                        pos = hit + 1u64
+                        in_step_back_chars(cbytes, hit, anchor_off)
+                    }
+                    match cand_opt {
+                        .Some(orig_s) => {
+                            let global_start = chunk_byte + orig_s
+                            if global_start < skip_until_global {
+                                search_from = hit + 1u64
+                                continue
+                            }
+                            match in_fold_match_at(cbytes, orig_s, folded_bytes) {
+                                .Some(orig_e) => {
+                                    let global_end = chunk_byte + orig_e
+                                    if global_end <= total_bytes && in_is_valid_match_bounds(cbytes, orig_s, orig_e) {
+                                        if matches.len() >= max_matches {
+                                            truncated = true
+                                            return false
+                                        }
+                                        let (nl_l, nl_s) = in_advance_lines(cbytes, chunk_byte, scan_nl_from, orig_s, cur_line, cur_line_start)
+                                        cur_line = nl_l
+                                        cur_line_start = nl_s
+                                        scan_nl_from = orig_s
+                                        matches.push(bloodnote.types.InNoteMatch {
+                                            byte_start: global_start,
+                                            byte_end: global_end,
+                                            line: cur_line,
+                                            col: if global_start >= cur_line_start { global_start - cur_line_start } else { 0u64 },
+                                        })
+                                        skip_until_global = global_end
+                                        search_from = orig_e + anchor_off
+                                    } else {
+                                        search_from = hit + 1u64
+                                    }
+                                }
+                                .None => {
+                                    search_from = hit + 1u64
+                                }
+                            }
+                        }
+                        .None => {
+                            search_from = hit + 1u64
+                        }
                     }
                 }
+            }
+        } else {
+            // Non-ASCII chunk where every byte of query is foldable: zero-alloc direct fold scan
+            let pos = start_rel
+            while pos < clen && in_is_utf8_cont(cbytes[pos]) {
+                pos += 1u64
+            }
+            while pos < clen {
+                let b = cbytes[pos]
+                let w: u64 = 1u64
+                let may_hit = false
+                if b < 0x80u8 {
+                    may_hit = std.text.ascii_lower(b) == fq0
+                } else if b == 0xC3u8 && pos + 1u64 < clen {
+                    w = 2u64
+                    may_hit = fq0_is_latin
+                } else if b == 0xE2u8 && pos + 2u64 < clen && cbytes[pos + 1u64] == 0x80u8 {
+                    w = 3u64
+                    may_hit = fq0_is_punct
+                } else {
+                    w = in_utf8_char_width(cbytes, pos)
+                    if w == 0u64 {
+                        break
+                    }
+                }
+                if may_hit {
+                    if in_fold_match_at(cbytes, pos, folded_bytes) is .Some(orig_e) {
+                        let global_start = chunk_byte + pos
+                        let global_end = chunk_byte + orig_e
+                        if global_end <= total_bytes && in_is_valid_match_bounds(cbytes, pos, orig_e) {
+                            if matches.len() >= max_matches {
+                                truncated = true
+                                return false
+                            }
+                            let (nl_l, nl_s) = in_advance_lines(cbytes, chunk_byte, scan_nl_from, pos, cur_line, cur_line_start)
+                            cur_line = nl_l
+                            cur_line_start = nl_s
+                            scan_nl_from = pos
+                            matches.push(bloodnote.types.InNoteMatch {
+                                byte_start: global_start,
+                                byte_end: global_end,
+                                line: cur_line,
+                                col: if global_start >= cur_line_start { global_start - cur_line_start } else { 0u64 },
+                            })
+                            skip_until_global = global_end
+                            pos = orig_e
+                            continue
+                        }
+                    }
+                }
+                pos += w
             }
         }
 

@@ -786,10 +786,22 @@ priv fn evict(mut st: AppState, at: u64) -> ui.ImageId {
 }
 
 /// Records an uploaded image. Rows that show it take its real size on the next frame.
+/// Replaces any existing texture entry for `hash` so a duplicate decode never leaks a GPU slot.
 pub fn AppState.image_ready(mut st: AppState, hash: str, id: ui.ImageId, width: u32, height: u32) {
     st.images.insert(hash.clone(), ImageSlot { state: .Ready, id: .Some(id), width, height })
     st.texture_clock += 1u64
-    if !id.is_none() { st.textures.push(Texture { hash: hash.clone(), id, used: st.texture_clock }) }
+    if !id.is_none() {
+        let updated = false
+        for i in 0u64..st.textures.len() {
+            if st.textures[i].hash == hash {
+                st.textures[i].id = id
+                st.textures[i].used = st.texture_clock
+                updated = true
+                break
+            }
+        }
+        if !updated { st.textures.push(Texture { hash: hash.clone(), id, used: st.texture_clock }) }
+    }
     st.image_gen += 1u64
 }
 
@@ -1043,17 +1055,23 @@ priv fn edit(mut st: AppState, a: u64, b: u64, text: str, mut cmds: Vec<WorkerCm
     st.selection = after
     st.is_blank = false
     after_edit(mut st, first, old_last, new_last, mut cmds)
-    shift_matches(mut st, a, b, text.len())
+    shift_matches(mut st, a, b, text.len(), old_last, new_last)
     true
 }
 
 /// Brings everything derived from the text up to date after lines `[first, old_last]` became
 /// `[first, new_last]`.
 priv fn after_edit(mut st: AppState, first: u64, old_last: u64, new_last: u64, mut cmds: Vec<WorkerCmd>) {
+    st.outline.update_after_edit(st.rope, first, old_last, new_last)
+    finish_edit(mut st, first, old_last, new_last, mut cmds)
+}
+
+/// Updates folds, heights, list stats, autosave, caret marks and find after `st.outline` matches
+/// `st.rope`. Separated from `after_edit` so `undo` never scans the outline twice.
+priv fn finish_edit(mut st: AppState, first: u64, old_last: u64, new_last: u64, mut cmds: Vec<WorkerCmd>) {
     let total = st.rope.line_count()
     let hidden = st.folds.total_hidden_lines()
     let row = st.folds.logical_to_visible(first)
-    st.outline.update_after_edit(st.rope, first, old_last, new_last)
     let delta = new_last.to_i64() - old_last.to_i64()
     if st.folds.active_range_count() > 0u64 || hidden > 0u64 {
         st.folds.adjust_after_edit(st.outline, first, delta, total)
@@ -1063,11 +1081,15 @@ priv fn after_edit(mut st: AppState, first: u64, old_last: u64, new_last: u64, m
     }
     if hidden == 0u64 && st.folds.total_hidden_lines() == 0u64 && row is .Some(r) { st.heights.apply_line_delta(r, delta) }
     if st.heights.row_count() != st.folds.visible_line_count(total) { st.heights_stale = true }
-    if first < 24u64 { refresh_title(mut st) }
     st.meta.byte_len = st.rope.byte_len()
     st.meta.line_count = total
     st.meta.updated_at = st.now_ms
-    sync_list_entry(mut st)
+    if first < 24u64 {
+        refresh_title(mut st)
+        sync_list_entry(mut st)
+    } else {
+        sync_list_stats(mut st)
+    }
     st.revision += 1u64
     st.autosave.mark_dirty(st.now_ms)
     st.save_state = st.autosave.save_state()
@@ -1088,6 +1110,18 @@ priv fn refresh_title(mut st: AppState) {
     st.meta.excerpt = excerpt
 }
 
+/// Zero-allocation list update for keystrokes below the title/excerpt region.
+priv fn sync_list_stats(mut st: AppState) {
+    for i in 0u64..st.notes.len() {
+        if st.notes[i].id == st.meta.id {
+            st.notes[i].byte_len = st.meta.byte_len
+            st.notes[i].line_count = st.meta.line_count
+            st.notes[i].updated_at = st.meta.updated_at
+            break
+        }
+    }
+}
+
 priv fn sync_list_entry(mut st: AppState) {
     for i in 0u64..st.notes.len() {
         if st.notes[i].id == st.meta.id { st.notes[i] = st.meta.clone(); break }
@@ -1095,10 +1129,13 @@ priv fn sync_list_entry(mut st: AppState) {
 }
 
 /// Keeps match positions right while the background search catches up.
-priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64) {
+/// Shifts line numbers in O(1) for matches strictly below the edited range so typing with
+/// thousands of matches never runs thousands of rope `byte_to_line` lookups on the main thread.
+priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64, old_last: u64, new_last: u64) {
     if st.matches.len() == 0u64 { return }
     let kept: Vec<bloodnote.types.InNoteMatch> = Vec.with_capacity(st.matches.len())
-    let lines_after = st.line_of(a + added)
+    let delta_lines: i64 = new_last.to_i64() - old_last.to_i64()
+    let gap: u64 = if b >= a { b - a } else { 0u64 }
     // The current match keeps its place in the count when others before it go.
     let current: Option<u64> = .None
     for i in 0u64..st.matches.len() {
@@ -1106,17 +1143,17 @@ priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64) {
         if (m.byte_end <= a || m.byte_start >= b) && st.match_index == .Some(i) { current = .Some(kept.len()) }
         if m.byte_end <= a { kept.push(m) }
         else if m.byte_start >= b && m.byte_end >= m.byte_start && b >= a {
-            let gap = b - a
             let start = m.byte_start - gap + added
             let end_b = m.byte_end - gap + added
-            kept.push(bloodnote.types.InNoteMatch { byte_start: start, byte_end: end_b, line: if m.line > lines_after { m.line } else { lines_after }, col: m.col })
+            let line = if m.line > old_last {
+                let shifted = m.line.to_i64() + delta_lines
+                if shifted >= 0i64 { shifted.to_u64() } else { 0u64 }
+            } else {
+                st.line_of(start)
+            }
+            kept.push(bloodnote.types.InNoteMatch { byte_start: start, byte_end: end_b, line, col: m.col })
         }
     }
-    // Lines only move when the edit crossed a break; recount them from the text.
-    for i in 0u64..std.num.min<u64>(kept.len(), 4096u64) {
-        if kept[i].byte_start >= a { kept[i].line = st.line_of(kept[i].byte_start) }
-    }
-    if kept.len() > 4096u64 { kept.truncate(4096u64) }
     st.match_index = if current is .Some(m) && m < kept.len() { current } else { .None }
     st.matches = kept
     st.match_gen += 1u64
@@ -1149,20 +1186,24 @@ priv fn unwanted(text: str, i: u64) -> u64 {
 
 /// Normalizes pasted line endings, and drops control characters and stray bidi isolates.
 pub fn clean_text(text: str) -> str {
-    let plain = true
-    for i in 0u64..text.len() { if unwanted(text, i) > 0u64 { plain = false; break } }
+    let plain = for i in 0u64..text.len() {
+        if unwanted(text, i) > 0u64 { break false }
+    } else { true }
     if plain { return text.clone() }
     let out = std.text.with_capacity(text.len())
     let from: u64 = 0u64
-    for i in 0u64..text.len() {
+    let i: u64 = 0u64
+    let n_len = text.len()
+    while i < n_len {
         let n = unwanted(text, i)
-        if n == 0u64 { continue }
+        if n == 0u64 { i += 1u64; continue }
         out.push(safe_slice(text, from, i))
-        let lone_return = text.byte(i) == 13u8 && !(i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8)
+        let lone_return = text.byte(i) == 13u8 && !(i + 1u64 < n_len && text.byte(i + 1u64) == 10u8)
         if lone_return || (n == 3u64 && text.byte(i + 1u64) == 0x80u8) { out.push("\n") }
-        from = i + n
+        i += n
+        from = i
     }
-    out.push(safe_slice(text, from, text.len()))
+    out.push(safe_slice(text, from, n_len))
     out
 }
 
@@ -1217,19 +1258,81 @@ pub fn list_lead(line: str) -> str {
     out
 }
 
-/// Tab indents a list item; elsewhere it types two spaces.
+/// Tab indents a list item or multi-line selection; elsewhere it types two spaces.
+/// Shift+Tab removes up to two leading spaces (or one leading tab) across the selected lines.
 priv fn shift_indent(mut st: AppState, out_dent: bool, mut cmds: Vec<WorkerCmd>) {
-    if !st.is_open { return }
+    if !(st.focus is .Editor) || !st.is_open { return }
+    st.settle_selection()
     let sel = st.selection
-    let line = st.line_of(sel.caret)
+    let r = sel.ordered()
+    let first_line = st.line_of(r.start)
+    let orig_last_line = st.line_of(r.end)
+    let last_line = orig_last_line
+    if last_line > first_line && r.end == line_range(st, last_line).start {
+        last_line -= 1u64
+    }
+    if first_line < last_line {
+        let block_start = line_range(st, first_line).start
+        let block_end = line_range(st, last_line).end
+        let block = st.text_in(block_start, block_end)
+        let cap = if out_dent { block.len() } else { block.len() + (last_line - first_line + 1u64) * 2u64 }
+        let out = std.text.with_capacity(cap)
+        let pos: u64 = 0u64
+        let n = block.len()
+        let changed = false
+        let first_delta: i64 = 0i64
+        let last_new_start: u64 = block_start
+        let line_idx = first_line
+        while pos <= n {
+            let nl = pos
+            while nl < n && block.byte(nl) != 10u8 { nl += 1u64 }
+            if line_idx == last_line { last_new_start = block_start + out.len() }
+            if out_dent {
+                let strip: u64 = 0u64
+                if pos < nl && block.byte(pos) == 9u8 { strip = 1u64 }
+                else { while strip < 2u64 && pos + strip < nl && block.byte(pos + strip) == 32u8 { strip += 1u64 } }
+                if strip > 0u64 { changed = true }
+                if line_idx == first_line { first_delta = 0i64 - strip.to_i64() }
+                out.push(safe_slice(block, pos + strip, nl))
+            } else {
+                out.push("  ")
+                out.push(safe_slice(block, pos, nl))
+                changed = true
+                if line_idx == first_line { first_delta = 2i64 }
+            }
+            if nl == n { break }
+            out.push("\n")
+            pos = nl + 1u64
+            line_idx += 1u64
+        }
+        if !changed { return }
+        let total_delta = out.len().to_i64() - block.len().to_i64()
+        if edit(mut st, block_start, block_end, out, mut cmds) {
+            let new_start_i = r.start.to_i64() + first_delta
+            let new_start = if new_start_i < block_start.to_i64() { block_start } else { new_start_i.to_u64() }
+            let new_end_i = r.end.to_i64() + total_delta
+            let min_end = if orig_last_line == last_line { last_new_start } else { new_start }
+            let new_end = if new_end_i < min_end.to_i64() { min_end } else { new_end_i.to_u64() }
+            st.selection = if sel.anchor <= sel.caret {
+                bloodnote.types.Selection { anchor: floor_boundary(st, new_start), caret: floor_boundary(st, new_end) }
+            } else {
+                bloodnote.types.Selection { anchor: floor_boundary(st, new_end), caret: floor_boundary(st, new_start) }
+            }
+        }
+        return
+    }
+    let line = first_line
     let range = line_range(st, line)
     let head = st.text_in(range.start, floor_boundary(st, std.num.min<u64>(range.end, range.start + 64u64)))
     if out_dent {
         let n: u64 = 0u64
-        while n < 2u64 && n < head.len() && head.byte(n) == 32u8 { n += 1u64 }
+        if head.len() > 0u64 && head.byte(0u64) == 9u8 { n = 1u64 }
+        else { while n < 2u64 && n < head.len() && head.byte(n) == 32u8 { n += 1u64 } }
         if n == 0u64 { return }
         if edit(mut st, range.start, range.start + n, "", mut cmds) {
-            st.selection = bloodnote.types.Selection.caret_only(if sel.caret > range.start + n { sel.caret - n } else { range.start })
+            let new_anchor = if sel.anchor > range.start + n { sel.anchor - n } else { range.start }
+            let new_caret = if sel.caret > range.start + n { sel.caret - n } else { range.start }
+            st.selection = bloodnote.types.Selection { anchor: floor_boundary(st, new_anchor), caret: floor_boundary(st, new_caret) }
         }
         return
     }
@@ -1238,7 +1341,6 @@ priv fn shift_indent(mut st: AppState, out_dent: bool, mut cmds: Vec<WorkerCmd>)
         if edit(mut st, range.start, range.start, "  ", mut cmds) { st.selection = bloodnote.types.Selection.caret_only(sel.caret + 2u64) }
         return
     }
-    let r = sel.ordered()
     let _ = edit(mut st, r.start, r.end, "  ", mut cmds)
 }
 
@@ -1269,10 +1371,14 @@ priv fn erase(mut st: AppState, what: Erase, mut cmds: Vec<WorkerCmd>) {
 /// Wraps the selection in `mark`, or unwraps it when it is already wrapped.
 priv fn emphasize(mut st: AppState, mark: str, mut cmds: Vec<WorkerCmd>) {
     if !(st.focus is .Editor) || !st.is_open { return }
+    st.settle_selection()
     let r = st.selection.ordered()
     let text = st.text_in(r.start, r.end)
     let m = mark.len()
-    if r.start >= m && r.end + m <= st.rope.byte_len() && st.text_in(r.start - m, r.start) == mark && st.text_in(r.end, r.end + m) == mark {
+    if r.start >= m && r.end + m <= st.rope.byte_len()
+        && st.rope.is_char_boundary(r.start - m) && st.rope.is_char_boundary(r.end + m)
+        && st.text_in(r.start - m, r.start) == mark && st.text_in(r.end, r.end + m) == mark
+    {
         if edit(mut st, r.start - m, r.end + m, text, mut cmds) {
             st.selection = bloodnote.types.Selection { anchor: r.start - m, caret: r.end - m }
         }
@@ -1303,25 +1409,35 @@ priv fn undo(mut st: AppState, forward: bool, mut cmds: Vec<WorkerCmd>) {
     if !done { return }
     st.focus = .Editor
     st.settle_selection()
-    // Nothing says where the old matches went. The search `after_edit` starts finds them again.
+    // Nothing says where the old matches went. The search `finish_edit` starts finds them again.
     if st.matches.len() > 0u64 {
         st.matches.clear()
         st.match_index = .None
         st.match_gen += 1u64
     }
-    // An undo can touch any lines, so rebuild the line-based indexes.
+    // An undo can touch any lines, so rebuild the line-based indexes once.
     st.outline = bloodnote.outline.OutlineIndex.from_rope(st.rope)
     st.heights_stale = true
     let total = st.rope.line_count()
     let line = st.line_of(st.selection.caret)
     let anchor_line = st.line_of(st.selection.anchor)
     if total != old_lines { st.folds.unfold_all() }
-    after_edit(mut st, line, line, line, mut cmds)
     let _ = st.folds.unfold_containing(st.outline, line, total)
     if anchor_line != line { let _ = st.folds.unfold_containing(st.outline, anchor_line, total) }
+    let on_screen = match st.frame.row_of_line(line) {
+        .Some(r) => {
+            let (lo, hi) = st.frame.on_screen(st.scroll_y)
+            r >= lo && r < hi
+        },
+        .None => false,
+    }
+    finish_edit(mut st, line, line, line, mut cmds)
+    if !on_screen { st.reveal = .Center }
     st.heights_stale = true
-    refresh_title(mut st)
-    sync_list_entry(mut st)
+    if line >= 24u64 {
+        refresh_title(mut st)
+        sync_list_entry(mut st)
+    }
 }
 
 priv fn has(v: Vec<u64>, x: u64) -> bool {
@@ -1330,6 +1446,7 @@ priv fn has(v: Vec<u64>, x: u64) -> bool {
 }
 
 priv fn copy(mut st: AppState, cut: bool, mut cmds: Vec<WorkerCmd>) {
+    if !(st.focus is .OverlayInput) && !(st.focus is .FindInput) && st.is_open { st.settle_selection() }
     let text = match st.focus {
         .OverlayInput => st.input.selected(),
         .FindInput => st.find.selected(),
@@ -1479,15 +1596,37 @@ priv fn move_caret(mut st: AppState, motion: Motion, extend: bool) {
 }
 
 /// The nearest visible position when `byte` is inside a folded section.
+/// Uses the outline index to jump past folded sections in O(fold depth) instead of walking
+/// line-by-line across tens of thousands of hidden lines.
 priv fn over_folds(st: AppState, byte: u64, forward: bool) -> u64 {
     let line = st.line_of(byte)
     if st.folds.logical_to_visible(line) is .Some { return byte }
-    let i = line
     let total = st.rope.line_count()
-    while forward && i < total && st.folds.logical_to_visible(i) is .None { i += 1u64 }
-    if forward && i < total { return line_range(st, i).start }
-    i = line
-    while i > 0u64 && st.folds.logical_to_visible(i) is .None { i -= 1u64 }
+    if forward {
+        let i = line
+        while i < total && st.folds.logical_to_visible(i) is .None {
+            i = match st.outline.active_heading_for_line(i) {
+                .Some(hi) => {
+                    let end = st.outline.section_end_line(hi, total)
+                    if end >= i { end + 1u64 } else { i + 1u64 }
+                },
+                .None => i + 1u64,
+            }
+        }
+        if i < total { return line_range(st, i).start }
+    }
+    let i = line
+    while i > 0u64 && st.folds.logical_to_visible(i) is .None {
+        i = match st.outline.active_heading_for_line(i) {
+            .Some(hi) => {
+                match st.outline.get(hi) {
+                    .Some(h) => if h.line < i { h.line } else { i - 1u64 },
+                    .None => i - 1u64,
+                }
+            },
+            .None => 0u64,
+        }
+    }
     line_range(st, i).end
 }
 
@@ -2554,7 +2693,12 @@ priv fn accept(mut st: AppState, back: bool, mut cmds: Vec<WorkerCmd>) {
             close_overlay(mut st)
             if note_index(st, id) is .None { st.say("That note is no longer in your vault."); return }
             let jump = PendingJump { note_id: id.clone(), line, needle }
-            if st.is_open && st.meta.id == id { st.opening = ""; st.jump = .None; land(mut st, jump) }
+            if st.is_open && st.meta.id == id {
+                flush(mut st, mut cmds)
+                st.opening = ""
+                st.jump = .None
+                land(mut st, jump)
+            }
             else {
                 st.jump = .Some(move jump)
                 open_note(mut st, id, mut cmds)
@@ -2724,6 +2868,20 @@ priv fn jump_to_match(mut st: AppState, index: u64) {
 // Worker events
 // ---------------------------------------------------------------------------
 
+priv fn scope_present(st: AppState) -> bool {
+    match st.scope {
+        .All | .Pinned => true,
+        .Folder { name } => {
+            for i in 0u64..st.folders.len() { if st.folders[i].name == name { return true } }
+            false
+        },
+        .Tag { name } => {
+            for i in 0u64..st.tags.len() { if st.tags[i].name == name { return true } }
+            false
+        },
+    }
+}
+
 /// Applies a background result. Anything stale is dropped here, by generation or note id.
 pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<WorkerCmd> {
     let cmds: Vec<WorkerCmd> = Vec.new()
@@ -2736,12 +2894,18 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             st.tags = move tags
             st.library_ready = true
             if st.is_open {
-                // The open note may be newer than the index, or not in it yet.
+                // The open note may be newer than the index, or not in it yet (including while its
+                // first save is still in flight or waiting for a retry).
                 if note_index(st, st.meta.id) is .Some { sync_list_entry(mut st) }
-                else if st.is_blank || st.autosave.dirty { st.notes.push(st.meta.clone()) }
+                else if st.is_blank || st.autosave.dirty || st.save_state is .Saving || st.save_state is .Error { st.notes.push(st.meta.clone()) }
             }
             replay_edits(mut st)
             refilter(mut st)
+            if st.shown.len() == 0u64 && !(st.is_open && st.is_blank) && !scope_present(st) {
+                st.scope = .All
+                st.list_scroll = 0.0
+                refilter(mut st)
+            }
             // Rows may have moved under a held card, and its note or the menu's may be gone.
             if st.card_drag is .Some(d) && note_index(st, d.note_id) is .None { end_drag(mut st) }
             if st.context_menu is .Some(m) && note_index(st, m.note_id) is .None { close_menus(mut st) }

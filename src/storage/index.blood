@@ -536,11 +536,174 @@ pub fn clear_index() needs { sql.Db } fails { bloodnote.types.NoteError } {
     }
 }
 
-/// Inserts or updates a note in `notes_meta`, `notes_tags`, and `notes_fts` atomically.
-pub fn upsert_note_index(
+priv fn idx_has_non_ascii(bytes: [u8]) -> bool {
+    let n = bytes.len
+    let simd_end = if n >= 8u64 { n - 7u64 } else { 0u64 }
+    let i: u64 = 0u64
+    while i < simd_end {
+        if (std.bytes.load_u64_le(bytes, i) & 0x8080808080808080u64) != 0u64 {
+            return true
+        }
+        i += 8u64
+    }
+    while i < n {
+        if bytes[i] >= 0x80u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn idx_fold_bytes_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    if !idx_has_non_ascii(bytes) {
+        out.push_bytes(bytes)
+        return
+    }
+    let n = bytes.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1u64
+        } else if b == 0xC3u8 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64]
+            let f = idx_fold_latin1(b1)
+            if f != 0u8 {
+                out.push_byte(f)
+            } else {
+                out.push_byte(b)
+                out.push_byte(b1)
+            }
+            i += 2u64
+        } else if i + 1u64 < n && idx_is_combining_mark(b, bytes[i + 1u64]) {
+            i += 2u64
+        } else if b == 0xE2u8 && i + 2u64 < n && bytes[i + 1u64] == 0x80u8 {
+            let b2 = bytes[i + 2u64]
+            if b2 == 0x98u8 || b2 == 0x99u8 {
+                out.push_byte(0x27u8) // '
+                i += 3u64
+            } else if b2 == 0x9Cu8 || b2 == 0x9Du8 {
+                out.push_byte(0x22u8) // "
+                i += 3u64
+            } else if b2 == 0x93u8 || b2 == 0x94u8 {
+                out.push_byte(0x2Du8) // -
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                out.push_byte(0x80u8)
+                out.push_byte(b2)
+                i += 3u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+}
+
+priv fn idx_is_heading_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8
+}
+
+priv fn idx_owned_bytes_slice(bytes: [u8], start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    match (try std.text.from_utf8_slice(bytes[start..end])) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn idx_is_fence_marker_bytes(bytes: [u8], start: u64, end: u64) -> Option<u8> {
+    let a = start
+    let b = end
+    while a < b && idx_is_heading_ws(bytes[a]) { a += 1u64 }
+    while b > a && idx_is_heading_ws(bytes[b - 1u64]) { b -= 1u64 }
+    if b - a < 3u64 { return .None }
+    let ch = bytes[a]
+    if ch != 0x60u8 && ch != 0x7Eu8 { return .None }
+    if bytes[a + 1u64] == ch && bytes[a + 2u64] == ch {
+        .Some(ch)
+    } else {
+        .None
+    }
+}
+
+priv fn idx_extract_atx_heading_bytes(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    let a = start
+    let b = end
+    while a < b && bytes[a] == 0x20u8 && (a - start) < 3u64 {
+        a += 1u64
+    }
+    let hashes: u64 = 0u64
+    while a < b && bytes[a] == 0x23u8 {
+        hashes += 1u64
+        a += 1u64
+    }
+    if hashes < 1u64 || hashes > 6u64 { return .None }
+    if a < b && bytes[a] != 0x20u8 && bytes[a] != 0x09u8 { return .None }
+    while a < b && (bytes[a] == 0x20u8 || bytes[a] == 0x09u8) {
+        a += 1u64
+    }
+    while b > a && idx_is_heading_ws(bytes[b - 1u64]) {
+        b -= 1u64
+    }
+    let close_end = b
+    while close_end > a && bytes[close_end - 1u64] == 0x23u8 {
+        close_end -= 1u64
+    }
+    if close_end < b && (close_end == a || bytes[close_end - 1u64] == 0x20u8 || bytes[close_end - 1u64] == 0x09u8) {
+        b = close_end
+        while b > a && idx_is_heading_ws(bytes[b - 1u64]) {
+            b -= 1u64
+        }
+    }
+    if b <= a { return .None }
+    .Some(idx_owned_bytes_slice(bytes, a, b))
+}
+
+priv struct IdxHeadingScanState {
+    priv in_fence: bool,
+    priv fence_ch: u8,
+    priv skipping_line: bool,
+}
+
+priv fn idx_process_heading_line_bytes(
+    line: [u8],
+    mut state: IdxHeadingScanState,
+    mut out: str,
+) {
+    let n = line.len
+    if n == 0u64 { return }
+    match idx_is_fence_marker_bytes(line, 0u64, n) {
+        .Some(ch) => {
+            if !state.in_fence {
+                state.in_fence = true
+                state.fence_ch = ch
+            } else if ch == state.fence_ch {
+                state.in_fence = false
+                state.fence_ch = 0u8
+            }
+        }
+        .None => {
+            if !state.in_fence {
+                if idx_extract_atx_heading_bytes(line, 0u64, n) is .Some(h) {
+                    if out.len() > 0u64 {
+                        std.text.push(mut out, "\n")
+                    }
+                    std.text.push(mut out, h)
+                }
+            }
+        }
+    }
+}
+
+priv fn idx_write_note_row(
     meta: bloodnote.types.NoteMeta,
-    headings_text: str,
-    body: str,
+    fts_title: str,
+    fts_headings: str,
+    fts_body: str,
 ) needs { sql.Db } fails { bloodnote.types.NoteError } {
     let clean_tags = normalize_tags(meta.tags.view_of())
     let tags_csv = join_tags_csv(clean_tags.view_of())
@@ -554,10 +717,6 @@ pub fn upsert_note_index(
     let line_count_i = u64_to_i64(meta.line_count)
     let excerpt = meta.excerpt
     let path = meta.path
-
-    let fts_title = idx_fold_for_fts(title)
-    let fts_headings = idx_fold_for_fts(headings_text)
-    let fts_body = idx_fold_for_fts(body)
 
     try {
         let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
@@ -585,6 +744,101 @@ pub fn upsert_note_index(
     } catch {
         e => fail sql_err(e),
     }
+}
+
+/// Inserts or updates a note in `notes_meta`, `notes_tags`, and `notes_fts` atomically.
+pub fn upsert_note_index(
+    meta: bloodnote.types.NoteMeta,
+    headings_text: str,
+    body: str,
+) needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let fts_title = idx_fold_for_fts(meta.title)
+    let fts_headings = idx_fold_for_fts(headings_text)
+    let fts_body = idx_fold_for_fts(body)
+    idx_write_note_row(meta, fts_title, fts_headings, fts_body)?
+}
+
+/// Inserts or updates a note directly from a `Rope` in a single streaming pass over
+/// leaf chunks (`rope.for_each_chunk`), extracting ATX headings (skipping fenced code
+/// blocks) and folding body text directly into one pre-sized buffer without ever
+/// flattening the Rope via `to_string()`.
+pub fn upsert_note_index_rope(
+    meta: bloodnote.types.NoteMeta,
+    rope: bloodnote.rope.Rope,
+) needs { sql.Db } fails { bloodnote.types.NoteError } {
+    let folded_body = std.bytes.Bytes.with_capacity(rope.byte_len())
+    let headings_buf = ""
+    let carry = std.bytes.Bytes.new()
+    let state = IdxHeadingScanState {
+        in_fence: false,
+        fence_ch: 0u8,
+        skipping_line: false,
+    }
+
+    rope.for_each_chunk(|_chunk_byte: u64, _chunk_line: u64, chunk: view str| -> bool {
+        let bytes: [u8] = chunk
+        let clen = bytes.len
+        if clen == 0u64 {
+            return true
+        }
+        // Stream-fold chunk directly into the single pre-sized FTS buffer.
+        idx_fold_bytes_into(bytes, mut folded_body)
+
+        // Extract ATX heading text in the same pass, mirroring `extract_headings_text`.
+        let pos: u64 = 0u64
+        while pos < clen {
+            let nl = std.bytes.find_byte(bytes, pos, clen, 10u8)
+            if state.skipping_line {
+                if nl < clen {
+                    state.skipping_line = false
+                    pos = nl + 1u64
+                    continue
+                }
+                break
+            }
+            if carry.len() > 0u64 {
+                if nl >= clen {
+                    carry.push_bytes(bytes[pos..clen])
+                    break
+                }
+                carry.push_bytes(bytes[pos..nl])
+                idx_process_heading_line_bytes(carry.view_of(), mut state, mut headings_buf)
+                carry.clear()
+                pos = nl + 1u64
+                continue
+            }
+            let b = bytes[pos]
+            let may_match: bool = if state.in_fence {
+                b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == state.fence_ch
+            } else {
+                b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x23u8 || b == 0x60u8 || b == 0x7Eu8
+            }
+            if !may_match {
+                if nl >= clen {
+                    state.skipping_line = true
+                    break
+                }
+                pos = nl + 1u64
+                continue
+            }
+            if nl >= clen {
+                carry.push_bytes(bytes[pos..clen])
+                break
+            }
+            idx_process_heading_line_bytes(bytes[pos..nl], mut state, mut headings_buf)
+            pos = nl + 1u64
+        }
+        true
+    })
+
+    if !state.skipping_line && carry.len() > 0u64 {
+        idx_process_heading_line_bytes(carry.view_of(), mut state, mut headings_buf)
+    }
+
+    let fts_title = idx_fold_for_fts(meta.title)
+    let fts_headings = idx_fold_for_fts(headings_buf)
+    let fts_body = folded_body.into_str_lossy()
+    idx_write_note_row(meta, fts_title, fts_headings, fts_body)?
 }
 
 /// One note entry prepared for batched transactional indexing.

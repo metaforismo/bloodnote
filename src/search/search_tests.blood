@@ -1808,3 +1808,342 @@ test "global search: heading hierarchy (H1 > H2 > H3 > body) and implicit tag/fo
     assert ps2 > ps3
     assert ps3 > psb
 }
+
+// ============================================================================
+// 6. Wave 2 Upgrades: Streaming Rope Indexing, is:pinned, 2-Word Typos,
+//    Word-Boundary Snippets & Apple Notes Control-Char Sanitization
+// ============================================================================
+
+test "storage index: upsert_note_index_rope matches upsert_note_index across multi-chunk UTF-8 ropes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        // Construct NFD "cafe\u{0301}" via raw bytes
+        let nfd_buf = std.bytes.Bytes.with_capacity(16u64)
+        nfd_buf.push_str("cafe")
+        nfd_buf.push_byte(0xCCu8)
+        nfd_buf.push_byte(0x81u8)
+        let nfd_cafe = nfd_buf.into_str_lossy()
+
+        // Multi-chunk document (> 12 KB) with fenced code block fake headings,
+        // real ATX headings across chunk seams, Italian accents, curly apostrophes, and NFD.
+        let body = std.text.with_capacity(14_000u64)
+        body.push("# Titolo Città Principale #\n\n")
+        body.push("```markdown\n# Fake Heading Inside Fence\n```\n\n")
+        while body.len() < 3825u64 {
+            body.push("Paragrafo normale di riempimento con testo piano e chiaro.\n")
+        }
+        body.push("## Sezione Perché l’intero ")
+        body.push(nfd_cafe)
+        body.push("\n\n")
+        body.push("~~~txt\n## Another Fake Heading\n~~~\n")
+        while body.len() < 9000u64 {
+            body.push("Ulteriore contenuto sulla strategia globale e sull’algoritmo ricorsivo.\n")
+        }
+        body.push("### Conclusione Finale")
+
+        let rope = bloodnote.rope.Rope.from_str(body)
+        assert rope.leaf_count() >= 3u64
+
+        let meta_ref = bloodnote.types.NoteMeta {
+            id: "n_ref",
+            title: "Università di Roma",
+            folder: "Studio/Storia",
+            tags: ["città", "a,b"],
+            created_at: 100i64,
+            updated_at: 200i64,
+            pinned: true,
+            byte_len: body.len(),
+            line_count: rope.line_count(),
+            excerpt: "Estratto originale.",
+            path: "/vault/notes/n_ref.md",
+        }
+        let meta_rope = bloodnote.types.NoteMeta {
+            id: "n_rope",
+            title: "Università di Roma",
+            folder: "Studio/Storia",
+            tags: ["città", "a,b"],
+            created_at: 100i64,
+            updated_at: 200i64,
+            pinned: true,
+            byte_len: body.len(),
+            line_count: rope.line_count(),
+            excerpt: "Estratto originale.",
+            path: "/vault/notes/n_rope.md",
+        }
+
+        let headings = bloodnote.storage.extract_headings_text(body)
+        bloodnote.storage.upsert_note_index(meta_ref, headings, body)?
+        bloodnote.storage.upsert_note_index_rope(meta_rope, rope)?
+
+        // Verify metadata & tags match identically (and display strings are unmodified)
+        let stored_ref = bloodnote.storage.get_note_meta("n_ref")?
+        let stored_rope = bloodnote.storage.get_note_meta("n_rope")?
+        assert stored_ref is .Some(_) && stored_rope is .Some(_)
+        if (stored_ref is .Some(mr)) && (stored_rope is .Some(mp)) {
+            assert mp.title == mr.title
+            assert mp.folder == mr.folder
+            assert mp.tags == mr.tags
+            assert mp.pinned == mr.pinned
+            assert mp.byte_len == mr.byte_len
+            assert mp.line_count == mr.line_count
+            assert mp.excerpt == mr.excerpt
+        }
+
+        // Every positive FTS query & phrase query must hit BOTH notes,
+        // and fenced fake headings must NOT match either note.
+        let queries: Vec<str> = [
+            "universita",
+            "citta",
+            "perche",
+            "l'intero",
+            "cafe",
+            "strategia globale",
+            "conclusione finale",
+            "titolo citta principale",
+        ]
+        let qi: u64 = 0u64
+        while qi < queries.len() {
+            let ids = bloodnote.storage.fts_candidate_ids(queries[qi], 10u64)?
+            assert ids.len() == 2u64
+            qi += 1u64
+        }
+        assert bloodnote.storage.fts_phrase_candidate_ids("perche l'intero cafe", 10u64)?.len() == 2u64
+
+        // Empty rope indexing & updating existing rowid cleanly
+        let empty_rope = bloodnote.rope.Rope.new()
+        let meta_empty = st_make_meta("n_rope", "Nota Vuota", "Docs", ["vuota"], false, 300i64, "/vault/notes/n_rope.md")
+        bloodnote.storage.upsert_note_index_rope(meta_empty, empty_rope)?
+        assert bloodnote.storage.fts_candidate_ids("universita", 10u64)?.len() == 1u64
+        let updated_opt = bloodnote.storage.get_note_meta("n_rope")?
+        if updated_opt is .Some(um) {
+            assert um.title == "Nota Vuota"
+            assert !um.pinned
+        } else {
+            assert false
+        }
+    }
+}
+
+test "global search: is:pinned and -is:pinned filters (standalone and combined)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let _ = st_seed_note(vault, "p1", "Pinned Roadmap", "Work", ["plan"], true, "Bitcoin strategy and milestones.\n")?
+        let _ = st_seed_note(vault, "p2", "Pinned Reading", "Personal", ["books"], true, "Notes on philosophy.\n")?
+        let _ = st_seed_note(vault, "u1", "Unpinned Bitcoin", "Work", ["plan"], false, "Bitcoin cold storage details.\n")?
+        let _ = st_seed_note(vault, "u2", "Unpinned Journal", "Personal", [], false, "Quiet morning notes.\n")?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // Parser checks
+        let qp = parse_query("is:pinned", now_ms)
+        assert !qp.is_empty()
+        assert !qp.has_content_criteria()
+        assert qp.pinned_filter == .Some(true)
+        assert !qp.has_negation
+
+        let qnp = parse_query("-is:pinned", now_ms)
+        assert !qnp.is_empty()
+        assert qnp.pinned_filter == .Some(false)
+        assert !qnp.has_negation
+
+        assert parse_query("NOT is:pinned", now_ms).pinned_filter == .Some(false)
+        assert parse_query("pinned:true", now_ms).pinned_filter == .Some(true)
+        assert parse_query("pinned:false", now_ms).pinned_filter == .Some(false)
+        assert parse_query("is:unpinned", now_ms).pinned_filter == .Some(false)
+
+        // Standalone is:pinned returns exactly the 2 pinned notes (zero disk reads)
+        let only_pinned = search_global_indexed("is:pinned", now_ms, opts, tok)?
+        assert only_pinned.len() == 2u64
+        assert only_pinned[0u64].note_id == "p1" || only_pinned[0u64].note_id == "p2"
+        assert only_pinned[1u64].note_id == "p1" || only_pinned[1u64].note_id == "p2"
+
+        // Standalone -is:pinned returns exactly the 2 unpinned notes
+        let only_unpinned = search_global_indexed("-is:pinned", now_ms, opts, tok)?
+        assert only_unpinned.len() == 2u64
+        assert only_unpinned[0u64].note_id == "u1" || only_unpinned[0u64].note_id == "u2"
+        assert only_unpinned[1u64].note_id == "u1" || only_unpinned[1u64].note_id == "u2"
+
+        // Combined with word, phrase, folder, and pinned:true / pinned:false
+        let h_pin_btc = search_global_indexed("is:pinned folder:Work \"bitcoin strategy\"", now_ms, opts, tok)?
+        assert h_pin_btc.len() == 1u64
+        assert h_pin_btc[0u64].note_id == "p1"
+
+        let h_unpin_btc = search_global_indexed("-is:pinned bitcoin", now_ms, opts, tok)?
+        assert h_unpin_btc.len() == 1u64
+        assert h_unpin_btc[0u64].note_id == "u1"
+
+        let h_pt = search_global_indexed("pinned:true folder:Personal", now_ms, opts, tok)?
+        assert h_pt.len() == 1u64
+        assert h_pt[0u64].note_id == "p2"
+
+        let h_pf = search_global_indexed("pinned:false folder:Personal", now_ms, opts, tok)?
+        assert h_pf.len() == 1u64
+        assert h_pf[0u64].note_id == "u2"
+
+        // `-is:pinned` must NOT block typo fallback
+        let h_typo_unpin = search_global_indexed("-is:pinned bticoin", now_ms, opts, tok)?
+        assert h_typo_unpin.len() == 1u64
+        assert h_typo_unpin[0u64].note_id == "u1"
+    }
+}
+
+test "global search: 2-word typo tolerance and Italian plural mismatch ranking" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let _ = st_seed_note(
+            vault,
+            "n_both",
+            "Ricerca",
+            "Notes",
+            [],
+            false,
+            "Appunto sullo studio bitcoin con verifica dei dati.\n",
+        )?
+        let _ = st_seed_note(
+            vault,
+            "n_solo",
+            "Studio Solo",
+            "Notes",
+            [],
+            false,
+            "Sessione di studio generale senza altri argomenti.\n",
+        )?
+        let _ = st_seed_note(
+            vault,
+            "n_alg",
+            "Sistemi",
+            "Notes",
+            [],
+            false,
+            "Analisi di un algoritmo bitcoin per consenso.\n",
+        )?
+        let _ = st_seed_note(
+            vault,
+            "n_plural",
+            "Elenco",
+            "Notes",
+            [],
+            false,
+            "Raccolta di note importanti per il progetto finale.\n",
+        )?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // "studio bticoin": note with "studio bitcoin" MUST rank FAR above "Studio Solo"
+        let h_sb = search_global_indexed("studio bticoin", now_ms, opts, tok)?
+        assert h_sb.len() >= 2u64
+        assert h_sb[0u64].note_id == "n_both"
+        assert h_sb[1u64].note_id == "n_solo"
+        assert h_sb[0u64].score - h_sb[1u64].score >= 800i64
+        assert h_sb[0u64].snippets.len() >= 1u64
+        let snip = h_sb[0u64].snippets[0u64]
+        assert snip.text.contains("studio bitcoin")
+        assert snip.highlights.len() >= 2u64
+        let saw_studio = false
+        let saw_bitcoin = false
+        let hi: u64 = 0u64
+        while hi < snip.highlights.len() {
+            let hl = snip.highlights[hi]
+            let part = snip.text[hl.start..hl.end]
+            if part == "studio" { saw_studio = true }
+            if part == "bitcoin" { saw_bitcoin = true }
+            hi += 1u64
+        }
+        assert saw_studio && saw_bitcoin
+
+        // First-word typo: "algortimo bitcoin"
+        let h_ab = search_global_indexed("algortimo bitcoin", now_ms, opts, tok)?
+        assert h_ab.len() >= 1u64
+        assert h_ab[0u64].note_id == "n_alg"
+
+        // Italian plural mismatch on both words: "nota importante" -> "note importanti"
+        let h_pl = search_global_indexed("nota importante", now_ms, opts, tok)?
+        assert h_pl.len() >= 1u64
+        assert h_pl[0u64].note_id == "n_plural"
+    }
+}
+
+test "global search: word-boundary-snapped snippets and Apple Notes control-char sanitization" {
+    let opts = GlobalSearchOptions.default()
+    let now_ms: i64 = 1_700_000_000_000i64
+
+    // Build a > 6 KB single line with regular words around the centered target
+    let word = "architettura "
+    let line = std.text.with_capacity(6800u64)
+    while line.len() < 3200u64 {
+        line.push(word)
+    }
+    line.push("BERSAGLIO_UNICO ")
+    while line.len() < 6500u64 {
+        line.push("implementazione ")
+    }
+    let meta = st_make_meta("n_long", "Long Line", "Docs", [], false, now_ms, "")
+    let hit_opt = search_note_document(parse_query("bersaglio_unico", now_ms), meta, line, opts)?
+    assert hit_opt is .Some(_)
+    if hit_opt is .Some(hit) {
+        assert hit.snippets.len() == 1u64
+        let snip = hit.snippets[0u64]
+        assert snip.text.len() <= 4120u64
+        assert snip.text.contains("BERSAGLIO_UNICO")
+        // Verify start and end are snapped to whole-word boundaries (not "tettura" or "implemen")
+        assert std.text.starts_with(snip.text, "architettura ")
+        assert snip.text[snip.text.len() - 15u64..snip.text.len()] == "implementazione"
+        // Verify exact UTF-8 highlight span
+        assert snip.highlights.len() == 1u64
+        let hl = snip.highlights[0u64]
+        assert snip.text[hl.start..hl.end] == "BERSAGLIO_UNICO"
+    }
+
+    // Apple Notes control sequences: U+2028 (E2 80 A8), U+2068 (E2 81 A8), U+2069 (E2 81 A9), CRLF
+    let ctrl_buf = std.bytes.Bytes.with_capacity(128u64)
+    ctrl_buf.push_str("Prima")
+    ctrl_buf.push_byte(0xE2u8); ctrl_buf.push_byte(0x80u8); ctrl_buf.push_byte(0xA8u8) // U+2028
+    ctrl_buf.push_byte(0xE2u8); ctrl_buf.push_byte(0x81u8); ctrl_buf.push_byte(0xA8u8) // U+2068
+    ctrl_buf.push_str("perché")
+    ctrl_buf.push_byte(0xE2u8); ctrl_buf.push_byte(0x81u8); ctrl_buf.push_byte(0xA9u8) // U+2069
+    ctrl_buf.push_str(" città\r\nSeconda riga\rterza\n")
+    let dirty_body = ctrl_buf.into_str_lossy()
+
+    let dirty_hit = search_note_document(
+        parse_query("perche citta", now_ms),
+        st_make_meta("n_dirty", "Apple Import", "Notes", [], false, now_ms, ""),
+        dirty_body,
+        opts,
+    )?
+    assert dirty_hit is .Some(_)
+    if dirty_hit is .Some(dh) {
+        assert dh.snippets.len() >= 1u64
+        let ds = dh.snippets[0u64]
+        assert !gs_needs_snippet_sanitize(ds.text)
+        assert ds.text.contains("Prima perché città")
+        assert ds.highlights.len() >= 1u64
+        let hl0 = ds.highlights[0u64]
+        assert ds.text[hl0.start..hl0.end] == "perché città"
+    }
+
+    // Typo snippet sanitization accurately remaps highlight offsets across stripped U+2068/U+2069
+    let (tsnip, _hl) = gs_make_typo_snippet(dirty_body, 11u64, 18u64, 0u64)
+    assert !gs_needs_snippet_sanitize(tsnip.text)
+    assert tsnip.highlights.len() == 1u64
+    let thl = tsnip.highlights[0u64]
+    assert tsnip.text[thl.start..thl.end] == "perché"
+}

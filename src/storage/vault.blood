@@ -427,20 +427,52 @@ pub fn save_note_rope(
     out_meta
 }
 
-priv fn vlt_remove_best_effort(path: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
-    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail bloodnote.effects.io_err(e) }
-    if exists {
-        try { std.sys.Fs.remove(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+priv fn vlt_sync_dir_durable(dir: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let target: str = if dir.len() == 0u64 { "." } else { dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))?
+    } catch {
+        e => {
+            let ignore: bool = match e.kind {
+                .Invalid => true,
+                .Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL,
+                _ => false,
+            }
+            if !ignore {
+                fail bloodnote.effects.io_err(e)
+            }
+        },
     }
 }
 
-/// Removes a note's Markdown file and any atomic sidecars (`.tmp`, `.bak`) if present.
+priv fn vlt_remove_best_effort(path: str) -> bool needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    if !exists {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => match e.kind {
+            .NotFound => return false,
+            _ => fail bloodnote.effects.io_err(e),
+        },
+    }
+    true
+}
+
+/// Removes a note's Markdown file and any atomic sidecars (`.tmp`, `.bak`) if present,
+/// tolerating missing sidecars and syncing the `notes/` directory durably when anything is removed.
 pub fn delete_note_file(vault_dir: str, note_id: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
     vlt_validate_note_id(note_id)?
     let path = note_path_for(vault_dir, note_id)
-    vlt_remove_best_effort(path)?
-    vlt_remove_best_effort("$path.tmp")?
-    vlt_remove_best_effort("$path.bak")?
+    let r1 = vlt_remove_best_effort(path)?
+    let r2 = vlt_remove_best_effort("$path.tmp")?
+    let r3 = vlt_remove_best_effort("$path.bak")?
+    if r1 || r2 || r3 {
+        let notes_dir = vlt_join_path(vault_dir, "notes")
+        vlt_sync_dir_durable(notes_dir)?
+    }
 }
 
 priv fn vlt_read_with_backup_recovery(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
@@ -544,7 +576,8 @@ priv fn vlt_sort_strings(mut xs: Vec<str>) {
     }
 }
 
-priv fn vlt_scan_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+priv fn vlt_scan_dir(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    if depth > 32u64 { return }
     let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail bloodnote.effects.io_err(e) }
     if !exists { return }
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail bloodnote.effects.io_err(e) }
@@ -558,7 +591,7 @@ priv fn vlt_scan_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { b
         }
         let full = vlt_join_path(dir, name)
         match entry.kind {
-            .Dir => vlt_scan_dir(full, mut out)?,
+            .Dir => vlt_scan_dir(full, depth + 1u64, mut out)?,
             .File => {
                 if std.text.ends_with(name, ".md") {
                     out.push(full)
@@ -574,14 +607,101 @@ priv fn vlt_scan_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { b
 /// and returns paths sorted lexicographically.
 pub fn scan_vault_markdown_files(vault_dir: str) -> Vec<str> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
     let out: Vec<str> = []
-    vlt_scan_dir(vault_dir, mut out)?
+    vlt_scan_dir(vault_dir, 0u64, mut out)?
     vlt_sort_strings(mut out)
     out
+}
+
+priv fn vlt_safe_id_from_path(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b == 0x2Fu8 || b == 0x5Cu8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end: u64 = n
+    if end - start >= 3u64
+        && path.byte(end - 3u64) == 0x2Eu8
+        && path.byte(end - 2u64) == 0x6Du8
+        && path.byte(end - 1u64) == 0x64u8
+    {
+        end -= 3u64
+    }
+    if end <= start {
+        return "note"
+    }
+    let out = std.text.with_capacity(end - start)
+    let j: u64 = start
+    while j < end {
+        let b = path.byte(j)
+        if b == 0x2Fu8 || b == 0x5Cu8 || b < 0x20u8 || b == 0x7Fu8 {
+            std.text.push_byte(mut out, 0x2Du8)
+            j += 1u64
+        } else if b < 0x80u8 {
+            std.text.push_byte(mut out, b)
+            j += 1u64
+        } else {
+            let s0 = j
+            j += 1u64
+            while j < end && (path.byte(j) & 0xC0u8) == 0x80u8 {
+                j += 1u64
+            }
+            std.text.push(mut out, path[s0..j])
+        }
+    }
+    let trimmed = std.text.trim(out)
+    if trimmed.len() == 0u64 || trimmed == "." || trimmed == ".." {
+        "note"
+    } else {
+        trimmed
+    }
+}
+
+priv fn vlt_rel_path_key(vault_dir: str, path: str) -> str {
+    let vlen = vault_dir.len()
+    if vlen > 0u64 && std.text.starts_with(path, vault_dir) {
+        let rest_start = if path.len() > vlen && path.byte(vlen) == 0x2Fu8 {
+            vlen + 1u64
+        } else {
+            vlen
+        }
+        if rest_start < path.len() {
+            return vlt_owned_slice(path, rest_start, path.len())
+        }
+    }
+    path.clone()
+}
+
+priv fn vlt_pick_unique_id(base: str, rel_key: str, used_ids: Map<str, bool>) -> str {
+    if base.len() > 0u64 && !used_ids.contains_str(base) {
+        return base.clone()
+    }
+    let digest = sha256_hex(rel_key)
+    let short_hash = vlt_owned_slice(digest, 0u64, 8u64)
+    let stem = if base.len() > 0u64 { base.clone() } else { "note" }
+    let hashed = "$stem-$short_hash"
+    if !used_ids.contains_str(hashed) {
+        return hashed
+    }
+    let n: u64 = 2u64
+    loop () {
+        let cand = "$hashed-$n"
+        if !used_ids.contains_str(cand) {
+            return cand
+        }
+        n += 1u64
+    }
 }
 
 /// Rebuilds the entire SQLite/FTS5 index from Markdown files on disk inside a single
 /// atomic transaction. Unreadable or corrupted `.md` files are skipped gracefully so a
 /// single bad file never wipes the index for the rest of the vault.
+/// Duplicate note IDs on disk (e.g., copied `.md` files or matching stems across subfolders)
+/// are deterministically disambiguated while preserving the canonical file's original ID.
 /// Returns the number of indexed notes.
 pub fn rebuild_index_from_disk(vault_dir: str) -> u64 needs { std.sys.Fs, sql.Db } fails { bloodnote.types.NoteError } {
     init_index_schema()?
@@ -600,6 +720,51 @@ pub fn rebuild_index_from_disk(vault_dir: str) -> u64 needs { std.sys.Fs, sql.Db
             .Err(_) => (),
         }
         i += 1u64
+    }
+    // Pass 1a: exact canonical path (`notes/<id>.md`) claims its ID first.
+    let used_ids = Map.new<str, bool>()
+    let claimed: Vec<bool> = Vec.with_capacity(entries.len())
+    for idx in 0u64..entries.len() {
+        let id = entries[idx].meta.id.clone()
+        let path = entries[idx].meta.path.clone()
+        let is_canonical = path == note_path_for(vault_dir, id)
+        if is_canonical && id.len() > 0u64 && !used_ids.contains_str(id) {
+            used_ids.insert(id, true)
+            claimed.push(true)
+        } else {
+            claimed.push(false)
+        }
+    }
+    // Pass 1b: filename stem matches (`<stem>.md` with `id == stem`) claim next.
+    for idx in 0u64..entries.len() {
+        if claimed[idx] {
+            continue
+        }
+        let id = entries[idx].meta.id.clone()
+        let path = entries[idx].meta.path.clone()
+        let stem = vlt_safe_id_from_path(path)
+        if stem == id && id.len() > 0u64 && !used_ids.contains_str(id) {
+            used_ids.insert(id, true)
+            claimed[idx] = true
+        }
+    }
+    // Pass 2: assign unclaimed entries their original ID if free, else a deterministic unique ID
+    // derived from their filename stem and relative-path hash.
+    for idx in 0u64..entries.len() {
+        if claimed[idx] {
+            continue
+        }
+        let orig_id = entries[idx].meta.id.clone()
+        let path = entries[idx].meta.path.clone()
+        let chosen = if orig_id.len() > 0u64 && !used_ids.contains_str(orig_id) {
+            orig_id
+        } else {
+            let stem = vlt_safe_id_from_path(path)
+            let rel_key = vlt_rel_path_key(vault_dir, path)
+            vlt_pick_unique_id(stem, rel_key, used_ids)
+        }
+        used_ids.insert(chosen.clone(), true)
+        entries[idx].meta.id = chosen
     }
     replace_index_batch(entries)?
 }

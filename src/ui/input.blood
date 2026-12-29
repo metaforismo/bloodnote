@@ -79,15 +79,20 @@ pub fn LineInput.selected(f: LineInput) -> str {
 pub fn LineInput.insert(mut f: LineInput, raw: str) {
     let text = clean_text(raw)
     let (a, b) = f.range()
-    let out = safe_slice(f.text, 0u64, a).to_owned()
-    for i in 0u64..text.len() {
-        if text.byte(i) == 10u8 || text.byte(i) == 9u8 { out.push(" ") }
-        else if !is_continuation(text.byte(i)) {
-            let e = i + 1u64
-            while e < text.len() && is_continuation(text.byte(e)) { e += 1u64 }
-            out.push(safe_slice(text, i, e))
+    let extra = if f.text.len() >= (b - a) { f.text.len() - (b - a) + text.len() } else { text.len() }
+    let out = std.text.with_capacity(extra)
+    out.push(safe_slice(f.text, 0u64, a))
+    let from: u64 = 0u64
+    let n = text.len()
+    for i in 0u64..n {
+        let c = text.byte(i)
+        if c == 10u8 || c == 9u8 {
+            if i > from { out.push(safe_slice(text, from, i)) }
+            out.push(" ")
+            from = i + 1u64
         }
     }
+    if n > from { out.push(safe_slice(text, from, n)) }
     let at = out.len()
     out.push(safe_slice(f.text, b, f.text.len()))
     f.text = out

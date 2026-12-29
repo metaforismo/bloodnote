@@ -167,7 +167,10 @@ pub fn EditorFrame.reset(mut f: EditorFrame) {
 
 priv fn EditorFrame.park(mut f: EditorFrame, move row: PlacedRow) {
     if f.held > PARK_WIDTHS { f.parked.clear(); f.held = 0u64 }
-    while f.parked.len() < PARK_SLOTS { f.parked.push(.None) }
+    if f.parked.len() < PARK_SLOTS {
+        f.parked.reserve(PARK_SLOTS - f.parked.len())
+        while f.parked.len() < PARK_SLOTS { f.parked.push(.None) }
+    }
     let i = row.line % PARK_SLOTS
     f.held += row.xs.len()
     let epoch = f.epoch
@@ -435,7 +438,10 @@ priv fn measure_line(host: u64, text: str, runs: [PlacedRun], heading: u8, mono:
 
 priv fn pad_to(mut xs: Vec<f32>, n: u64) {
     let last = xs[xs.len() - 1u64]
-    while xs.len() < n { xs.push(last) }
+    if xs.len() < n {
+        xs.reserve(n - xs.len())
+        while xs.len() < n { xs.push(last) }
+    }
 }
 
 /// A styled line, wrapped to `width` but not yet placed on the page. Its glyph widths come from

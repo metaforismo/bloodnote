@@ -64,8 +64,15 @@ pub fn on_msg(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, now_ms: i64)
 
 priv fn queue(mut app: App, move work: Vec<WorkerCmd>) {
     app.dirty = true
+    if work.len() == 0u64 { return }
+    if app.outbox.len() == 0u64 { app.outbox = move work; return }
+    let rev: Vec<WorkerCmd> = Vec.with_capacity(work.len())
     while work.len() > 0u64 {
-        let c = try { work.remove(0u64)? } catch { _ => return }
+        let c = try { work.pop()? } catch { std.NotFound { .. } => break }
+        rev.push(move c)
+    }
+    while rev.len() > 0u64 {
+        let c = try { rev.pop()? } catch { std.NotFound { .. } => break }
         app.outbox.push(move c)
     }
 }
@@ -167,7 +174,7 @@ priv fn window_loop(
             let work = reduce_msg(mut app.st, Msg.Resize { w: win_w, h: win_h }, now)
             queue(mut app, move work)
         }
-        if app.dirty {
+        if app.dirty && !app.st.quitting {
             let work = prepare_frame(mut app.st)
             queue(mut app, move work)
         }
@@ -176,18 +183,12 @@ priv fn window_loop(
             own.take_waiting(cmds)
             if own.queue.len() == 0u64 && (own.reconcile || (own.unsaved.len() > 0u64 && now >= retry_at)) {
                 let idle_events = own.idle()
-                while idle_events.len() > 0u64 {
-                    let ev = try { idle_events.remove(0u64)? } catch { _ => break }
-                    let _ = events.send(move ev)
-                }
+                forward_events(events, move idle_events)
                 retry_at = now + 2_000i64
             }
             while own.queue.len() > 0u64 {
                 let results = own.serve(slot)
-                while results.len() > 0u64 {
-                    let ev = try { results.remove(0u64)? } catch { _ => break }
-                    let _ = events.send(move ev)
-                }
+                forward_events(events, move results)
             }
         }
         if app.st.quitting { break }
@@ -214,7 +215,7 @@ priv fn window_loop(
         if opts.screenshot is .Some(path) {
             quiet = if got || app.outbox.len() > 0u64 || !app.st.library_ready { 0u64 } else { quiet + 1u64 }
             if quiet > 40u64 && script.len() > 0u64 {
-                let next = try { script.remove(0u64)? } catch { _ => Msg.Tick }
+                let next = try { script.remove(0u64)? } catch { std.NotFound { .. } => Msg.Tick }
                 let work = reduce_msg(mut app.st, move next, app.now_ms())
                 queue(mut app, move work)
                 quiet = 0u64
@@ -291,12 +292,16 @@ priv fn take_events(mut app: App, mut sh: ui.Window, events: std.sync.Channel<Wo
                 any = true
                 // The reducer never sees pixels, only the handle they were uploaded to.
                 if ev is .ImageDecoded { hash, width, height, rgba } {
-                    // The upload reads `width * height` pixels, so there must be that many.
-                    let whole = width > 0u32 && height > 0u32 && rgba.len() == width.to_u64() * height.to_u64() * 4u64
-                    if whole { release_images(mut sh, app.st.texture_room()) }
-                    let id = if whole { sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64()) } else { ui.ImageId.none() }
-                    if id.is_none() { let _ = reduce_event(mut app.st, WorkerEvent.ImageFailed { hash: hash.clone() }, bloodnote.effects.wall_ms()) }
-                    else { app.st.image_ready(hash, id, width, height) }
+                    let already = app.st.images.lookup(hash) is .Some(s) && s.state is .Ready && s.id is .Some
+                    if !already {
+                        // Guard against u64 overflow and verify the upload buffer matches width * height * 4.
+                        let whole = width > 0u32 && height > 0u32 && width <= 16_384u32 && height <= 16_384u32
+                            && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+                        if whole { release_images(mut sh, app.st.texture_room()) }
+                        let id = if whole { sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64()) } else { ui.ImageId.none() }
+                        if id.is_none() { let _ = reduce_event(mut app.st, WorkerEvent.ImageFailed { hash: hash.clone() }, bloodnote.effects.wall_ms()) }
+                        else { app.st.image_ready(hash, id, width, height) }
+                    }
                 }
                 let work = reduce_event(mut app.st, move ev, bloodnote.effects.wall_ms())
                 queue(mut app, move work)
@@ -307,9 +312,28 @@ priv fn take_events(mut app: App, mut sh: ui.Window, events: std.sync.Channel<Wo
     any
 }
 
+priv fn forward_events(events: std.sync.Channel<WorkerEvent>, move batch: Vec<WorkerEvent>) {
+    if batch.len() == 0u64 { return }
+    let rev: Vec<WorkerEvent> = Vec.with_capacity(batch.len())
+    while batch.len() > 0u64 {
+        let ev = try { batch.pop()? } catch { std.NotFound { .. } => break }
+        rev.push(move ev)
+    }
+    while rev.len() > 0u64 {
+        let ev = try { rev.pop()? } catch { std.NotFound { .. } => break }
+        let _ = events.send(move ev)
+    }
+}
+
 priv fn send_work(mut app: App, cmds: std.sync.Channel<WorkerCmd>, slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    if app.outbox.len() == 0u64 { return }
+    let rev: Vec<WorkerCmd> = Vec.with_capacity(app.outbox.len())
     while app.outbox.len() > 0u64 {
-        let c = try { app.outbox.remove(0u64)? } catch { _ => return }
+        let c = try { app.outbox.pop()? } catch { std.NotFound { .. } => break }
+        rev.push(move c)
+    }
+    while rev.len() > 0u64 {
+        let c = try { rev.pop()? } catch { std.NotFound { .. } => break }
         if c is .Search { .. } { cancel_search(slot) }
         let _ = cmds.send(move c)
     }

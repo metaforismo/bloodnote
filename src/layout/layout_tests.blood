@@ -1068,3 +1068,243 @@ test "MAX_STYLED_LINE_BYTES exact boundary, UTF-8 straddle, and many-run wrappin
     }
     assert pos == rich_line.len()
 }
+
+test "perf: 100k-line viewport scroll simulation (100 frames)" {
+    let lines: u64 = 100_000u64
+    let doc = std.text.with_capacity(lines * 56u64)
+    for i: u64 in 0u64..lines {
+        if (i % 100u64) == 0u64 {
+            doc.push("# Heading ")
+            std.text.push_u64(mut doc, i / 100u64)
+            doc.push(" — Café 🚀\n")
+        } else if (i % 50u64) == 0u64 {
+            doc.push("- [x] Task with **bold** and [docs](https://example.com)\n")
+        } else if (i % 25u64) == 0u64 {
+            doc.push("> Quote with *italic* and `inline code` text\n")
+        } else {
+            doc.push("Plain body line ")
+            std.text.push_u64(mut doc, i)
+            doc.push(" with normal markdown words here.\n")
+        }
+    }
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    let actual_lines = rope.line_count()
+    let cache = LineHeightCache.new(actual_lines, 22.0)
+    let empty_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let total_h = cache.total_height()
+    let view_h: f64 = 800.0
+    let frames: u64 = 100u64
+    let stride: f64 = (total_h - view_h) / frames.to_f64()
+
+    provide { std.sys.Clock.Live } {
+        let t0 = std.sys.Clock.now()
+        let rows_styled: u64 = 0u64
+        for frame: u64 in 0u64..frames {
+            let scroll_y = frame.to_f64() * stride
+            let range = compute_viewport_range(cache, scroll_y, view_h, 4u64)
+            let fence = false
+            for vis_row: u64 in range.render_start..range.render_end {
+                let y = cache.y_offset_for_row(vis_row)
+                let (row, next_f) = style_single_viewport_row(
+                    rope,
+                    vis_row,
+                    vis_row,
+                    0u64,
+                    y,
+                    fence,
+                    empty_matches.view_of(),
+                    .None,
+                )
+                fence = next_f
+                let h = if row.heading_level > 0u8 { 28.0 } else { 22.0 }
+                let _ = cache.set_measured_height(vis_row, h)
+                rows_styled = rows_styled + 1u64
+            }
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        let per_frame_us = (elapsed_ns / frames) / 1000u64
+        assert rows_styled > 3000u64
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("perf scroll_100k_100_frames: bytes=${doc.len()} lines=${actual_lines} rows_styled=${rows_styled} total_us=${elapsed_ns / 1000u64} per_frame_us=${per_frame_us}")
+        }
+    }
+}
+
+test "markdown edge cases: escapes, CRLF, Unicode separators, degenerate & nested syntax" {
+    // 1. Backslash escapes do not start broken spans and do not step mid-UTF-8.
+    let esc1 = "\\*not italic\\* \\`not code\\` \\[not link\\](https://x) \\!\\[no img\\](a.png)"
+    let (r_e1, _, img_e1) = style_markdown_line(esc1, false)
+    assert verify_runs_cover_line(r_e1.view_of(), esc1.len())
+    assert !has_style(r_e1.view_of(), RunStyle.Italic)
+    assert !has_style(r_e1.view_of(), RunStyle.InlineCode)
+    assert !has_style(r_e1.view_of(), RunStyle.Link)
+    assert !has_style(r_e1.view_of(), RunStyle.ImageTag)
+    assert img_e1.is_none()
+
+    // Per CommonMark, `\![alt](a.png)` escapes `!` so it is a literal `!` + link, NOT an image.
+    let esc_bang = "\\![alt](a.png)"
+    let (r_eb, _, img_eb) = style_markdown_line(esc_bang, false)
+    assert verify_runs_cover_line(r_eb.view_of(), esc_bang.len())
+    assert !has_style(r_eb.view_of(), RunStyle.ImageTag)
+    assert has_style(r_eb.view_of(), RunStyle.Link)
+    assert img_eb.is_none()
+
+    // Escaped delimiter inside active emphasis must not close the span prematurely.
+    let esc2 = "*italic \\* inside*"
+    let (r_e2, _, _) = style_markdown_line(esc2, false)
+    assert verify_runs_cover_line(r_e2.view_of(), esc2.len())
+    assert has_style(r_e2.view_of(), RunStyle.Italic)
+    assert r_e2.len() == 3u64
+    assert r_e2[1u64].byte_start == 1u64 && r_e2[1u64].byte_end == esc2.len() - 1u64
+
+    // Escaped backslash before real delimiter opens italic properly; \é and \🚀 stay UTF-8 safe.
+    let esc3 = "\\\\*real* \\é \\🚀"
+    let (r_e3, _, _) = style_markdown_line(esc3, false)
+    assert verify_runs_cover_line(r_e3.view_of(), esc3.len())
+    assert has_style(r_e3.view_of(), RunStyle.Italic)
+    for i: u64 in 0u64..r_e3.len() {
+        assert esc3.is_char_boundary(r_e3[i].byte_start)
+        assert esc3.is_char_boundary(r_e3[i].byte_end)
+    }
+
+    // 2. Trailing \r (CRLF) on headings, empty heading, fences, task lists, HR, and blockquotes.
+    let (r_h, h_lvl, _) = style_markdown_line("# Heading\r", false)
+    assert h_lvl == 1u8
+    assert verify_runs_cover_line(r_h.view_of(), 10u64)
+    assert has_style(r_h.view_of(), RunStyle.Heading { level: 1u8 })
+
+    let (r_he, he_lvl, _) = style_markdown_line("###\r", false)
+    assert he_lvl == 3u8
+    assert verify_runs_cover_line(r_he.view_of(), 4u64)
+    assert has_style(r_he.view_of(), RunStyle.SyntaxDim)
+
+    let (r_hr, _, _) = style_markdown_line("---\r", false)
+    assert verify_runs_cover_line(r_hr.view_of(), 4u64)
+    assert r_hr.len() == 1u64 && r_hr[0u64].style == RunStyle.HorizontalRule
+
+    let (r_cb, _, _) = style_markdown_line("- [ ]\r", false)
+    assert verify_runs_cover_line(r_cb.view_of(), 6u64)
+    assert has_style(r_cb.view_of(), RunStyle.Checkbox { checked: false })
+
+    let (r_cbx, _, _) = style_markdown_line("- [x] Done\r", false)
+    assert verify_runs_cover_line(r_cbx.view_of(), 11u64)
+    assert has_style(r_cbx.view_of(), RunStyle.Checkbox { checked: true })
+
+    let (r_bq, _, _) = style_markdown_line("> quote\r", false)
+    assert verify_runs_cover_line(r_bq.view_of(), 8u64)
+    assert has_style(r_bq.view_of(), RunStyle.Blockquote)
+
+    let (r_f, _, _) = style_markdown_line("```rust\r", false)
+    assert verify_runs_cover_line(r_f.view_of(), 8u64)
+    assert r_f.len() == 1u64 && r_f[0u64].style == RunStyle.SyntaxDim
+
+    // Backtick info string containing backticks is NOT a fence prefix.
+    assert !is_fence_prefix("```info`with`ticks")
+    assert is_fence_prefix("```rust\r")
+    assert is_fence_prefix("~~~info~tilde\r")
+
+    // 3. U+2028, U+2068, U+2069, and 4-byte emoji inside headings, links, bold, code, and wrapping.
+    let uni = "## \u{2068}Titolo\u{2069}\u{2028} **grassetto 🚀** *corsivo* `codice 🚀` [link 🚀](https://example.com/\u{2068}a\u{2069})"
+    let (r_u, u_lvl, _) = style_markdown_line(uni, false)
+    assert u_lvl == 2u8
+    assert verify_runs_cover_line(r_u.view_of(), uni.len())
+    assert has_style(r_u.view_of(), RunStyle.Bold)
+    assert has_style(r_u.view_of(), RunStyle.Italic)
+    assert has_style(r_u.view_of(), RunStyle.InlineCode)
+    assert has_style(r_u.view_of(), RunStyle.Link)
+    for i: u64 in 0u64..r_u.len() {
+        assert uni.is_char_boundary(r_u[i].byte_start)
+        assert uni.is_char_boundary(r_u[i].byte_end)
+    }
+    let w_u = wrap_line_utf8(uni, 14u64)
+    let w_cov: u64 = 0u64
+    for i: u64 in 0u64..w_u.len() {
+        assert w_u[i].start == w_cov
+        assert uni.is_char_boundary(w_u[i].start)
+        assert uni.is_char_boundary(w_u[i].end)
+        w_cov = w_u[i].end
+    }
+    assert w_cov == uni.len()
+
+    // 4. Degenerate & nested inline syntax.
+    // Standalone `****` is a CommonMark thematic break; inline `a **** b` stays plain text.
+    let (r_stars_hr, _, _) = style_markdown_line("****", false)
+    assert verify_runs_cover_line(r_stars_hr.view_of(), 4u64)
+    assert r_stars_hr.len() == 1u64 && r_stars_hr[0u64].style == RunStyle.HorizontalRule
+
+    let (r_stars_in, _, _) = style_markdown_line("a **** b", false)
+    assert verify_runs_cover_line(r_stars_in.view_of(), 8u64)
+    assert r_stars_in.len() == 1u64 && r_stars_in[0u64].style == RunStyle.Plain
+
+    let (r_tildes, _, _) = style_markdown_line("text ~~~~", false)
+    assert verify_runs_cover_line(r_tildes.view_of(), 9u64)
+    assert r_tildes.len() == 1u64 && r_tildes[0u64].style == RunStyle.Plain
+
+    let (r_empty_link, _, _) = style_markdown_line("[]()", false)
+    assert verify_runs_cover_line(r_empty_link.view_of(), 4u64)
+
+    let (r_empty_img, _, empty_img_ref) = style_markdown_line("![]()", false)
+    assert verify_runs_cover_line(r_empty_img.view_of(), 5u64)
+    assert empty_img_ref.is_none()
+
+    // Balanced nested parentheses in links and images.
+    let nested_link = "[Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language))"
+    let (r_nl, _, _) = style_markdown_line(nested_link, false)
+    assert verify_runs_cover_line(r_nl.view_of(), nested_link.len())
+    assert r_nl.len() == 3u64
+    assert r_nl[1u64].style == RunStyle.Link
+    assert r_nl[2u64].byte_end == nested_link.len()
+
+    let nested_img = "![pic](assets/my_(1).png)"
+    let (r_ni, _, ni_ref) = style_markdown_line(nested_img, false)
+    assert verify_runs_cover_line(r_ni.view_of(), nested_img.len())
+    assert r_ni.len() == 1u64 && r_ni[0u64].style == RunStyle.ImageTag
+    match ni_ref {
+        .Some(info) => {
+            assert info.alt == "pic"
+            assert info.rel_path == "assets/my_(1).png"
+        },
+        .None => assert false,
+    }
+
+    // Unclosed backtick followed by valid bold span; bold inside inline code stays code.
+    let unclosed = "unclosed ` and **bold**"
+    let (r_unc, _, _) = style_markdown_line(unclosed, false)
+    assert verify_runs_cover_line(r_unc.view_of(), unclosed.len())
+    assert has_style(r_unc.view_of(), RunStyle.Bold)
+
+    let code_bold = "`**not bold**`"
+    let (r_cb2, _, _) = style_markdown_line(code_bold, false)
+    assert verify_runs_cover_line(r_cb2.view_of(), code_bold.len())
+    assert has_style(r_cb2.view_of(), RunStyle.InlineCode)
+    assert !has_style(r_cb2.view_of(), RunStyle.Bold)
+}
+
+test "adversarial 16KB nested-paren and backslash lines stay strictly O(n) in < 2ms" {
+    let cases: Vec<str> = Vec.new()
+    // Repeated `[a](((` with trailing `)` (must respect per-line paren_budget).
+    let p0: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while p0.len() + 7u64 < MAX_STYLED_LINE_BYTES { p0.push("[a]((((") }
+    p0.push(")")
+    cases.push(p0)
+
+    // Alternating escaped delimiters `\*` across 16KB.
+    cases.push(make_repeated("\\*", MAX_STYLED_LINE_BYTES))
+
+    // Long backslash run followed by `*`.
+    let p2: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while p2.len() + 1u64 < MAX_STYLED_LINE_BYTES { p2.push("\\") }
+    p2.push("*")
+    cases.push(p2)
+
+    provide { std.sys.Clock.Live } {
+        for idx in 0u64..cases.len() {
+            let line = cases[idx]
+            let t0 = std.sys.Clock.now()
+            let (runs, _, _) = style_markdown_line(line, false)
+            let elapsed_ns = std.sys.Clock.now() - t0
+            assert verify_runs_cover_line(runs.view_of(), line.len())
+            assert elapsed_ns < 2_000_000u64
+        }
+    }
+}

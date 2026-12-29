@@ -29,6 +29,7 @@ pub struct EditOp {
 /// Delta-based undo/redo history with time- and boundary-aware coalescing and bounded memory.
 pub struct EditHistory {
     priv undo_stack: Vec<EditOp>,
+    priv undo_head: u64,
     priv redo_stack: Vec<EditOp>,
     priv undo_bytes: u64,
     priv max_ops: u64,
@@ -79,6 +80,15 @@ priv fn concat_two(a: str, b: str) -> str {
     std.text.concat(a, b)
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    if b > max_u64 - a {
+        max_u64
+    } else {
+        a + b
+    }
+}
+
 priv fn within_window(prev_ms: i64, next_ms: i64, window_ms: i64) -> bool {
     let i64_max: i64 = 9_223_372_036_854_775_807i64
     if window_ms <= 0i64 || next_ms < prev_ms {
@@ -110,6 +120,7 @@ pub fn EditHistory.with_limits(coalesce_ms: i64, max_ops: u64, max_bytes: u64) -
     let eff_ops: u64 = if max_ops == 0u64 { 1u64 } else { max_ops }
     EditHistory {
         undo_stack: Vec.new(),
+        undo_head: 0u64,
         redo_stack: Vec.new(),
         undo_bytes: 0u64,
         max_ops: eff_ops,
@@ -119,34 +130,57 @@ pub fn EditHistory.with_limits(coalesce_ms: i64, max_ops: u64, max_bytes: u64) -
     }
 }
 
-priv fn prune_undo_history(mut h: EditHistory) {
-    let n: u64 = h.undo_stack.len()
-    if n <= 1u64 || (n <= h.max_ops && h.undo_bytes <= h.max_bytes) {
+priv fn compact_undo_if_needed(mut h: EditHistory) {
+    let total: u64 = h.undo_stack.len()
+    if h.undo_head == 0u64 {
         return
     }
-    let drop_n: u64 = 0u64
-    let rem_bytes: u64 = h.undo_bytes
-    while (n - drop_n) > 1u64 && ((n - drop_n) > h.max_ops || rem_bytes > h.max_bytes) {
-        let sz: u64 = h.undo_stack[drop_n].text.len()
-        rem_bytes = if sz <= rem_bytes { rem_bytes - sz } else { 0u64 }
-        drop_n += 1u64
-    }
-    if drop_n == 0u64 {
+    if h.undo_head >= total {
+        h.undo_stack.clear()
+        h.undo_head = 0u64
+        h.undo_bytes = 0u64
         return
     }
-    let keep: Vec<EditOp> = Vec.with_capacity(n - drop_n)
-    let i: u64 = drop_n
-    while i < n {
+    if h.undo_head < 64u64 || h.undo_head * 2u64 < total {
+        return
+    }
+    let keep_len: u64 = total - h.undo_head
+    let keep: Vec<EditOp> = Vec.with_capacity(keep_len)
+    let i: u64 = h.undo_head
+    while i < total {
         let op = h.undo_stack[i].clone()
         keep.push(move op)
         i += 1u64
     }
     h.undo_stack = move keep
-    h.undo_bytes = rem_bytes
+    h.undo_head = 0u64
+}
+
+priv fn prune_undo_history(mut h: EditHistory) {
+    let total: u64 = h.undo_stack.len()
+    if h.undo_head >= total {
+        h.undo_stack.clear()
+        h.undo_head = 0u64
+        h.undo_bytes = 0u64
+        return
+    }
+    let live: u64 = total - h.undo_head
+    if live <= 1u64 || (live <= h.max_ops && h.undo_bytes <= h.max_bytes) {
+        return
+    }
+    while (total - h.undo_head) > 1u64 && ((total - h.undo_head) > h.max_ops || h.undo_bytes > h.max_bytes) {
+        let drop_idx: u64 = h.undo_head
+        let sz: u64 = h.undo_stack[drop_idx].text.len()
+        h.undo_bytes = if sz <= h.undo_bytes { h.undo_bytes - sz } else { 0u64 }
+        // Release dropped delta payload immediately while advancing head in O(1).
+        h.undo_stack[drop_idx].text = ""
+        h.undo_head += 1u64
+    }
+    compact_undo_if_needed(mut h)
 }
 
 pub fn EditHistory.can_undo(h: EditHistory) -> bool {
-    h.undo_stack.len() > 0u64
+    h.undo_stack.len() > h.undo_head
 }
 
 pub fn EditHistory.can_redo(h: EditHistory) -> bool {
@@ -154,7 +188,8 @@ pub fn EditHistory.can_redo(h: EditHistory) -> bool {
 }
 
 pub fn EditHistory.undo_len(h: EditHistory) -> u64 {
-    h.undo_stack.len()
+    let total: u64 = h.undo_stack.len()
+    if total > h.undo_head { total - h.undo_head } else { 0u64 }
 }
 
 pub fn EditHistory.redo_len(h: EditHistory) -> u64 {
@@ -179,12 +214,12 @@ pub fn EditHistory.record_insert(
     after_sel: bloodnote.types.Selection,
     timestamp_ms: i64,
 ) {
-    h.redo_stack.clear()
     if text.is_empty() {
         return
     }
+    h.redo_stack.clear()
     let has_nl = str_contains_newline(text)
-    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > 0u64 {
+    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > h.undo_head {
         let last_idx = h.undo_stack.len() - 1u64
         let is_insert = h.undo_stack[last_idx].kind is .Insert
         let prev_off = h.undo_stack[last_idx].byte_offset
@@ -202,7 +237,7 @@ pub fn EditHistory.record_insert(
                 h.undo_stack[last_idx].text = move merged
                 h.undo_stack[last_idx].after_sel = after_sel
                 h.undo_stack[last_idx].timestamp_ms = timestamp_ms
-                h.undo_bytes += text.len()
+                h.undo_bytes = saturating_add_u64(h.undo_bytes, text.len())
                 prune_undo_history(mut h)
                 return
             }
@@ -217,7 +252,7 @@ pub fn EditHistory.record_insert(
         after_sel,
         timestamp_ms,
     })
-    h.undo_bytes += delta_len
+    h.undo_bytes = saturating_add_u64(h.undo_bytes, delta_len)
     h.coalesce_broken = has_nl
     prune_undo_history(mut h)
 }
@@ -231,12 +266,12 @@ pub fn EditHistory.record_delete(
     after_sel: bloodnote.types.Selection,
     timestamp_ms: i64,
 ) {
-    h.redo_stack.clear()
     if deleted_text.is_empty() {
         return
     }
+    h.redo_stack.clear()
     let has_nl = str_contains_newline(deleted_text)
-    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > 0u64 {
+    if !h.coalesce_broken && !has_nl && h.undo_stack.len() > h.undo_head {
         let last_idx = h.undo_stack.len() - 1u64
         let is_delete = h.undo_stack[last_idx].kind is .Delete
         let prev_off = h.undo_stack[last_idx].byte_offset
@@ -260,7 +295,7 @@ pub fn EditHistory.record_delete(
                 }
                 h.undo_stack[last_idx].after_sel = after_sel
                 h.undo_stack[last_idx].timestamp_ms = timestamp_ms
-                h.undo_bytes += deleted_text.len()
+                h.undo_bytes = saturating_add_u64(h.undo_bytes, deleted_text.len())
                 prune_undo_history(mut h)
                 return
             }
@@ -275,14 +310,14 @@ pub fn EditHistory.record_delete(
         after_sel,
         timestamp_ms,
     })
-    h.undo_bytes += delta_len
+    h.undo_bytes = saturating_add_u64(h.undo_bytes, delta_len)
     h.coalesce_broken = has_nl
     prune_undo_history(mut h)
 }
 
 /// Undoes the most recent edit group on `rope` and returns the selection to restore.
 pub fn EditHistory.undo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.types.Selection> fails { bloodnote.types.NoteError } {
-    if h.undo_stack.len() == 0u64 {
+    if h.undo_stack.len() <= h.undo_head {
         return .None
     }
     let op = h.undo_stack.pop() catch { NotFound => return .None }
@@ -314,6 +349,11 @@ pub fn EditHistory.undo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
     h.undo_bytes = if op_len <= h.undo_bytes { h.undo_bytes - op_len } else { 0u64 }
     let sel = op.before_sel
     h.redo_stack.push(move op)
+    if h.undo_stack.len() <= h.undo_head {
+        h.undo_stack.clear()
+        h.undo_head = 0u64
+        h.undo_bytes = 0u64
+    }
     .Some(sel)
 }
 
@@ -348,7 +388,7 @@ pub fn EditHistory.redo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
         fail e
     }
     let op_len: u64 = op.text.len()
-    h.undo_bytes += op_len
+    h.undo_bytes = saturating_add_u64(h.undo_bytes, op_len)
     let sel = op.after_sel
     h.undo_stack.push(move op)
     prune_undo_history(mut h)

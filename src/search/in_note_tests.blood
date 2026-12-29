@@ -412,3 +412,116 @@ test "in-note search: regex with CRLF, U+2028 line separator, and > 40 KB single
     assert r_final.matches[0u64].col == 0u64
     verify_all_matches_valid(rope, r_final.matches.view_of())
 }
+
+priv fn in_sort_u64(mut xs: Vec<u64>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+test "in-note search perf: 10 MB Italian-accented note < 15 ms (and pure ASCII < 10 ms) with exact UTF-8 spans" {
+    let sep_buf = std.bytes.Bytes.with_capacity(3u64)
+    sep_buf.push_byte(0xE2u8)
+    sep_buf.push_byte(0x80u8)
+    sep_buf.push_byte(0xA8u8)
+    let u2028 = sep_buf.into_str_lossy()
+
+    // 1. Build a ~10 MB Italian-accented note with CRLF and U+2028 mixed in.
+    let it_line = "Perché l’intero caffè di città offre più qualità e serenità nella vita quotidiana.\r\n"
+    let it_block = std.text.with_capacity(it_line.len() * 64u64)
+    let r: u64 = 0u64
+    while r < 64u64 {
+        it_block.push(it_line)
+        r += 1u64
+    }
+    let it_doc = std.text.with_capacity(10_500_000u64)
+    while it_doc.len() + it_block.len() < 10_100_000u64 {
+        it_doc.push(it_block)
+    }
+    it_doc.push("Riga con separatore")
+    it_doc.push(u2028)
+    it_doc.push("e bersaglio finale: ")
+    let target_start = it_doc.len()
+    it_doc.push("Città_Unica e ciao e pdf_ok!\r\n")
+    let it_rope = bloodnote.rope.Rope.from_str(it_doc)
+    assert it_doc.len() >= 10_000_000u64
+
+    let opts = InNoteOptions.default()
+
+    // Case A (zero foldable bytes): "pdf_ok"
+    let res_a = search_in_note(it_rope, "PDF_OK", opts)?
+    assert res_a.matches.len() == 1u64
+    verify_all_matches_valid(it_rope, res_a.matches.view_of())
+
+    // Case B (anchor offset > 0 inside folded needle): "citta_unica" -> anchor "_un"
+    let _ = search_in_note(it_rope, "citta_unica", opts)? // warmup
+    let samples_it: Vec<u64> = []
+    let s: u64 = 0u64
+    while s < 7u64 {
+        let t0 = std.perf.now_ns()
+        let res_b = search_in_note(it_rope, "citta_unica", opts)?
+        let t1 = std.perf.now_ns()
+        assert res_b.matches.len() == 1u64
+        assert res_b.matches[0u64].byte_start == target_start
+        samples_it.push(t1 - t0)
+        s += 1u64
+    }
+    in_sort_u64(mut samples_it)
+    let med_it_ns = samples_it[3u64]
+    let res_b_chk = search_in_note(it_rope, "citta_unica", opts)?
+    verify_all_matches_valid(it_rope, res_b_chk.matches.view_of())
+    assert it_rope.slice(res_b_chk.matches[0u64].byte_start, res_b_chk.matches[0u64].byte_end)? == "Città_Unica"
+
+    // Case B2 (multi-byte curly apostrophe + accent across 10 MB): "perche l'intero"
+    let res_p = search_in_note(it_rope, "perche l'intero", opts)?
+    assert res_p.matches.len() > 100_000u64 - 1u64 || res_p.truncated
+    verify_all_matches_valid(it_rope, res_p.matches.view_of()[0u64..16u64])
+
+    // Case C (all-foldable query): "ciao"
+    let res_c = search_in_note(it_rope, "ciao", opts)?
+    assert res_c.matches.len() == 1u64
+    verify_all_matches_valid(it_rope, res_c.matches.view_of())
+    assert it_rope.slice(res_c.matches[0u64].byte_start, res_c.matches[0u64].byte_end)? == "ciao"
+
+    // 2. Pure-ASCII 10 MB note timing (< 10 ms)
+    let asc_line = "Plain Markdown line describing balanced trees, atomic saves, and fast search.\n"
+    let asc_block = std.text.with_capacity(asc_line.len() * 64u64)
+    let ar: u64 = 0u64
+    while ar < 64u64 {
+        asc_block.push(asc_line)
+        ar += 1u64
+    }
+    let asc_doc = std.text.with_capacity(10_500_000u64)
+    while asc_doc.len() + asc_block.len() < 10_100_000u64 {
+        asc_doc.push(asc_block)
+    }
+    asc_doc.push("Final needle: ASCII_TARGET_999!\n")
+    let asc_rope = bloodnote.rope.Rope.from_str(asc_doc)
+    let _ = search_in_note(asc_rope, "ascii_target_999", opts)? // warmup
+    let samples_asc: Vec<u64> = []
+    let k: u64 = 0u64
+    while k < 7u64 {
+        let t0 = std.perf.now_ns()
+        let res_asc = search_in_note(asc_rope, "ascii_target_999", opts)?
+        let t1 = std.perf.now_ns()
+        assert res_asc.matches.len() == 1u64
+        samples_asc.push(t1 - t0)
+        k += 1u64
+    }
+    in_sort_u64(mut samples_asc)
+    let med_asc_ns = samples_asc[3u64]
+
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("perf in_note_10mb_italian_median_ns=${med_it_ns} in_note_10mb_ascii_median_ns=${med_asc_ns}")
+    }
+    assert med_it_ns < 15_000_000u64
+    assert med_asc_ns < 10_000_000u64
+}

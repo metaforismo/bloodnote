@@ -992,3 +992,253 @@ test "storage: atomic asset writes repair truncated dedup target and reject corr
         assert h_dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
     }
 }
+
+test "storage: rebuild_index_from_disk preserves duplicate note IDs from copied files and subfolders" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+        init_index_schema()?
+
+        // 1. Finder-style duplicate: "my-note copy.md" sorts BEFORE "my-note.md" lexicographically,
+        //    both share `id: my-note` in frontmatter. Original must keep `my-note`, copy gets unique ID.
+        let orig_path = note_path_for(vault, "my-note")
+        let copy_path = "/vault/notes/my-note copy.md"
+        let orig_file = format_note_file(
+            st_make_meta("my-note", "Original Note", "Notes", ["orig"], false, 10i64, 20i64, orig_path),
+            "# Original Note\n\nPrimary copy content.\n",
+        )
+        let copy_file = format_note_file(
+            st_make_meta("my-note", "Copied Note", "Notes", ["dup"], false, 10i64, 30i64, copy_path),
+            "# Copied Note\n\nFinder duplicate content.\n",
+        )
+        std.sys.Fs.write(orig_path, st_str_to_bytes(orig_file))?
+        std.sys.Fs.write(copy_path, st_str_to_bytes(copy_file))?
+
+        // 2. Two nested subfolders with identical stem and no frontmatter
+        std.sys.Fs.make_dir_all("/vault/notes/alpha")?
+        std.sys.Fs.make_dir_all("/vault/notes/beta")?
+        std.sys.Fs.write("/vault/notes/alpha/shared.md", st_str_to_bytes("# Alpha Shared\n\nFrom alpha.\n"))?
+        std.sys.Fs.write("/vault/notes/beta/shared.md", st_str_to_bytes("# Beta Shared\n\nFrom beta.\n"))?
+
+        // 3. Nested subfolder file sharing `id: my-note` AND stem `my-note.md`
+        std.sys.Fs.write("/vault/notes/alpha/my-note.md", st_str_to_bytes(
+            format_note_file(
+                st_make_meta("my-note", "Nested Note", "alpha", [], false, 10i64, 40i64, "/vault/notes/alpha/my-note.md"),
+                "# Nested Note\n\nNested duplicate.\n",
+            ),
+        ))?
+
+        let rebuilt = rebuild_index_from_disk(vault)?
+        assert rebuilt == 5u64
+        assert indexed_note_count()? == 5u64
+
+        let all = list_notes_meta(.None, .None)?
+        assert all.len() == 5u64
+
+        // Canonical file kept its exact ID "my-note"
+        let orig_meta = get_note_meta("my-note")?
+        assert orig_meta is .Some(_)
+        if orig_meta is .Some(m) {
+            assert m.title == "Original Note"
+            assert m.path == orig_path
+        }
+
+        // Copy note survived with a distinct ID derived from its filename stem
+        let copy_meta = get_note_meta("my-note copy")?
+        assert copy_meta is .Some(_)
+        if copy_meta is .Some(m) {
+            assert m.title == "Copied Note"
+            assert m.path == copy_path
+        }
+
+        // All 5 titles and paths are present and all IDs are distinct
+        let seen_paths: Vec<str> = []
+        let seen_ids: Vec<str> = []
+        for i in 0u64..all.len() {
+            assert !st_vec_contains(seen_paths.view_of(), all[i].path)
+            assert !st_vec_contains(seen_ids.view_of(), all[i].id)
+            seen_paths.push(all[i].path.clone())
+            seen_ids.push(all[i].id.clone())
+        }
+        assert fts_candidate_ids("Finder", 10u64)?.len() == 1u64
+        assert fts_candidate_ids("Primary", 10u64)?.len() == 1u64
+        assert fts_candidate_ids("Nested", 10u64)?.len() == 1u64
+    }
+}
+
+test "storage: delete_note_file cleans md, bak, and tmp cleanly and tolerates missing sidecars" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // Case 1: delete note when .md, .bak, and .tmp all exist
+        let p1 = note_path_for(vault, "del-all")
+        std.sys.Fs.write(p1, st_str_to_bytes("# Delete All\n"))?
+        std.sys.Fs.write("$p1.bak", st_str_to_bytes("backup"))?
+        std.sys.Fs.write("$p1.tmp", st_str_to_bytes("temp"))?
+        delete_note_file(vault, "del-all")?
+        assert !std.sys.Fs.exists(p1)?
+        assert !std.sys.Fs.exists("$p1.bak")?
+        assert !std.sys.Fs.exists("$p1.tmp")?
+
+        // Case 2: delete note when only .md exists (no .bak / .tmp)
+        let p2 = note_path_for(vault, "del-only-md")
+        std.sys.Fs.write(p2, st_str_to_bytes("# Only MD\n"))?
+        delete_note_file(vault, "del-only-md")?
+        assert !std.sys.Fs.exists(p2)?
+
+        // Case 3: delete note when nothing exists at all succeeds cleanly
+        delete_note_file(vault, "does-not-exist")?
+
+        // Case 4: traversal IDs rejected
+        let bad_del: std.Result<(), bloodnote.types.NoteError> = try {
+            delete_note_file(vault, "../escape")?
+        }
+        assert bad_del is .Err(bloodnote.types.NoteError.IoFailed { .. })
+    }
+}
+
+test "storage: frontmatter adversarial inputs (50KB line, embedded ---, tabs, i64 extremes, 500 tags)" {
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
+
+    // 1. 50 KB garbage before the first newline (no frontmatter) never traps and keeps O(n)
+    let garbage_50k = st_repeat_ascii("g", 50_000u64)
+    let doc_50k = std.text.with_capacity(50_020u64)
+    doc_50k.push(garbage_50k)
+    doc_50k.push("\n# Later Heading\n")
+    let (mg, bg) = parse_frontmatter(doc_50k, "/vault/notes/garbage.md")
+    assert mg.id == "garbage"
+    assert bg.len() == doc_50k.len()
+
+    // 2. Frontmatter block > 1 MiB without closing delimiter does not swallow a huge note body
+    let huge_body = std.text.with_capacity(1_100_000u64)
+    huge_body.push("---\n")
+    let line = "Regular prose paragraph line inside a long Markdown note.\n"
+    while huge_body.len() < 1_060_000u64 {
+        huge_body.push(line)
+    }
+    huge_body.push("---\n")
+    let (mh, body_start_h) = parse_frontmatter_bytes(huge_body, "/vault/notes/hr.md")
+    assert mh.id == "hr"
+    assert body_start_h == 0u64
+    assert mh.byte_len == huge_body.len()
+
+    // 3. `---` inside YAML title, leading/trailing spaces & tabs, and i64 extremes
+    let tags_500: Vec<str> = []
+    for ti in 0u64..500u64 {
+        tags_500.push("tag-$ti")
+    }
+    let meta = bloodnote.types.NoteMeta {
+        id: "edge-500",
+        title: "  \tLine A\n---\nLine B\t  ",
+        folder: "Stress/Tags",
+        tags: tags_500.clone(),
+        created_at: i64_min,
+        updated_at: i64_max,
+        pinned: true,
+        byte_len: 0u64,
+        line_count: 0u64,
+        excerpt: "",
+        path: "/vault/notes/edge-500.md",
+    }
+    let body = "Body after 500 tags.\n"
+    let formatted = format_note_file(meta, body)
+    let (pm, pb) = parse_frontmatter(formatted, meta.path)
+    assert pm.id == "edge-500"
+    assert pm.title == meta.title
+    assert pm.folder == "Stress/Tags"
+    assert pm.tags.len() == 500u64
+    assert pm.tags[0] == "tag-0"
+    assert pm.tags[499] == "tag-499"
+    assert pm.created_at == i64_min
+    assert pm.updated_at == i64_max
+    assert pm.pinned == true
+    assert pb == body
+
+    // 4. Negative, zero, and overflowing integer fields never trap
+    let odd_ints = "---\nid: odd\ncreated_at: -42\nupdated_at: 9999999999999999999999999999\npinned: false\n---\nok"
+    let (po, bo) = parse_frontmatter(odd_ints, "/vault/notes/odd.md")
+    assert po.created_at == -42i64
+    assert po.updated_at == i64_max
+    assert bo == "ok"
+
+    let zero_ints = "---\nid: z\ncreated_at: 0\nupdated_at: -9999999999999999999999999999\n---\nok"
+    let (pz, _) = parse_frontmatter(zero_ints, "/vault/notes/z.md")
+    assert pz.created_at == 0i64
+    assert pz.updated_at == i64_min
+}
+
+test "storage: asset decompression-bomb caps, oversized rejection, and strict assets/ containment" {
+    provide { std.sys.MemFs } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. Decompression bomb headers: 65536x65536 (u32 overflow), 20000x20000 (400 MP), 1x20000 (dim cap)
+        let bombs: Vec<Vec<u8>> = [
+            st_make_oversized_png_header(65_536u32, 65_536u32),
+            st_make_oversized_png_header(20_000u32, 20_000u32),
+            st_make_oversized_png_header(1u32, 20_000u32),
+        ]
+        for bi in 0u64..bombs.len() {
+            let b = bombs[bi].view_of()
+            let r = store_asset(vault, b, "bomb-$bi.png")?
+            assert r.is_image == false
+            assert r.width == 0u32 && r.height == 0u32
+            let dec: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+                decode_asset_image(b, r.hash, 512u32)?
+            }
+            assert dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+        }
+
+        // 2. Strict `assets/` containment & path-traversal rejection
+        std.sys.Fs.write("/vault/notes/secret.md", st_str_to_bytes("secret"))?
+        std.sys.Fs.write("/vault/.bloodnote/index.sqlite", st_str_to_bytes("db"))?
+        let forbidden: Vec<str> = [
+            "",
+            "/etc/passwd",
+            "notes/secret.md",
+            ".bloodnote/index.sqlite",
+            "assets/",
+            "assets/./a.png",
+            "assets//a.png",
+            "assets/a.png/",
+            "assets/../notes/secret.md",
+            "assets\\a.png",
+            "assets/a\u{0}b.png",
+            "assets/a\nb.png",
+        ]
+        for fi in 0u64..forbidden.len() {
+            let res: std.Result<Vec<u8>, bloodnote.types.NoteError> = try {
+                read_asset_bytes(vault, forbidden[fi])?
+            }
+            assert res is .Err(bloodnote.types.NoteError.IoFailed { .. })
+        }
+
+        // Directory inside assets/ is rejected cleanly
+        std.sys.Fs.make_dir_all("/vault/assets/subdir")?
+        let dir_res: std.Result<Vec<u8>, bloodnote.types.NoteError> = try {
+            read_asset_bytes(vault, "assets/subdir")?
+        }
+        assert dir_res is .Err(bloodnote.types.NoteError.IoFailed { .. })
+
+        // 3. Oversized file (> MAX_ASSET_BYTES) rejected before allocating RGBA or reading into RAM
+        let too_big: Vec<u8> = Vec.with_capacity(MAX_ASSET_BYTES + 1u64)
+        for _ in 0u64..(MAX_ASSET_BYTES + 1u64) {
+            too_big.push(0u8)
+        }
+        let store_big: std.Result<AssetRef, bloodnote.types.NoteError> = try {
+            store_asset(vault, too_big.view_of(), "huge.bin")?
+        }
+        assert store_big is .Err(bloodnote.types.NoteError.IoFailed { .. })
+        let dec_big: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+            decode_asset_image(too_big.view_of(), "hash", 512u32)?
+        }
+        assert dec_big is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+        std.sys.Fs.write("/vault/assets/too-big.bin", too_big)?
+        let read_big: std.Result<Vec<u8>, bloodnote.types.NoteError> = try {
+            read_asset_bytes(vault, "assets/too-big.bin")?
+        }
+        assert read_big is .Err(bloodnote.types.NoteError.IoFailed { .. })
+    }
+}

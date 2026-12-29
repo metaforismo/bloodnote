@@ -28,15 +28,18 @@ pub fn Worker.new(dir: str) -> Worker {
     }
 }
 
-/// Adds a command, dropping queued ones it makes pointless.
+/// Adds a command, dropping queued ones it makes pointless in O(n).
 pub fn Worker.push(mut w: Worker, move cmd: WorkerCmd) {
-    let keep: Vec<WorkerCmd> = Vec.new()
+    let rev: Vec<WorkerCmd> = Vec.with_capacity(w.queue.len())
     while w.queue.len() > 0u64 {
-        let old = try { w.queue.remove(0u64)? } catch { _ => break }
-        if !replaces(cmd, old) { keep.push(move old) }
+        let old = try { w.queue.pop()? } catch { std.NotFound { .. } => break }
+        if !replaces(cmd, old) { rev.push(move old) }
     }
-    keep.push(move cmd)
-    w.queue = move keep
+    while rev.len() > 0u64 {
+        let old = try { rev.pop()? } catch { std.NotFound { .. } => break }
+        w.queue.push(move old)
+    }
+    w.queue.push(move cmd)
 }
 
 /// Whether `new` makes `old` pointless.
@@ -65,7 +68,11 @@ pub fn worker_loop(dir: str, host: u64, cmds: std.sync.Channel<WorkerCmd>, out: 
             match move cmds.recv_timeout(wait) {
                 .Ok(c) => w.push(move c),
                 .Err(e) => {
-                    if e is .Closed { w.done = true }
+                    if e is .Closed {
+                        flush_unsaved_on_exit(mut w)
+                        w.done = true
+                        continue
+                    }
                     let results = w.idle()
                     deliver(host, out, move results)
                     continue
@@ -100,11 +107,28 @@ pub fn Worker.finish(mut w: Worker, cmds: std.sync.Channel<WorkerCmd>, slot: std
 
 priv fn deliver(host: u64, out: std.sync.Channel<WorkerEvent>, move results: Vec<WorkerEvent>) needs { HostPost } {
     if results.len() == 0u64 { return }
+    let rev: Vec<WorkerEvent> = Vec.with_capacity(results.len())
     while results.len() > 0u64 {
-        let ev = try { results.remove(0u64)? } catch { _ => break }
+        let ev = try { results.pop()? } catch { std.NotFound { .. } => break }
+        rev.push(move ev)
+    }
+    while rev.len() > 0u64 {
+        let ev = try { rev.pop()? } catch { std.NotFound { .. } => break }
         let _ = out.send(move ev)
     }
     let _ = HostPost.post_event(host, 1u64, 0u64, 0i64, 0i64)
+}
+
+priv fn flush_unsaved_on_exit(mut w: Worker) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let last = move w.unsaved
+    w.unsaved = Vec.new()
+    while last.len() > 0u64 {
+        let c = try { last.pop()? } catch { std.NotFound { .. } => break }
+        if move c is .SaveNote { meta, rope, .. } {
+            try { let _ = bloodnote.storage.save_note_rope(w.dir, meta, rope)? }
+            catch { e => std.sys.Stdio.eprintln("bloodnote: could not save \"${meta.title}\": ${explain(e)}") }
+        }
+    }
 }
 
 /// Work for when no command is waiting: retry saves, then reconcile the index.
@@ -168,15 +192,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
         },
         .Shutdown => {
             // One last try for anything still unsaved; after this there is no later.
-            let last = move w.unsaved
-            w.unsaved = Vec.new()
-            while last.len() > 0u64 {
-                let c = try { last.pop()? } catch { std.NotFound { .. } => break }
-                if move c is .SaveNote { meta, rope, .. } {
-                    try { let _ = bloodnote.storage.save_note_rope(w.dir, meta, rope)? }
-                    catch { e => std.sys.Stdio.eprintln("bloodnote: could not save \"${meta.title}\": ${explain(e)}") }
-                }
-            }
+            flush_unsaved_on_exit(mut w)
             w.done = true
         },
     }
@@ -262,8 +278,7 @@ priv fn save_to_disk(mut w: Worker, move meta: bloodnote.types.NoteMeta, move ro
         return
     }
     try {
-        let headings = bloodnote.storage.extract_headings_text_from_rope(rope)
-        bloodnote.storage.upsert_note_index(m, headings, rope.to_string())?
+        bloodnote.storage.upsert_note_index_rope(m, rope)?
         if refresh { library(mut out) }
     } catch { _ => {
         // The note itself is safe; only the disposable index is behind.
@@ -357,7 +372,8 @@ priv fn decode(w: Worker, hash: str, rel_path: str, mut out: Vec<WorkerEvent>) n
         let bytes = bloodnote.storage.read_asset_bytes(w.dir, rel_path)?
         let img = bloodnote.storage.decode_asset_image(bytes.view_of(), hash, IMAGE_MAX_W)?
         let bloodnote.storage.DecodedImage { hash: decoded_hash, width, height, rgba } = move img
-        let whole = width > 0u32 && height > 0u32 && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+        let whole = width > 0u32 && height > 0u32 && width <= 16_384u32 && height <= 16_384u32
+            && rgba.len() == width.to_u64() * height.to_u64() * 4u64
         if !whole {
             out.push(WorkerEvent.ImageFailed { hash: hash.clone() })
             return

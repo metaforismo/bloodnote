@@ -5,6 +5,15 @@ namespace bloodnote.storage
 
 priv const NO_IDX: u64 = 0xffff_ffff_ffff_ffffu64
 
+/// Maximum raw asset file size allowed for storage or reading (64 MiB).
+pub const MAX_ASSET_BYTES: u64 = 67_108_864u64
+/// Maximum allowed image width or height in pixels.
+pub const MAX_IMAGE_DIM: u32 = 16_384u32
+/// Maximum allowed total pixel count (`width * height`) before decoding RGBA8.
+pub const MAX_IMAGE_PIXELS: u64 = 67_108_864u64
+/// Maximum allowed decoded RGBA8 buffer size in bytes (`width * height * 4`, 256 MiB).
+pub const MAX_DECODED_RGBA_BYTES: u64 = 268_435_456u64
+
 /// Immutable metadata returned when persisting a binary asset into `<vault_dir>/assets/`.
 @derive(Eq, Show)
 pub struct AssetRef {
@@ -148,11 +157,68 @@ priv fn image_err(e: image.Error) -> bloodnote.types.NoteError {
     bloodnote.types.NoteError.ImageFailed { detail }
 }
 
+priv fn is_image_dims_safe(w: u32, h: u32) -> bool {
+    if w == 0u32 || h == 0u32 {
+        return false
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return false
+    }
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    if w_u64 > MAX_IMAGE_PIXELS / h_u64 {
+        return false
+    }
+    let pixels = w_u64 * h_u64
+    pixels <= (MAX_DECODED_RGBA_BYTES / 4u64)
+}
+
+priv fn is_safe_asset_rel_path(rel_path: str) -> bool {
+    let n = rel_path.len()
+    if n == 0u64 || !std.text.starts_with(rel_path, "assets/") || n <= 7u64 {
+        return false
+    }
+    if std.text.contains(rel_path, "..") {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || std.text.byte(rel_path, i) == 0x2Fu8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && std.text.byte(rel_path, seg_start) == 0x2Eu8 {
+                return false
+            }
+            if seg_len == 2u64
+                && std.text.byte(rel_path, seg_start) == 0x2Eu8
+                && std.text.byte(rel_path, seg_start + 1u64) == 0x2Eu8
+            {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let b = std.text.byte(rel_path, i)
+            if b == 0x5Cu8 || b < 0x20u8 || b == 0x7Fu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
 /// Detects an asset file extension from magic bytes (via `image.probe` and `%PDF-`),
 /// falling back to a sanitized lowercase extension from `hint_name` or `"bin"`.
 pub fn detect_extension(bytes: [u8], hint_name: str) -> str {
     match image.probe(bytes, image.Caps.default()) {
-        .Some(hdr) => return image_format_ext(hdr.format),
+        .Some(hdr) => {
+            if is_image_dims_safe(hdr.w, hdr.h) {
+                return image_format_ext(hdr.format)
+            }
+        },
         .None => {},
     }
     if is_pdf(bytes) {
@@ -167,6 +233,12 @@ pub fn store_asset(vault_dir: str, bytes: [u8], hint_name: str) -> AssetRef
     needs { std.sys.Fs }
     fails { bloodnote.types.NoteError }
 {
+    if bytes.len() > MAX_ASSET_BYTES {
+        fail bloodnote.types.NoteError.IoFailed {
+            path: hint_name.clone(),
+            detail: "asset_too_large",
+        }
+    }
     let hash = sha256_hex(bytes)
     let probed = image.probe(bytes, image.Caps.default())
     let is_image: bool = false
@@ -175,10 +247,17 @@ pub fn store_asset(vault_dir: str, bytes: [u8], hint_name: str) -> AssetRef
     let ext: str = "bin"
     match probed {
         .Some(hdr) => {
-            is_image = true
-            width = hdr.w
-            height = hdr.h
-            ext = image_format_ext(hdr.format)
+            if is_image_dims_safe(hdr.w, hdr.h) {
+                is_image = true
+                width = hdr.w
+                height = hdr.h
+                ext = image_format_ext(hdr.format)
+            } else {
+                is_image = false
+                width = 0u32
+                height = 0u32
+                ext = extension_from_hint(hint_name)
+            }
         },
         .None => {
             is_image = false
@@ -229,55 +308,88 @@ pub fn store_asset(vault_dir: str, bytes: [u8], hint_name: str) -> AssetRef
     }
 }
 
-/// Reads raw asset bytes from `<vault_dir>/<rel_path>`, rejecting path traversal.
+/// Reads raw asset bytes from `<vault_dir>/<rel_path>`, enforcing `assets/` containment,
+/// path-traversal checks, regular-file verification, and `MAX_ASSET_BYTES`.
 pub fn read_asset_bytes(vault_dir: str, rel_path: str) -> Vec<u8>
     needs { std.sys.Fs }
     fails { bloodnote.types.NoteError }
 {
-    let has_bad_char = false
-    for i in 0u64..rel_path.len() {
-        let b = std.text.byte(rel_path, i)
-        if b == 0x5Cu8 || b == 0x00u8 { // '\\' or NUL
-            has_bad_char = true
-            break
-        }
-    }
-    if rel_path.len() == 0u64
-        || has_bad_char
-        || std.text.starts_with(rel_path, "/")
-        || std.text.contains(rel_path, "..")
-    {
+    if !is_safe_asset_rel_path(rel_path) {
         fail bloodnote.types.NoteError.IoFailed {
             path: rel_path.clone(),
             detail: "invalid_rel_path",
         }
     }
     let full_path = std.path.join(vault_dir, rel_path)
+    let st = match (try std.sys.Fs.stat(full_path)) {
+        .Ok(s) => s,
+        .Err(e) => fail bloodnote.effects.io_err(e),
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail bloodnote.types.NoteError.IoFailed {
+            path: rel_path.clone(),
+            detail: "not_a_regular_file",
+        }
+    }
+    if st.len > MAX_ASSET_BYTES {
+        fail bloodnote.types.NoteError.IoFailed {
+            path: rel_path.clone(),
+            detail: "asset_too_large",
+        }
+    }
     match (try std.sys.Fs.read(full_path)) {
         .Ok(v) => v,
         .Err(e) => fail bloodnote.effects.io_err(e),
     }
 }
 
-/// Decodes encoded image bytes into tightly packed straight RGBA8 pixels.
+/// Decodes encoded image bytes into tightly packed straight RGBA8 pixels after probing
+/// header dimensions and enforcing decompression-bomb caps before pixel allocation.
 /// When `max_width > 0` and the image is wider than `max_width`, downscales proportionally.
 pub fn decode_asset_image(bytes: [u8], hash: str, max_width: u32) -> DecodedImage
     fails { bloodnote.types.NoteError }
 {
+    if bytes.len() > MAX_ASSET_BYTES {
+        fail bloodnote.types.NoteError.ImageFailed { detail: "asset_too_large" }
+    }
+    match image.probe(bytes, image.Caps.default()) {
+        .Some(hdr) => {
+            if !is_image_dims_safe(hdr.w, hdr.h) {
+                fail bloodnote.types.NoteError.ImageFailed { detail: "pixel_limit_${hdr.w}x${hdr.h}" }
+            }
+        },
+        .None => fail bloodnote.types.NoteError.ImageFailed { detail: "unsupported" },
+    }
     let img = match (try image.decode(bytes, image.Caps.default())) {
         .Ok(i) => i,
         .Err(e) => fail image_err(e),
     }
-    if img.w == 0u32 || img.h == 0u32 {
+    if !is_image_dims_safe(img.w, img.h) {
+        fail bloodnote.types.NoteError.ImageFailed { detail: "pixel_limit_${img.w}x${img.h}" }
+    }
+    let expected_rgba = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() != expected_rgba {
         fail bloodnote.types.NoteError.ImageFailed { detail: "malformed" }
     }
     if max_width > 0u32 && img.w > max_width {
+        let clamped_w: u32 = if max_width > MAX_IMAGE_DIM { MAX_IMAGE_DIM } else { max_width }
         let w_u64 = img.w.to_u64()
         let h_u64 = img.h.to_u64()
-        let target_w_u64 = max_width.to_u64()
+        let target_w_u64 = clamped_w.to_u64()
         let scaled_h_u64 = (h_u64 * target_w_u64 + (w_u64 / 2u64)) / w_u64
-        let target_h: u32 = if scaled_h_u64 == 0u64 { 1u32 } else { scaled_h_u64.to_u32() }
-        let resized = match (try image.resize(img, max_width, target_h)) {
+        let max_dim_u64 = MAX_IMAGE_DIM.to_u64()
+        let bounded_h_u64 = if scaled_h_u64 == 0u64 {
+            1u64
+        } else if scaled_h_u64 > max_dim_u64 {
+            max_dim_u64
+        } else {
+            scaled_h_u64
+        }
+        let target_h: u32 = bounded_h_u64.to_u32()
+        if !is_image_dims_safe(clamped_w, target_h) {
+            fail bloodnote.types.NoteError.ImageFailed { detail: "pixel_limit_${clamped_w}x${target_h}" }
+        }
+        let resized = match (try image.resize(img, clamped_w, target_h)) {
             .Ok(r) => r,
             .Err(e) => fail image_err(e),
         }

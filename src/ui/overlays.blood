@@ -82,7 +82,8 @@ priv fn draw_marked(mut v: ui.View<Msg>, key: str, text: str, spans: [bloodnote.
 priv fn draw_sheet(st: AppState, mut v: ui.View<Msg>, p: Palette) {
     let scrim = v.style(ui.Style { bg: .Some(p.scrim), overlay: true, blocks_input: false, fade_enter: true })
     let wide: f32 = if st.overlay is .GlobalSearch { 720.0 } else { 580.0 }
-    let w = std.num.min<f32>(wide, st.win_w - 48.0)
+    let w = std.num.max<f32>(std.num.min<f32>(wide, st.win_w - 48.0), 1.0)
+    let left = std.num.max<f32>((st.win_w - w) / 2.0, 0.0)
     let top = std.num.max<f32>(std.num.min<f32>(st.win_h * 0.13, 120.0), 24.0)
     v.stack("scrim", ui.Box { style: scrim, w: .Fill, h: .Fill }, |mut v| {
         v.on_click(Msg.CloseOverlay)
@@ -92,7 +93,7 @@ priv fn draw_sheet(st: AppState, mut v: ui.View<Msg>, p: Palette) {
         .Wheel { .. } => .Take,
         _ => .Pass,
     })
-    v.stack("place", ui.Box { w: .fixed(w + (st.win_w - w) / 2.0), h: .Hug, pad: ui.Insets { left: (st.win_w - w) / 2.0, top } }, |mut v| {
+    v.stack("place", ui.Box { w: .fixed(w + left), h: .Hug, pad: ui.Insets { left, top } }, |mut v| {
         let sheet = v.style(ui.Style { fade_enter: true, enter_dy: 0.0 - 6.0, ..sheet_style(p) })
         v.col("sheet", ui.Box { style: sheet, w: .fixed(w), h: .Hug }, |mut v| {
             draw_query(st, mut v, p)
@@ -408,9 +409,9 @@ priv fn draw_menu(st: AppState, mut v: ui.View<Msg>, p: Palette, label: str, at:
         .Move | .Wheel { .. } => .Take,
         _ => .Pass,
     })
-    v.stack("menu place", ui.Box { w: .fixed(at.x + at.w), h: .Hug, pad: ui.Insets { left: at.x, top: at.y } }, |mut v| {
+    v.stack("menu place", ui.Box { w: .fixed(std.num.max<f32>(at.x, 0.0) + std.num.max<f32>(at.w, 1.0)), h: .Hug, pad: ui.Insets { left: std.num.max<f32>(at.x, 0.0), top: std.num.max<f32>(at.y, 0.0) } }, |mut v| {
         let sheet = v.style(ui.Style { radius: 10.0, shadow_blur: 24.0, shadow_dy: 8.0, ..sheet_style(p) })
-        v.col("menu", ui.Box { style: sheet, w: .fixed(at.w), h: .fixed(at.h), pad: ui.Insets.xy(MENU_PAD, MENU_PAD) }, |mut v| {
+        v.col("menu", ui.Box { style: sheet, w: .fixed(std.num.max<f32>(at.w, 1.0)), h: .fixed(std.num.max<f32>(at.h, 1.0)), pad: ui.Insets.xy(MENU_PAD, MENU_PAD) }, |mut v| {
             v.describe(0u8, label)
             body(mut v)
         })

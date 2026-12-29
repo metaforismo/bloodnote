@@ -22,4 +22,23 @@ test "core types and contracts" {
     let f = fold_range(10u64, 42u64)
     assert f.start_line == 11u64
     assert f.end_line == 42u64
+
+    // Zero-length and inverted literal ByteRange must never underflow
+    let empty_r = byte_range(7u64, 7u64)
+    assert empty_r.len() == 0u64
+    assert empty_r.is_empty()
+    let inverted_r = ByteRange { start: 20u64, end: 5u64 }
+    assert inverted_r.len() == 0u64
+    assert inverted_r.is_empty()
+
+    // Extreme u64 boundaries for Selection and FoldRange
+    let u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let sel_max = Selection { anchor: u64_max, caret: 0u64 }
+    let ord_max = sel_max.ordered()
+    assert ord_max.start == 0u64 && ord_max.end == u64_max
+    assert ord_max.len() == u64_max
+    assert !sel_max.is_collapsed()
+
+    let f_max = fold_range(u64_max - 1u64, u64_max)
+    assert f_max.start_line == u64_max && f_max.end_line == u64_max
 }

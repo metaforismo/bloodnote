@@ -227,6 +227,86 @@ priv fn rows_to_metas(rows: Vec<NoteMetaRow>) -> Vec<bloodnote.types.NoteMeta> {
     out
 }
 
+priv fn idx_fold_latin1(b1: u8) -> u8 {
+    if (b1 >= 0x80u8 && b1 <= 0x85u8) || (b1 >= 0xA0u8 && b1 <= 0xA5u8) {
+        0x61u8 // ÀÁÂÃÄÅ / àáâãäå -> a
+    } else if b1 == 0x87u8 || b1 == 0xA7u8 {
+        0x63u8 // Ç / ç -> c
+    } else if (b1 >= 0x88u8 && b1 <= 0x8Bu8) || (b1 >= 0xA8u8 && b1 <= 0xABu8) {
+        0x65u8 // ÈÉÊË / èéêë -> e
+    } else if (b1 >= 0x8Cu8 && b1 <= 0x8Fu8) || (b1 >= 0xACu8 && b1 <= 0xAFu8) {
+        0x69u8 // ÌÍÎÏ / ìíîï -> i
+    } else if b1 == 0x91u8 || b1 == 0xB1u8 {
+        0x6Eu8 // Ñ / ñ -> n
+    } else if (b1 >= 0x92u8 && b1 <= 0x96u8) || (b1 >= 0xB2u8 && b1 <= 0xB6u8) {
+        0x6Fu8 // ÒÓÔÕÖ / òóôõö -> o
+    } else if (b1 >= 0x99u8 && b1 <= 0x9Cu8) || (b1 >= 0xB9u8 && b1 <= 0xBCu8) {
+        0x75u8 // ÙÚÛÜ / ùúûü -> u
+    } else if b1 == 0x9Du8 || b1 == 0xBDu8 || b1 == 0xBFu8 {
+        0x79u8 // Ý / ý / ÿ -> y
+    } else {
+        0u8
+    }
+}
+
+priv fn idx_is_combining_mark(b0: u8, b1: u8) -> bool {
+    (b0 == 0xCCu8 && b1 >= 0x80u8 && b1 <= 0xBFu8)
+        || (b0 == 0xCDu8 && b1 >= 0x80u8 && b1 <= 0xAFu8)
+}
+
+/// Folds Latin-1 accented characters, combining diacritical marks (U+0300..U+036F),
+/// and curly quotes/apostrophes/dashes before indexing into `notes_fts`.
+/// Pure ASCII strings take a zero-scan clone path because FTS5 `unicode61` already
+/// handles ASCII case folding. `notes_meta` and on-disk Markdown are never modified.
+priv fn idx_fold_for_fts(s: str) -> str {
+    if std.bytes.is_ascii(s) {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1u64
+        } else if b == 0xC3u8 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let f = idx_fold_latin1(b1)
+            if f != 0u8 {
+                out.push_byte(f)
+            } else {
+                out.push_byte(b)
+                out.push_byte(b1)
+            }
+            i += 2u64
+        } else if i + 1u64 < n && idx_is_combining_mark(b, s.byte(i + 1u64)) {
+            i += 2u64
+        } else if b == 0xE2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 {
+            let b2 = s.byte(i + 2u64)
+            if b2 == 0x98u8 || b2 == 0x99u8 {
+                out.push_byte(0x27u8) // '
+                i += 3u64
+            } else if b2 == 0x9Cu8 || b2 == 0x9Du8 {
+                out.push_byte(0x22u8) // "
+                i += 3u64
+            } else if b2 == 0x93u8 || b2 == 0x94u8 {
+                out.push_byte(0x2Du8) // -
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                out.push_byte(0x80u8)
+                out.push_byte(b2)
+                i += 3u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
 priv fn idx_sanitize_fts_token(tok: str, strip_trailing_star: bool) -> (str, bool) {
     let tlen = tok.len()
     let is_prefix = !strip_trailing_star && tlen > 1u64 && tok.byte(tlen - 1u64) == 0x2Au8 // '*'
@@ -240,6 +320,25 @@ priv fn idx_sanitize_fts_token(tok: str, strip_trailing_star: bool) -> (str, boo
     let j: u64 = 0u64
     while j < core_end {
         let b = tok.byte(j)
+        // Fold Latin-1 accents and strip combining marks to match `idx_fold_for_fts`.
+        if b == 0xC3u8 && j + 1u64 < core_end {
+            let b1 = tok.byte(j + 1u64)
+            let f = idx_fold_latin1(b1)
+            if f != 0u8 {
+                clean.push_byte(f)
+                has_term_char = true
+            } else {
+                clean.push_byte(b)
+                clean.push_byte(b1)
+                has_term_char = true
+            }
+            j += 2u64
+            continue
+        }
+        if j + 1u64 < core_end && idx_is_combining_mark(b, tok.byte(j + 1u64)) {
+            j += 2u64
+            continue
+        }
         // Normalize curly apostrophes, quotes, and dashes for FTS5 safety & recall.
         if b == 0xE2u8 && j + 2u64 < core_end && tok.byte(j + 1u64) == 0x80u8 {
             let b2 = tok.byte(j + 2u64)
@@ -259,11 +358,11 @@ priv fn idx_sanitize_fts_token(tok: str, strip_trailing_star: bool) -> (str, boo
         }
         // Preserve valid UTF-8 bytes >= 0x80 intact; strip control bytes and FTS5 syntax chars.
         if b >= 0x20u8 && b != 0x22u8 && b != 0x28u8 && b != 0x29u8 && b != 0x5Eu8 && b != 0x3Au8 {
-            clean.push_byte(b)
-            if b >= 0x80u8
-                || (b >= 0x30u8 && b <= 0x39u8)
-                || (b >= 0x41u8 && b <= 0x5Au8)
-                || (b >= 0x61u8 && b <= 0x7Au8)
+            let out_b = if b < 0x80u8 { std.text.ascii_lower(b) } else { b }
+            clean.push_byte(out_b)
+            if out_b >= 0x80u8
+                || (out_b >= 0x30u8 && out_b <= 0x39u8)
+                || (out_b >= 0x61u8 && out_b <= 0x7Au8)
             {
                 has_term_char = true
             }
@@ -274,6 +373,37 @@ priv fn idx_sanitize_fts_token(tok: str, strip_trailing_star: bool) -> (str, boo
         return ("", false)
     }
     (clean.into_str_lossy(), is_prefix)
+}
+
+priv fn sanitize_fts_prefix_query(raw: str) -> str {
+    let out = ""
+    let len = raw.len()
+    let i: u64 = 0u64
+    while i < len {
+        while i < len && idx_is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && !idx_is_ascii_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok = idx_owned_slice(raw, start, i)
+            let (clean, _is_prefix) = idx_sanitize_fts_token(tok, true)
+            if clean.len() > 0u64 {
+                if out.len() > 0u64 {
+                    std.text.push(mut out, " ")
+                }
+                std.text.push(mut out, "\"")
+                std.text.push(mut out, clean)
+                std.text.push(mut out, "\"")
+                if clean.len() >= 2u64 {
+                    std.text.push(mut out, "*")
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn sanitize_fts_query(raw: str) -> str {
@@ -425,6 +555,10 @@ pub fn upsert_note_index(
     let excerpt = meta.excerpt
     let path = meta.path
 
+    let fts_title = idx_fold_for_fts(title)
+    let fts_headings = idx_fold_for_fts(headings_text)
+    let fts_body = idx_fold_for_fts(body)
+
     try {
         let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
             let existing = tx.scalar_opt<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $id")?
@@ -439,7 +573,7 @@ pub fn upsert_note_index(
                     tx.scalar<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $id")?
                 }
             }
-            let _ = tx.exec(sql"INSERT INTO notes_fts(rowid, title, headings, body) VALUES($rid, $title, $headings_text, $body)")?
+            let _ = tx.exec(sql"INSERT INTO notes_fts(rowid, title, headings, body) VALUES($rid, $fts_title, $fts_headings, $fts_body)")?
             let _ = tx.exec(sql"DELETE FROM notes_tags WHERE note_id = $id")?
             let i: u64 = 0u64
             while i < clean_tags.len() {
@@ -505,7 +639,10 @@ pub fn replace_index_batch(entries: Vec<IndexEntry>) -> u64 needs { sql.Db } fai
                         tx.scalar<i64>(sql"SELECT rowid FROM notes_meta WHERE id = $id")?
                     }
                 }
-                let _ = tx.exec(sql"INSERT INTO notes_fts(rowid, title, headings, body) VALUES($rid, $title, $headings_text, $body)")?
+                let fts_title = idx_fold_for_fts(title)
+                let fts_headings = idx_fold_for_fts(headings_text)
+                let fts_body = idx_fold_for_fts(body)
+                let _ = tx.exec(sql"INSERT INTO notes_fts(rowid, title, headings, body) VALUES($rid, $fts_title, $fts_headings, $fts_body)")?
                 let _ = tx.exec(sql"DELETE FROM notes_tags WHERE note_id = $id")?
                 let ti: u64 = 0u64
                 while ti < clean_tags.len() {
@@ -628,6 +765,38 @@ pub fn fts_candidate_ids(fts_query: str, limit: u64) -> Vec<str> needs { sql.Db 
     let lim = u64_to_i64(limit)
 
     let safe = sanitize_fts_query(trimmed)
+    if safe.len() == 0u64 { return [] }
+
+    let res = try sql"SELECT m.id FROM notes_fts f JOIN notes_meta m ON m.rowid = f.rowid WHERE notes_fts MATCH $safe ORDER BY m.pinned DESC, m.updated_at DESC LIMIT $lim".query_as<IdRow>()
+    match res {
+        .Ok(rows) => {
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                out.push(rows[i].id.clone())
+                i += 1u64
+            }
+            out
+        }
+        .Err(e) => {
+            if is_sql_query_syntax_err(e) {
+                []
+            } else {
+                fail sql_err(e)
+            }
+        }
+    }
+}
+
+/// Runs an FTS5 prefix MATCH query (`"tok"*`) and returns up to `limit` candidate note IDs,
+/// ordered by `pinned DESC, updated_at DESC`.
+pub fn fts_prefix_candidate_ids(fts_query: str, limit: u64) -> Vec<str> needs { sql.Db } fails { bloodnote.types.NoteError } {
+    if limit == 0u64 { return [] }
+    let trimmed = std.text.trim(fts_query)
+    if trimmed.len() == 0u64 { return [] }
+    let lim = u64_to_i64(limit)
+
+    let safe = sanitize_fts_prefix_query(trimmed)
     if safe.len() == 0u64 { return [] }
 
     let res = try sql"SELECT m.id FROM notes_fts f JOIN notes_meta m ON m.rowid = f.rowid WHERE notes_fts MATCH $safe ORDER BY m.pinned DESC, m.updated_at DESC LIMIT $lim".query_as<IdRow>()

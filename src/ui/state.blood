@@ -587,7 +587,9 @@ pub fn AppState.settle_selection(mut st: AppState) {
 }
 
 /// A window side the layout can work with. A window being closed or minimized can report nothing.
-priv fn window_side(v: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(v, 100_000.0), 1.0) }
+priv fn window_side(v: f32) -> f32 {
+    if !(v >= 1.0) { 1.0 } else if v > 100_000.0 { 100_000.0 } else { v }
+}
 
 /// Brings every scroll position inside its new bounds when the window changes size.
 priv fn clamp_all(mut st: AppState) {
@@ -964,7 +966,9 @@ pub fn reduce_msg(mut st: AppState, move msg: Msg, now_ms: i64) -> Vec<WorkerCmd
     cmds
 }
 
-priv fn clamp_f(v: f64, hi: f64) -> f64 { std.num.max<f64>(0.0, std.num.min<f64>(v, std.num.max<f64>(hi, 0.0))) }
+priv fn clamp_f(v: f64, hi: f64) -> f64 {
+    if !(v >= 0.0) || !(hi >= 0.0) { 0.0 } else if v > hi { hi } else { v }
+}
 
 /// Timers: autosave, debounced search, toast expiry.
 priv fn tick(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
@@ -1053,8 +1057,9 @@ priv fn after_edit(mut st: AppState, first: u64, old_last: u64, new_last: u64, m
     let delta = new_last.to_i64() - old_last.to_i64()
     if st.folds.active_range_count() > 0u64 || hidden > 0u64 {
         st.folds.adjust_after_edit(st.outline, first, delta, total)
-        // Never type into a hidden line.
+        // Never type into or leave the edit start inside a hidden line.
         let _ = st.folds.unfold_containing(st.outline, new_last, total)
+        if first != new_last { let _ = st.folds.unfold_containing(st.outline, first, total) }
     }
     if hidden == 0u64 && st.folds.total_hidden_lines() == 0u64 && row is .Some(r) { st.heights.apply_line_delta(r, delta) }
     if st.heights.row_count() != st.folds.visible_line_count(total) { st.heights_stale = true }
@@ -1100,9 +1105,11 @@ priv fn shift_matches(mut st: AppState, a: u64, b: u64, added: u64) {
         let m = st.matches[i]
         if (m.byte_end <= a || m.byte_start >= b) && st.match_index == .Some(i) { current = .Some(kept.len()) }
         if m.byte_end <= a { kept.push(m) }
-        else if m.byte_start >= b {
-            let start = m.byte_start - (b - a) + added
-            kept.push(bloodnote.types.InNoteMatch { byte_start: start, byte_end: m.byte_end - (b - a) + added, line: if m.line > lines_after { m.line } else { lines_after }, col: m.col })
+        else if m.byte_start >= b && m.byte_end >= m.byte_start && b >= a {
+            let gap = b - a
+            let start = m.byte_start - gap + added
+            let end_b = m.byte_end - gap + added
+            kept.push(bloodnote.types.InNoteMatch { byte_start: start, byte_end: end_b, line: if m.line > lines_after { m.line } else { lines_after }, col: m.col })
         }
     }
     // Lines only move when the edit crossed a break; recount them from the text.
@@ -1133,8 +1140,8 @@ priv fn unwanted(text: str, i: u64) -> u64 {
     let c = text.byte(i)
     if c < 128u8 { return if (c < 32u8 && c != 10u8 && c != 9u8) || c == 127u8 { 1u64 } else { 0u64 } }
     // C1 controls, U+0080 to U+009F.
-    if c == 0xC2u8 { return if text.byte(i + 1u64) < 0xA0u8 { 2u64 } else { 0u64 } }
-    if c != 0xE2u8 { return 0u64 }
+    if c == 0xC2u8 { return if i + 1u64 < text.len() && text.byte(i + 1u64) < 0xA0u8 { 2u64 } else { 0u64 } }
+    if c != 0xE2u8 || i + 2u64 >= text.len() { return 0u64 }
     // U+2028 and U+2029 separate lines; U+2068 and U+2069 are the marks apps leave around names.
     let (d, e) = (text.byte(i + 1u64), text.byte(i + 2u64))
     if (d == 0x80u8 || d == 0x81u8) && (e == 0xA8u8 || e == 0xA9u8) { 3u64 } else { 0u64 }
@@ -1307,9 +1314,11 @@ priv fn undo(mut st: AppState, forward: bool, mut cmds: Vec<WorkerCmd>) {
     st.heights_stale = true
     let total = st.rope.line_count()
     let line = st.line_of(st.selection.caret)
+    let anchor_line = st.line_of(st.selection.anchor)
+    if total != old_lines { st.folds.unfold_all() }
     after_edit(mut st, line, line, line, mut cmds)
-    if total != old_lines && st.folds.active_range_count() > 0u64 { st.folds.unfold_all() }
     let _ = st.folds.unfold_containing(st.outline, line, total)
+    if anchor_line != line { let _ = st.folds.unfold_containing(st.outline, anchor_line, total) }
     st.heights_stale = true
     refresh_title(mut st)
     sync_list_entry(mut st)
@@ -1348,8 +1357,13 @@ priv fn toggle_checkbox(mut st: AppState, line: u64, mut cmds: Vec<WorkerCmd>) {
     let range = line_range(st, line)
     let head = st.text_in(range.start, floor_boundary(st, std.num.min<u64>(range.end, range.start + 200u64)))
     let i = indent_of(head).len()
-    if i + 4u64 >= head.len() + 0u64 || head.byte(i + 2u64) != 91u8 || head.byte(i + 4u64) != 93u8 { return }
-    let done = head.byte(i + 3u64) != 32u8
+    if i + 5u64 > head.len() { return }
+    let marker = head.byte(i)
+    if (marker != 45u8 && marker != 42u8 && marker != 43u8) || head.byte(i + 1u64) != 32u8 { return }
+    if head.byte(i + 2u64) != 91u8 || head.byte(i + 4u64) != 93u8 { return }
+    let mark = head.byte(i + 3u64)
+    if mark != 32u8 && mark != 120u8 && mark != 88u8 { return }
+    let done = mark != 32u8
     let at = range.start + i + 3u64
     let keep = st.selection
     if edit(mut st, at, at + 1u64, if done { " " } else { "x" }, mut cmds) {
@@ -2032,6 +2046,12 @@ priv fn leave_note(mut st: AppState, mut cmds: Vec<WorkerCmd>) {
 }
 
 priv fn drop_note(mut st: AppState, id: str) {
+    if st.card_drag is .Some(d) && d.note_id == id { end_drag(mut st) }
+    if st.context_menu is .Some(m) && m.note_id == id { close_menus(mut st) }
+    if st.prompt_note == id {
+        st.prompt_note = ""
+        if st.overlay is .CommandPalette && !(st.palette_mode is .Commands) { close_overlay(mut st) }
+    }
     let kept: Vec<bloodnote.types.NoteMeta> = Vec.with_capacity(st.notes.len())
     for i in 0u64..st.notes.len() { if st.notes[i].id != id { kept.push(st.notes[i].clone()) } }
     st.notes = kept
@@ -2039,9 +2059,21 @@ priv fn drop_note(mut st: AppState, id: str) {
 }
 
 priv fn close_note(mut st: AppState) {
+    if st.overlay is .InNoteFind { close_overlay(mut st) }
     st.is_open = false
     st.is_blank = false
     st.meta = blank_meta("", 0i64)
+    st.rope = bloodnote.rope.Rope.new()
+    st.history = bloodnote.rope.EditHistory.new()
+    st.joins.clear()
+    st.outline = bloodnote.outline.OutlineIndex.empty()
+    st.folds = bloodnote.outline.FoldState.new()
+    st.heights_stale = true
+    st.selection = bloodnote.types.Selection.caret_only(0u64)
+    st.goal_x = .None
+    st.scroll_y = 0.0
+    st.anchor = (0u64, 0.0)
+    st.reveal = .Stay
     st.marks_line = .None
     st.preedit = ""
     st.drag_from = .None
@@ -2247,6 +2279,7 @@ priv fn open_overlay(mut st: AppState, overlay: OverlayKind, mut cmds: Vec<Worke
         .None => close_overlay(mut st),
         .InNoteFind => {
             if !st.is_open { return }
+            st.settle_selection()
             let r = st.selection.ordered()
             let had = st.overlay is .InNoteFind
             st.overlay = overlay
@@ -2681,7 +2714,10 @@ priv fn jump_to_match(mut st: AppState, index: u64) {
     let m = st.matches[index]
     st.match_index = .Some(index)
     st.selection = bloodnote.types.Selection { anchor: floor_boundary(st, m.byte_start), caret: floor_boundary(st, m.byte_end) }
-    show_line(mut st, m.line, Reveal.Center)
+    let caret_line = st.line_of(st.selection.caret)
+    let anchor_line = st.line_of(st.selection.anchor)
+    if anchor_line != caret_line { let _ = st.folds.unfold_containing(st.outline, anchor_line, st.rope.line_count()) }
+    show_line(mut st, caret_line, Reveal.Center)
 }
 
 // ---------------------------------------------------------------------------
@@ -2777,7 +2813,7 @@ pub fn reduce_event(mut st: AppState, move ev: WorkerEvent, now_ms: i64) -> Vec<
             if st.search.accept_results(gen, query) { st.hits.clear(); st.search_error = detail; settle_results(mut st) }
         },
         .FindDone { gen, matches, truncated } => {
-            if gen != st.find_gen { return cmds }
+            if gen != st.find_gen || !st.is_open { return cmds }
             st.find_busy = false
             st.find_error = ""
             st.find_truncated = truncated

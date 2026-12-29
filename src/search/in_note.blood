@@ -165,8 +165,8 @@ priv fn in_fold_char_ascii(bytes: [u8], pos: u64) -> (u8, u64, bool) {
     // 2-byte UTF-8 Latin-1 Supplement (U+00C0..U+00FC)
     if b == 0xC3u8 && pos + 1u64 < n {
         let b1 = bytes[pos + 1u64]
-        let mapped: u8 = if (b1 >= 0x80u8 && b1 <= 0x84u8) || (b1 >= 0xA0u8 && b1 <= 0xA4u8) {
-            0x61u8 // ÀÁÂÃÄ / àáâãä -> a
+        let mapped: u8 = if (b1 >= 0x80u8 && b1 <= 0x85u8) || (b1 >= 0xA0u8 && b1 <= 0xA5u8) {
+            0x61u8 // ÀÁÂÃÄÅ / àáâãäå -> a
         } else if b1 == 0x87u8 || b1 == 0xA7u8 {
             0x63u8 // Ç / ç -> c
         } else if (b1 >= 0x88u8 && b1 <= 0x8Bu8) || (b1 >= 0xA8u8 && b1 <= 0xABu8) {
@@ -179,6 +179,8 @@ priv fn in_fold_char_ascii(bytes: [u8], pos: u64) -> (u8, u64, bool) {
             0x6Fu8 // ÒÓÔÕÖ / òóôõö -> o
         } else if (b1 >= 0x99u8 && b1 <= 0x9Cu8) || (b1 >= 0xB9u8 && b1 <= 0xBCu8) {
             0x75u8 // ÙÚÛÜ / ùúûü -> u
+        } else if b1 == 0x9Du8 || b1 == 0xBDu8 || b1 == 0xBFu8 {
+            0x79u8 // Ý / ý / ÿ -> y
         } else {
             0u8
         }

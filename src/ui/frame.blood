@@ -490,7 +490,7 @@ priv fn build_row(
             measure_line(host, text, runs.view_of(), src.heading_level, src.is_code_block || is_fence)
         },
     }
-    let end_x = xs[text.len()]
+    let end_x = if text.len() < xs.len() { xs[text.len()] } else { 0.0 }
     let hang: f32 = 0.0
     for i in 0u64..runs.len() {
         if runs[i].style is .ListMarker || runs[i].style is .Checkbox { .. } { hang = xs[runs[i].end] }
@@ -503,14 +503,18 @@ priv fn build_row(
     let line_h: f64 = if src.heading_level > 0u8 { heading_line(src.heading_level) } else if src.is_code_block { CODE_LINE } else { BODY_LINE }
     let top: f64 = if src.heading_level > 0u8 && src.logical_line > 0u64 { heading_space(src.heading_level) } else { 0.0 }
     let segs: Vec<PlacedSeg> = Vec.with_capacity(ranges.len())
+    let run_idx: u64 = 0u64
     for i in 0u64..ranges.len() {
         let g = ranges[i]
         let mine: Vec<PlacedRun> = Vec.with_capacity(2u64)
-        for k in 0u64..runs.len() {
+        while run_idx < runs.len() && runs[run_idx].end <= g.start { run_idx += 1u64 }
+        let k = run_idx
+        while k < runs.len() && runs[k].start < g.end {
             let r = runs[k]
             let a = if r.start > g.start { r.start } else { g.start }
             let b = if r.end < g.end { r.end } else { g.end }
             if a < b { mine.push(PlacedRun { start: a, end: b, ..r }) }
+            k += 1u64
         }
         segs.push(PlacedSeg {
             start: g.start,
@@ -630,7 +634,10 @@ pub fn prepare_frame(mut st: AppState) -> Vec<WorkerCmd> needs { TextMeasure } {
         let (line, part) = st.anchor
         st.frame.column_w = column_w
         st.forget_heights(visible)
-        if st.reveal is .Stay || st.reveal is .Caret { return_to(mut st, if line < total { line } else { total - 1u64 }, part, mut cmds) }
+        if st.reveal is .Stay || st.reveal is .Caret {
+            let safe_line = if line < total { line } else if total > 0u64 { total - 1u64 } else { 0u64 }
+            return_to(mut st, safe_line, part, mut cmds)
+        }
     }
     st.frame.column_w = column_w
     let caret_line = st.line_of(st.selection.caret)
@@ -662,7 +669,8 @@ priv fn reading_place(st: AppState) -> (u64, f64) {
     let (row, off) = st.heights.row_at_y(std.num.max<f64>(st.scroll_y - PROSE_TOP, 0.0))
     if row >= n { return st.anchor }
     if row >= st.folds.visible_line_count(st.rope.line_count()) { return st.anchor }
-    (st.line_at_row(row), off / st.heights.row_height(row))
+    let rh = st.heights.row_height(row)
+    (st.line_at_row(row), if rh > 0.0 { off / rh } else { 0.0 })
 }
 
 /// Scrolls back to a `reading_place` after the heights were reset. The line is measured first,

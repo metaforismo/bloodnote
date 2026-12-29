@@ -578,3 +578,238 @@ test "outline and fold state handle extreme u64/i64 edit deltas without trap" {
     f.adjust_after_edit(o, 0u64, i64_max, r.line_count())
     assert f.active_range_count() == 0u64
 }
+
+priv fn fences_equal(a: OutlineIndex, b: OutlineIndex, total_lines: u64) -> bool {
+    for l: u64 in 0u64..total_lines {
+        if a.in_code_fence_before_line(l) != b.in_code_fence_before_line(l) {
+            return false
+        }
+        if a.is_line_in_code_fence(l) != b.is_line_in_code_fence(l) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_lf(text: str) -> u64 {
+    let nl: u64 = 0u64
+    for i: u64 in 0u64..text.len() {
+        if std.text.byte(text, i) == 10u8 {
+            nl = nl + 1u64
+        }
+    }
+    nl
+}
+
+priv fn pick_fuzz_snippet(choice: u64) -> str {
+    match choice {
+        0u64 => "# Alpha",
+        1u64 => "## Beta ###",
+        2u64 => "### Caffè 🚀 日本語",
+        3u64 => "####\r",
+        4u64 => "   ##### Indented",
+        5u64 => "    # FourSpaces",
+        6u64 => "```",
+        7u64 => "```rust",
+        8u64 => "````md",
+        9u64 => "~~~",
+        10u64 => "~~~~python",
+        11u64 => "```info`tick",
+        12u64 => "   ```   ",
+        13u64 => "plain text line",
+        14u64 => "# A\n## B\nplain",
+        15u64 => "```\n# inside fence\n```",
+        16u64 => "",
+        17u64 => "\n",
+        18u64 => "###### Six\nbody\n### Three",
+        _ => "line\n```\n# hidden",
+    }
+}
+
+priv fn check_fold_matches_oracle(f: FoldState, o: OutlineIndex, collapsed: [u64], total_lines: u64) -> bool {
+    let hidden: Vec<bool> = Vec.with_capacity(total_lines)
+    for _i: u64 in 0u64..total_lines {
+        hidden.push(false)
+    }
+    for i: u64 in 0u64..collapsed.len {
+        let hl = collapsed[i]
+        if o.heading_index_at_line(hl) is .Some(h_idx) {
+            let end_line = o.section_end_line(h_idx, total_lines)
+            if end_line > hl {
+                for l: u64 in (hl + 1u64)..(end_line + 1u64) {
+                    hidden[l] = true
+                }
+            }
+        }
+    }
+    let exp_vis: u64 = 0u64
+    let vis_map: Vec<u64> = Vec.new()
+    for l: u64 in 0u64..total_lines {
+        if !hidden[l] {
+            exp_vis = exp_vis + 1u64
+            vis_map.push(l)
+        }
+    }
+    if f.visible_line_count(total_lines) != exp_vis {
+        return false
+    }
+    if f.total_hidden_lines() != total_lines - exp_vis {
+        return false
+    }
+    for v: u64 in 0u64..exp_vis {
+        let log = vis_map[v]
+        if f.visible_to_logical(v, total_lines) != log {
+            return false
+        }
+        match f.logical_to_visible(log) {
+            .Some(back) => {
+                if back != v {
+                    return false
+                }
+            },
+            .None => { return false },
+        }
+    }
+    for l: u64 in 0u64..total_lines {
+        if hidden[l] && !(f.logical_to_visible(l) is .None) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn next_outline_seed(seed: u64) -> u64 {
+    seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "differential: 250 randomized edits keep OutlineIndex and fences identical to from_rope" {
+    let initial = "# Root\nintro\n## Section A\n```md\n# Hidden\n```\n### After\nbody\n"
+    let r = bloodnote.rope.Rope.from_str(initial)
+    let o = OutlineIndex.from_rope(r)
+    assert outlines_equal(o, OutlineIndex.from_rope(r))
+    assert fences_equal(o, OutlineIndex.from_rope(r), r.line_count())
+
+    let seed: u64 = 0x0071_14E0_D1FF_2026u64
+    for step: u64 in 0u64..250u64 {
+        seed = next_outline_seed(seed)
+        let lc = r.line_count()
+        let mode = (seed >> 44u64) % 10u64
+        let edit_start: u64 = 0u64
+        let edit_end: u64 = 0u64
+        let repl: str = ""
+
+        if mode == 0u64 {
+            // Full wipe
+            edit_start = 0u64
+            edit_end = lc - 1u64
+            repl = ""
+        } else if mode == 1u64 {
+            // Insert/replace at byte 0 / line 0 (including opening/closing fences above headings)
+            edit_start = 0u64
+            edit_end = 0u64
+            repl = pick_fuzz_snippet((seed >> 16u64) % 20u64)
+        } else if mode == 2u64 {
+            // Edit at end of file
+            edit_start = lc - 1u64
+            edit_end = lc - 1u64
+            repl = pick_fuzz_snippet((seed >> 16u64) % 20u64)
+        } else if mode == 3u64 && lc >= 2u64 {
+            // Join two lines by deleting the separating newline (and replacing both lines)
+            edit_start = (seed >> 20u64) % (lc - 1u64)
+            edit_end = edit_start + 1u64
+            let a = pick_fuzz_snippet((seed >> 8u64) % 14u64)
+            let b = pick_fuzz_snippet((seed >> 32u64) % 14u64)
+            repl = std.text.with_capacity(a.len() + b.len())
+            repl.push(a)
+            repl.push(b)
+        } else if mode == 4u64 && lc >= 3u64 {
+            // Delete a multi-line span crossing possible headings & fences
+            edit_start = (seed >> 20u64) % lc
+            let span = ((seed >> 12u64) % 4u64) + 1u64
+            edit_end = if edit_start + span < lc { edit_start + span } else { lc - 1u64 }
+            repl = ""
+        } else {
+            // Replace random 1..3 line window with snippet
+            edit_start = (seed >> 20u64) % lc
+            let span = (seed >> 12u64) % 3u64
+            edit_end = if edit_start + span < lc { edit_start + span } else { lc - 1u64 }
+            repl = pick_fuzz_snippet((seed >> 16u64) % 20u64)
+        }
+
+        let res: Result<bool, bloodnote.types.NoteError> = try {
+            let s_br = r.line_byte_range(edit_start)?
+            let e_br = r.line_byte_range(edit_end)?
+            let _ = bloodnote.rope.Rope.replace(mut r, s_br.start, e_br.end, repl)?
+            let new_end = edit_start + count_lf(repl)
+            o.update_after_edit(r, edit_start, edit_end, new_end)
+            let full = OutlineIndex.from_rope(r)
+            outlines_equal(o, full) && fences_equal(o, full, r.line_count())
+        }
+        match res {
+            .Ok(ok) => assert ok,
+            .Err(_) => assert false,
+        }
+    }
+
+    // Also verify update_after_edit falls back cleanly if caller passes mismatched new_end_line.
+    let mismatch_doc = "# A\nline 1\n```\n# Inside\n```\n# B\n"
+    let mr = bloodnote.rope.Rope.from_str(mismatch_doc)
+    let mo = OutlineIndex.from_rope(mr)
+    let edit_res: Result<bool, bloodnote.types.NoteError> = try {
+        let s_br = mr.line_byte_range(1u64)?
+        let _ = bloodnote.rope.Rope.replace(mut mr, s_br.start, s_br.end, "x\ny\nz")?
+        // Deliberately pass wrong new_end_line (1 instead of 3); guard must trigger full rescan.
+        mo.update_after_edit(mr, 1u64, 1u64, 1u64)
+        let full = OutlineIndex.from_rope(mr)
+        outlines_equal(mo, full) && fences_equal(mo, full, mr.line_count())
+    }
+    match edit_res {
+        .Ok(ok) => assert ok,
+        .Err(_) => assert false,
+    }
+}
+
+test "differential: FoldState matches boolean oracle across nested folds and edits" {
+    let doc = "# H1\nintro\n## H2a\na1\n### H3\ndeep\n## H2b\nb1\n# H1b\ntail"
+    let r = bloodnote.rope.Rope.from_str(doc)
+    let o = OutlineIndex.from_rope(r)
+    let f = FoldState.new()
+
+    // Fold H2a (2), H3 (4), and H1b (8).
+    f.fold_heading(o, 2u64, r.line_count())
+    f.fold_heading(o, 4u64, r.line_count())
+    f.fold_heading(o, 8u64, r.line_count())
+    let c1: Vec<u64> = [2u64, 4u64, 8u64]
+    assert check_fold_matches_oracle(f, o, c1.view_of(), r.line_count())
+    assert check_fold_invariants(f, r.line_count())
+
+    // 1. Insert 2 lines BEFORE all folds (at line 0) -> shifts 2->4, 4->6, 8->10.
+    assert apply_line_edit_and_update(mut r, mut o, 0u64, 0u64, "# H1\np1\np2")
+    f.adjust_after_edit(o, 0u64, 2i64, r.line_count())
+    let c2: Vec<u64> = [4u64, 6u64, 10u64]
+    assert check_fold_matches_oracle(f, o, c2.view_of(), r.line_count())
+    assert check_fold_invariants(f, r.line_count())
+
+    // 2. Insert 1 line INSIDE H2a (at line 5) -> H2a stays 4, H3 shifts 6->7, H1b shifts 10->11.
+    assert apply_line_edit_and_update(mut r, mut o, 5u64, 5u64, "a1\na2")
+    f.adjust_after_edit(o, 5u64, 1i64, r.line_count())
+    let c3: Vec<u64> = [4u64, 7u64, 11u64]
+    assert check_fold_matches_oracle(f, o, c3.view_of(), r.line_count())
+    assert check_fold_invariants(f, r.line_count())
+
+    // 3. Edit AT folded heading H2a (replace "#..." with plain line) -> H2a dropped, H3 & H1b stay folded.
+    assert apply_line_edit_and_update(mut r, mut o, 4u64, 4u64, "no longer heading")
+    f.adjust_after_edit(o, 4u64, 0i64, r.line_count())
+    let c4: Vec<u64> = [7u64, 11u64]
+    assert check_fold_matches_oracle(f, o, c4.view_of(), r.line_count())
+    assert check_fold_invariants(f, r.line_count())
+
+    // 4. Insert an unclosed code fence at line 0 above all headings -> all folds become non-headings and clear cleanly.
+    assert apply_line_edit_and_update(mut r, mut o, 0u64, 0u64, "```\n# H1")
+    f.adjust_after_edit(o, 0u64, 1i64, r.line_count())
+    let c5: Vec<u64> = []
+    assert check_fold_matches_oracle(f, o, c5.view_of(), r.line_count())
+    assert check_fold_invariants(f, r.line_count())
+    assert f.active_range_count() == 0u64
+}

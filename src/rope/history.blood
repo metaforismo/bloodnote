@@ -5,6 +5,8 @@ namespace bloodnote.rope
 // consecutive adjacent typing/backspace runs within `coalesce_ms`.
 
 pub const DEFAULT_COALESCE_MS: i64 = 600i64
+pub const DEFAULT_MAX_UNDO_OPS: u64 = 1000u64
+pub const DEFAULT_MAX_HISTORY_BYTES: u64 = 33_554_432u64
 
 /// Direction of a single reversible edit operation.
 @derive(Copy, Eq, Show)
@@ -24,10 +26,13 @@ pub struct EditOp {
     pub timestamp_ms: i64,
 }
 
-/// Delta-based undo/redo history with time- and boundary-aware coalescing.
+/// Delta-based undo/redo history with time- and boundary-aware coalescing and bounded memory.
 pub struct EditHistory {
     priv undo_stack: Vec<EditOp>,
     priv redo_stack: Vec<EditOp>,
+    priv undo_bytes: u64,
+    priv max_ops: u64,
+    priv max_bytes: u64,
     priv coalesce_ms: i64,
     priv coalesce_broken: bool,
 }
@@ -89,19 +94,55 @@ priv fn within_window(prev_ms: i64, next_ms: i64, window_ms: i64) -> bool {
 // Public EditHistory API
 // ============================================================================
 
-/// Creates an `EditHistory` with the default 600 ms coalescing window.
+/// Creates an `EditHistory` with the default 600 ms coalescing window and bounded history caps.
 pub fn EditHistory.new() -> EditHistory {
-    EditHistory.with_coalesce_ms(DEFAULT_COALESCE_MS)
+    EditHistory.with_limits(DEFAULT_COALESCE_MS, DEFAULT_MAX_UNDO_OPS, DEFAULT_MAX_HISTORY_BYTES)
 }
 
-/// Creates an `EditHistory` with a custom coalescing window in milliseconds.
+/// Creates an `EditHistory` with a custom coalescing window in milliseconds and default memory caps.
 pub fn EditHistory.with_coalesce_ms(coalesce_ms: i64) -> EditHistory {
+    EditHistory.with_limits(coalesce_ms, DEFAULT_MAX_UNDO_OPS, DEFAULT_MAX_HISTORY_BYTES)
+}
+
+/// Creates an `EditHistory` with explicit coalescing window, max undo ops, and delta byte budget.
+/// At least the single most recent undo operation is always retained when `max_ops >= 1`.
+pub fn EditHistory.with_limits(coalesce_ms: i64, max_ops: u64, max_bytes: u64) -> EditHistory {
+    let eff_ops: u64 = if max_ops == 0u64 { 1u64 } else { max_ops }
     EditHistory {
         undo_stack: Vec.new(),
         redo_stack: Vec.new(),
+        undo_bytes: 0u64,
+        max_ops: eff_ops,
+        max_bytes,
         coalesce_ms,
         coalesce_broken: true,
     }
+}
+
+priv fn prune_undo_history(mut h: EditHistory) {
+    let n: u64 = h.undo_stack.len()
+    if n <= 1u64 || (n <= h.max_ops && h.undo_bytes <= h.max_bytes) {
+        return
+    }
+    let drop_n: u64 = 0u64
+    let rem_bytes: u64 = h.undo_bytes
+    while (n - drop_n) > 1u64 && ((n - drop_n) > h.max_ops || rem_bytes > h.max_bytes) {
+        let sz: u64 = h.undo_stack[drop_n].text.len()
+        rem_bytes = if sz <= rem_bytes { rem_bytes - sz } else { 0u64 }
+        drop_n += 1u64
+    }
+    if drop_n == 0u64 {
+        return
+    }
+    let keep: Vec<EditOp> = Vec.with_capacity(n - drop_n)
+    let i: u64 = drop_n
+    while i < n {
+        let op = h.undo_stack[i].clone()
+        keep.push(move op)
+        i += 1u64
+    }
+    h.undo_stack = move keep
+    h.undo_bytes = rem_bytes
 }
 
 pub fn EditHistory.can_undo(h: EditHistory) -> bool {
@@ -118,6 +159,10 @@ pub fn EditHistory.undo_len(h: EditHistory) -> u64 {
 
 pub fn EditHistory.redo_len(h: EditHistory) -> u64 {
     h.redo_stack.len()
+}
+
+pub fn EditHistory.undo_bytes(h: EditHistory) -> u64 {
+    h.undo_bytes
 }
 
 /// Forces the next recorded edit to begin a new undo group.
@@ -142,10 +187,11 @@ pub fn EditHistory.record_insert(
     if !h.coalesce_broken && !has_nl && h.undo_stack.len() > 0u64 {
         let last_idx = h.undo_stack.len() - 1u64
         let is_insert = h.undo_stack[last_idx].kind is .Insert
-        let prev_end = h.undo_stack[last_idx].byte_offset + h.undo_stack[last_idx].text.len()
+        let prev_off = h.undo_stack[last_idx].byte_offset
+        let prev_len = h.undo_stack[last_idx].text.len()
         let prev_ms = h.undo_stack[last_idx].timestamp_ms
         let prev_after = h.undo_stack[last_idx].after_sel
-        let adjacent = byte_offset == prev_end
+        let adjacent = byte_offset >= prev_off && (byte_offset - prev_off) == prev_len
         let contiguous_sel = prev_after.is_collapsed() && before_sel == prev_after
         if is_insert && adjacent && contiguous_sel && within_window(prev_ms, timestamp_ms, h.coalesce_ms) {
             let prev_has_nl = str_contains_newline(h.undo_stack[last_idx].text)
@@ -156,10 +202,13 @@ pub fn EditHistory.record_insert(
                 h.undo_stack[last_idx].text = move merged
                 h.undo_stack[last_idx].after_sel = after_sel
                 h.undo_stack[last_idx].timestamp_ms = timestamp_ms
+                h.undo_bytes += text.len()
+                prune_undo_history(mut h)
                 return
             }
         }
     }
+    let delta_len: u64 = text.len()
     h.undo_stack.push(EditOp {
         kind: .Insert,
         byte_offset,
@@ -168,7 +217,9 @@ pub fn EditHistory.record_insert(
         after_sel,
         timestamp_ms,
     })
+    h.undo_bytes += delta_len
     h.coalesce_broken = has_nl
+    prune_undo_history(mut h)
 }
 
 /// Records a delete delta already applied to the rope, clearing the redo stack.
@@ -192,7 +243,7 @@ pub fn EditHistory.record_delete(
         let prev_ms = h.undo_stack[last_idx].timestamp_ms
         let prev_after = h.undo_stack[last_idx].after_sel
         let contiguous_sel = prev_after.is_collapsed() && before_sel == prev_after
-        let is_backspace = (byte_offset + deleted_text.len()) == prev_off
+        let is_backspace = byte_offset <= prev_off && (prev_off - byte_offset) == deleted_text.len()
         let is_fwd_delete = byte_offset == prev_off
         if is_delete && (is_backspace || is_fwd_delete) && contiguous_sel && within_window(prev_ms, timestamp_ms, h.coalesce_ms) {
             let prev_has_nl = str_contains_newline(h.undo_stack[last_idx].text)
@@ -209,10 +260,13 @@ pub fn EditHistory.record_delete(
                 }
                 h.undo_stack[last_idx].after_sel = after_sel
                 h.undo_stack[last_idx].timestamp_ms = timestamp_ms
+                h.undo_bytes += deleted_text.len()
+                prune_undo_history(mut h)
                 return
             }
         }
     }
+    let delta_len: u64 = deleted_text.len()
     h.undo_stack.push(EditOp {
         kind: .Delete,
         byte_offset,
@@ -221,7 +275,9 @@ pub fn EditHistory.record_delete(
         after_sel,
         timestamp_ms,
     })
+    h.undo_bytes += delta_len
     h.coalesce_broken = has_nl
+    prune_undo_history(mut h)
 }
 
 /// Undoes the most recent edit group on `rope` and returns the selection to restore.
@@ -254,6 +310,8 @@ pub fn EditHistory.undo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
         h.undo_stack.push(move op)
         fail e
     }
+    let op_len: u64 = op.text.len()
+    h.undo_bytes = if op_len <= h.undo_bytes { h.undo_bytes - op_len } else { 0u64 }
     let sel = op.before_sel
     h.redo_stack.push(move op)
     .Some(sel)
@@ -289,7 +347,10 @@ pub fn EditHistory.redo(mut h: EditHistory, mut rope: Rope) -> Option<bloodnote.
         h.redo_stack.push(move op)
         fail e
     }
+    let op_len: u64 = op.text.len()
+    h.undo_bytes += op_len
     let sel = op.after_sel
     h.undo_stack.push(move op)
+    prune_undo_history(mut h)
     .Some(sel)
 }

@@ -650,3 +650,421 @@ test "overlay_search_matches_utf8 clamps truncated giant lines and misaligned UT
     let (erow, eoff) = empty_cache.row_at_y(-50.0)
     assert erow == 0u64 && approx_eq(eoff, 0.0, 0.001)
 }
+
+priv fn make_repeated(pattern: str, target_bytes: u64) -> str {
+    let out: str = std.text.with_capacity(target_bytes + pattern.len())
+    while out.len() < target_bytes {
+        out.push(pattern)
+    }
+    out
+}
+
+priv fn oracle_y_offset(heights: [f64], row: u64) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0u64..row {
+        acc = acc + heights[i]
+    }
+    acc
+}
+
+priv fn oracle_row_at_y(heights: [f64], y: f64) -> (u64, f64) {
+    let n = heights.len
+    if n == 0u64 || !(y > 0.0) {
+        return (0u64, 0.0)
+    }
+    let acc: f64 = 0.0
+    for i in 0u64..n {
+        let next = acc + heights[i]
+        if y < next {
+            let within = if y > acc { y - acc } else { 0.0 }
+            return (i, within)
+        }
+        acc = next
+    }
+    (n - 1u64, heights[n - 1u64])
+}
+
+priv fn check_cache_matches_oracle(c: LineHeightCache, heights: [f64], measured: [bool], def_h: f64) -> bool {
+    let n = heights.len
+    if c.row_count() != n {
+        return false
+    }
+    let exp_measured: u64 = 0u64
+    for r in 0u64..n {
+        if measured[r] {
+            exp_measured = exp_measured + 1u64
+        }
+        if c.is_measured(r) != measured[r] {
+            return false
+        }
+        if !approx_eq(c.row_height(r), heights[r], 0.0001) {
+            return false
+        }
+        if !measured[r] && !approx_eq(heights[r], def_h, 0.0001) {
+            return false
+        }
+    }
+    if c.measured_count() != exp_measured {
+        return false
+    }
+    let oracle_total = oracle_y_offset(heights, n)
+    if !approx_eq(c.total_height(), oracle_total, 0.01) {
+        return false
+    }
+    if !approx_eq(c.y_offset_for_row(n), oracle_total, 0.01) {
+        return false
+    }
+    let step = if n > 64u64 { n / 32u64 } else { 1u64 }
+    let r: u64 = 0u64
+    while r < n {
+        let oy = oracle_y_offset(heights, r)
+        if !approx_eq(c.y_offset_for_row(r), oy, 0.01) {
+            return false
+        }
+        let (cr_top, co_top) = c.row_at_y(oy)
+        let (or_top, oo_top) = oracle_row_at_y(heights, oy)
+        if cr_top != or_top || !approx_eq(co_top, oo_top, 0.01) {
+            return false
+        }
+        let mid_y = oy + heights[r] * 0.5
+        let (cr_mid, co_mid) = c.row_at_y(mid_y)
+        let (or_mid, oo_mid) = oracle_row_at_y(heights, mid_y)
+        if cr_mid != or_mid || !approx_eq(co_mid, oo_mid, 0.01) {
+            return false
+        }
+        r = r + step
+    }
+    if n > 0u64 {
+        let (cr_neg, co_neg) = c.row_at_y(-10.0)
+        if cr_neg != 0u64 || !approx_eq(co_neg, 0.0, 0.0001) {
+            return false
+        }
+        let (cr_end, co_end) = c.row_at_y(oracle_total + 100.0)
+        if cr_end != n - 1u64 || !approx_eq(co_end, heights[n - 1u64], 0.01) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn next_seed(seed: u64) -> u64 {
+    seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn oracle_apply_line_delta(
+    heights: [f64],
+    measured: [bool],
+    def_h: f64,
+    edit_row: u64,
+    delta_rows: i64,
+) -> (Vec<f64>, Vec<bool>) {
+    let old_n = heights.len
+    if delta_rows == 0i64 {
+        let nh: Vec<f64> = Vec.with_capacity(old_n)
+        let nm: Vec<bool> = Vec.with_capacity(old_n)
+        for r in 0u64..old_n {
+            nh.push(heights[r])
+            nm.push(measured[r])
+        }
+        if edit_row < old_n {
+            nh[edit_row] = def_h
+            nm[edit_row] = false
+        }
+        return (nh, nm)
+    }
+    let nh: Vec<f64> = Vec.new()
+    let nm: Vec<bool> = Vec.new()
+    if delta_rows > 0i64 {
+        let add = delta_rows.to_u64()
+        let split = if edit_row < old_n { edit_row } else { old_n }
+        for r in 0u64..split {
+            nh.push(heights[r])
+            nm.push(measured[r])
+        }
+        let gap_end = split + add
+        for _r in split..gap_end {
+            nh.push(def_h)
+            nm.push(false)
+        }
+        for r in split..old_n {
+            nh.push(heights[r])
+            nm.push(measured[r])
+        }
+        if edit_row < old_n {
+            // Extra gap if edit_row >= old_n already initialized to def_h/false
+        }
+    } else {
+        let del = (0i64 - delta_rows).to_u64()
+        let new_n = if del >= old_n { 0u64 } else { old_n - del }
+        let prefix_end = if edit_row < old_n { edit_row } else { old_n }
+        let safe_prefix = if prefix_end < new_n { prefix_end } else { new_n }
+        for r in 0u64..safe_prefix {
+            nh.push(heights[r])
+            nm.push(measured[r])
+        }
+        if edit_row < old_n && del < old_n - edit_row {
+            let tail_start = edit_row + del
+            for r in tail_start..old_n {
+                if nh.len() < new_n {
+                    nh.push(heights[r])
+                    nm.push(measured[r])
+                }
+            }
+        }
+        if edit_row < new_n {
+            nh[edit_row] = def_h
+            nm[edit_row] = false
+        }
+    }
+    (nh, nm)
+}
+
+test "differential: LineHeightCache matches Vec oracle across sparse, Fenwick promotion, and edits" {
+    let def_h: f64 = 22.0
+    let seed: u64 = 0xCACE_B175_1234_5678u64
+
+    // Phase 1: Random operations in Sparse mode + crossing SPARSE_PROMOTE_LIMIT into Dense mode + demotion
+    let init_n: u64 = 1_150u64
+    let cache = LineHeightCache.new(init_n, def_h)
+    let heights: Vec<f64> = Vec.with_capacity(init_n)
+    let measured: Vec<bool> = Vec.with_capacity(init_n)
+    for _i in 0u64..init_n {
+        heights.push(def_h)
+        measured.push(false)
+    }
+
+    // Measure 1,030 distinct rows to force Sparse -> Dense Fenwick promotion right at 1,025.
+    for i in 0u64..1_030u64 {
+        seed = next_seed(seed)
+        let h = def_h + ((seed >> 32u64) % 7u64).to_f64() * 9.5 - 6.0
+        let safe_h = if h > 4.0 { h } else { 4.0 }
+        let d_got = cache.set_measured_height(i, safe_h)
+        let d_exp = safe_h - heights[i]
+        assert approx_eq(d_got, d_exp, 0.0001)
+        heights[i] = safe_h
+        measured[i] = true
+        if i == 0u64 || i == 512u64 || i == SPARSE_PROMOTE_LIMIT - 1u64 || i == SPARSE_PROMOTE_LIMIT || i == 1_029u64 {
+            assert check_cache_matches_oracle(cache, heights.view_of(), measured.view_of(), def_h)
+        }
+    }
+
+    // Apply 60 random mutations in Dense mode (set, invalidate, insert, delete, zero-delta).
+    for step in 0u64..60u64 {
+        seed = next_seed(seed)
+        let op = (seed >> 40u64) % 5u64
+        let cur_n = heights.len()
+        if op == 0u64 && cur_n > 0u64 {
+            let row = (seed >> 16u64) % cur_n
+            let h = if ((seed >> 8u64) % 4u64) == 0u64 { def_h } else { 10.0 + ((seed >> 24u64) % 90u64).to_f64() }
+            let d_got = cache.set_measured_height(row, h)
+            assert approx_eq(d_got, h - heights[row], 0.0001)
+            heights[row] = h
+            measured[row] = true
+        } else if op == 1u64 && cur_n > 0u64 {
+            let row = (seed >> 16u64) % cur_n
+            cache.invalidate_row(row)
+            heights[row] = def_h
+            measured[row] = false
+        } else if op == 2u64 {
+            let row = if cur_n == 0u64 { 0u64 } else { (seed >> 16u64) % (cur_n + 2u64) }
+            let add = (((seed >> 24u64) % 8u64) + 1u64).to_i64()
+            cache.apply_line_delta(row, add)
+            let (nh, nm) = oracle_apply_line_delta(heights.view_of(), measured.view_of(), def_h, row, add)
+            heights = nh
+            measured = nm
+        } else if op == 3u64 && cur_n > 0u64 {
+            let row = (seed >> 16u64) % cur_n
+            let del = (((seed >> 24u64) % 10u64) + 1u64).to_i64()
+            cache.apply_line_delta(row, 0i64 - del)
+            let (nh, nm) = oracle_apply_line_delta(heights.view_of(), measured.view_of(), def_h, row, 0i64 - del)
+            heights = nh
+            measured = nm
+        } else {
+            let row = if cur_n == 0u64 { 0u64 } else { (seed >> 16u64) % (cur_n + 1u64) }
+            cache.apply_line_delta(row, 0i64)
+            let (nh, nm) = oracle_apply_line_delta(heights.view_of(), measured.view_of(), def_h, row, 0i64)
+            heights = nh
+            measured = nm
+        }
+        if (step % 5u64) == 0u64 || step == 59u64 {
+            assert check_cache_matches_oracle(cache, heights.view_of(), measured.view_of(), def_h)
+        }
+    }
+
+    // Force Dense -> Sparse demotion by invalidating down below SPARSE_PROMOTE_LIMIT and editing.
+    let n_now = heights.len()
+    let drop_target = if n_now > 50u64 { 50u64 } else { n_now }
+    for r in 0u64..drop_target {
+        cache.invalidate_row(r)
+        heights[r] = def_h
+        measured[r] = false
+    }
+    cache.apply_line_delta(0u64, 2i64)
+    let (nh2, nm2) = oracle_apply_line_delta(heights.view_of(), measured.view_of(), def_h, 0u64, 2i64)
+    heights = nh2
+    measured = nm2
+    assert check_cache_matches_oracle(cache, heights.view_of(), measured.view_of(), def_h)
+
+    // Delete more rows than exist (clamps to 0 rows).
+    cache.apply_line_delta(0u64, -50_000i64)
+    let empty_h: Vec<f64> = Vec.new()
+    let empty_m: Vec<bool> = Vec.new()
+    assert check_cache_matches_oracle(cache, empty_h.view_of(), empty_m.view_of(), def_h)
+
+    // Reset with invalidate_all (resize rows + new default height).
+    def_h = 18.0
+    cache.invalidate_all(32u64, def_h)
+    let h3: Vec<f64> = Vec.new()
+    let m3: Vec<bool> = Vec.new()
+    for _i in 0u64..32u64 {
+        h3.push(def_h)
+        m3.push(false)
+    }
+    assert check_cache_matches_oracle(cache, h3.view_of(), m3.view_of(), def_h)
+}
+
+test "pathological 16KB unmatched delimiter lines style strictly O(n) in < 2ms" {
+    let cases: Vec<str> = Vec.new()
+
+    // Case 0: a + 16,383 unmatched/repeated '*' (not a horizontal rule)
+    let c0: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    c0.push("a")
+    while c0.len() < MAX_STYLED_LINE_BYTES { c0.push("*") }
+    cases.push(c0)
+
+    // Case 1: 16,381 '[' + "]x" (previously true O(n^2)!)
+    let c1: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while c1.len() + 2u64 < MAX_STYLED_LINE_BYTES { c1.push("[") }
+    c1.push("]x")
+    cases.push(c1)
+
+    // Case 2: "![" repeated + "]x" (previously true O(n^2)!)
+    let c2: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while c2.len() + 2u64 < MAX_STYLED_LINE_BYTES { c2.push("![") }
+    c2.push("]x")
+    cases.push(c2)
+
+    // Case 3: 16,384 unmatched '['
+    cases.push(make_repeated("[", MAX_STYLED_LINE_BYTES))
+
+    // Case 4: a + 16,383 backticks (not a fence prefix)
+    let c4: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    c4.push("a")
+    while c4.len() < MAX_STYLED_LINE_BYTES { c4.push("`") }
+    cases.push(c4)
+
+    // Case 5: a + 16,383 tildes
+    let c5: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    c5.push("a")
+    while c5.len() < MAX_STYLED_LINE_BYTES { c5.push("~") }
+    cases.push(c5)
+
+    // Case 6: "(_ " repeated + "_x"
+    let c6: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while c6.len() + 5u64 <= MAX_STYLED_LINE_BYTES { c6.push("(_ ") }
+    c6.push("_x")
+    cases.push(c6)
+
+    // Case 7: "* " repeated (unmatched italic starters)
+    cases.push(make_repeated("* ", MAX_STYLED_LINE_BYTES))
+
+    // Case 8: "****a**" style repeating asterisk clusters
+    let c8: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    while c8.len() + 6u64 <= MAX_STYLED_LINE_BYTES { c8.push("***a**") }
+    cases.push(c8)
+
+    provide { std.sys.Clock.Live } {
+        for idx in 0u64..cases.len() {
+            let line = cases[idx]
+            assert line.len() <= MAX_STYLED_LINE_BYTES
+            let t0 = std.sys.Clock.now()
+            let (runs, _lvl, _img) = style_markdown_line(line, false)
+            let elapsed_ns = std.sys.Clock.now() - t0
+            assert verify_runs_cover_line(runs.view_of(), line.len())
+            // Must finish strictly under 2 ms (2,000,000 ns) per 16 KB line.
+            assert elapsed_ns < 2_000_000u64
+        }
+    }
+}
+
+test "MAX_STYLED_LINE_BYTES exact boundary, UTF-8 straddle, and many-run wrapping" {
+    // Exact MAX_STYLED_LINE_BYTES line is styled completely.
+    let exact_line: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES)
+    exact_line.push("## ")
+    while exact_line.len() + 8u64 <= MAX_STYLED_LINE_BYTES {
+        exact_line.push("**bold**")
+    }
+    while exact_line.len() < MAX_STYLED_LINE_BYTES {
+        exact_line.push("x")
+    }
+    assert exact_line.len() == MAX_STYLED_LINE_BYTES
+    let (e_runs, e_lvl, _) = style_markdown_line(exact_line, false)
+    assert e_lvl == 2u8
+    assert verify_runs_cover_line(e_runs.view_of(), exact_line.len())
+    assert has_style(e_runs.view_of(), RunStyle.Bold)
+
+    // 4-byte emoji straddling MAX_STYLED_LINE_BYTES boundary in a Rope line.
+    let straddle: str = std.text.with_capacity(MAX_STYLED_LINE_BYTES + 128u64)
+    while straddle.len() < MAX_STYLED_LINE_BYTES - 2u64 {
+        straddle.push("a")
+    }
+    straddle.push("🚀 fine della riga lunga con **testo**")
+    let rope = bloodnote.rope.Rope.from_str(straddle)
+    let matches: Vec<bloodnote.types.InNoteMatch> = [
+        bloodnote.types.InNoteMatch {
+            byte_start: MAX_STYLED_LINE_BYTES - 6u64,
+            byte_end: MAX_STYLED_LINE_BYTES + 6u64,
+            line: 0u64,
+            col: MAX_STYLED_LINE_BYTES - 6u64,
+        },
+    ]
+    let (srow, _next_f) = style_single_viewport_row(
+        rope,
+        0u64,
+        0u64,
+        0u64,
+        0.0,
+        false,
+        matches.view_of(),
+        .Some(MAX_STYLED_LINE_BYTES - 6u64),
+    )
+    assert srow.text.len() == MAX_STYLED_LINE_BYTES - 2u64
+    assert rope.is_char_boundary(srow.text.len())
+    assert verify_runs_cover_line(srow.segments[0u64].runs.view_of(), srow.text.len())
+
+    // Many inline runs clipped across many wrap segments (verifies monotonic cursor slicer).
+    let rich_line = make_repeated("*w* `c` [l](u) ", 1_500u64)
+    let rich_rope = bloodnote.rope.Rope.from_str(rich_line)
+    let rich_cache = LineHeightCache.new(1u64, 22.0)
+    let cfg = LayoutConfig.default_config()
+    let no_matches: Vec<bloodnote.types.InNoteMatch> = Vec.new()
+    let (_range, rows) = layout_viewport_rows(
+        rich_rope,
+        mut rich_cache,
+        0.0,
+        cfg,
+        identity_line,
+        no_folded,
+        no_matches.view_of(),
+        .None,
+    )
+    assert rows.len() == 1u64
+    let segs = rows[0u64].segments.view_of()
+    assert segs.len > 10u64
+    let pos: u64 = 0u64
+    for s in 0u64..segs.len {
+        let seg = segs[s]
+        assert seg.byte_start == pos
+        let rpos = seg.byte_start
+        for k in 0u64..seg.runs.len() {
+            let run = seg.runs[k]
+            assert run.byte_start == rpos
+            assert run.byte_end > run.byte_start
+            rpos = run.byte_end
+        }
+        assert rpos == seg.byte_end
+        pos = seg.byte_end
+    }
+    assert pos == rich_line.len()
+}

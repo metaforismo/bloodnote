@@ -1451,3 +1451,360 @@ test "global search: UpdatedFilter handles i64::MAX without overflow" {
     assert f.matches(i64_max)
     assert !f.matches(i64_max - 11i64)
 }
+
+// ============================================================================
+// 5. Search Intelligence Upgrades (FTS5 Folding, Normalized Phrases,
+//    Single-Word Typo Fallback, Precision, Heading Hierarchy, Meta Boost)
+// ============================================================================
+
+test "global search: FTS5 direct accent, NFD combining-mark, and curly-apostrophe recall" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        // Construct NFD "cafe\u{0301}" via raw UTF-8 bytes so source stays plain UTF-8
+        let nfd_buf = std.bytes.Bytes.with_capacity(16u64)
+        nfd_buf.push_str("cafe")
+        nfd_buf.push_byte(0xCCu8)
+        nfd_buf.push_byte(0x81u8)
+        let nfd_cafe = nfd_buf.into_str_lossy()
+
+        let m_it = st_seed_note(
+            vault,
+            "n_it",
+            "Università & Città",
+            "Studio",
+            ["lingua"],
+            false,
+            "Non so perché l’intero capitolo di Ångström e $nfd_cafe sia così chiaro. I’ve checked piñata façade.\n",
+        )?
+
+        // Query FTS5 DIRECTLY (no fallback involved) to prove index-time folding works
+        let ids_perche = bloodnote.storage.fts_candidate_ids("perche", 10u64)?
+        assert ids_perche.len() == 1u64 && ids_perche[0u64] == m_it.id
+
+        let ids_univ = bloodnote.storage.fts_candidate_ids("universita", 10u64)?
+        assert ids_univ.len() == 1u64 && ids_univ[0u64] == m_it.id
+
+        let ids_citta = bloodnote.storage.fts_candidate_ids("citta", 10u64)?
+        assert ids_citta.len() == 1u64 && ids_citta[0u64] == m_it.id
+
+        let ids_lintero = bloodnote.storage.fts_candidate_ids("l'intero", 10u64)?
+        assert ids_lintero.len() == 1u64 && ids_lintero[0u64] == m_it.id
+
+        let ids_ive = bloodnote.storage.fts_candidate_ids("I've", 10u64)?
+        assert ids_ive.len() == 1u64 && ids_ive[0u64] == m_it.id
+
+        let ids_ang = bloodnote.storage.fts_candidate_ids("angstrom", 10u64)?
+        assert ids_ang.len() == 1u64 && ids_ang[0u64] == m_it.id
+
+        let ids_cafe = bloodnote.storage.fts_candidate_ids("cafe", 10u64)?
+        assert ids_cafe.len() == 1u64 && ids_cafe[0u64] == m_it.id
+
+        let ids_pinata = bloodnote.storage.fts_candidate_ids("pinata", 10u64)?
+        assert ids_pinata.len() == 1u64 && ids_pinata[0u64] == m_it.id
+
+        let ids_facade = bloodnote.storage.fts_candidate_ids("facade", 10u64)?
+        assert ids_facade.len() == 1u64 && ids_facade[0u64] == m_it.id
+
+        // Direct FTS5 phrase recall across folded apostrophe & accents
+        let pids = bloodnote.storage.fts_phrase_candidate_ids("l'intero capitolo", 10u64)?
+        assert pids.len() == 1u64 && pids[0u64] == m_it.id
+
+        let pids2 = bloodnote.storage.fts_phrase_candidate_ids("perche l'intero", 10u64)?
+        assert pids2.len() == 1u64 && pids2[0u64] == m_it.id
+
+        // Display metadata in `notes_meta` MUST remain completely untouched
+        let stored_opt = bloodnote.storage.get_note_meta(m_it.id)?
+        assert stored_opt is .Some(_)
+        if stored_opt is .Some(sm) {
+            assert sm.title == "Università & Città"
+        }
+
+        // Verify `replace_index_batch` also folds `notes_fts` cleanly
+        let batch_meta = st_make_meta("n_batch", "Città Nuova", "Docs", [], false, 20i64, "/vault/notes/n_batch.md")
+        let entries: Vec<bloodnote.storage.IndexEntry> = [
+            bloodnote.storage.IndexEntry {
+                meta: batch_meta,
+                headings: "Perché l’intero",
+                body: "Università statale e l’intero corso.",
+            },
+        ]
+        assert bloodnote.storage.replace_index_batch(entries)? == 1u64
+        assert bloodnote.storage.fts_candidate_ids("universita", 10u64)?.len() == 1u64
+        assert bloodnote.storage.fts_candidate_ids("perche", 10u64)?.len() == 1u64
+        assert bloodnote.storage.fts_candidate_ids("l'intero", 10u64)?.len() == 1u64
+        let bm_opt = bloodnote.storage.get_note_meta("n_batch")?
+        if bm_opt is .Some(bm) {
+            assert bm.title == "Città Nuova"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "global search: markdown-formatted and soft-wrap phrase matches beat repeated word noise" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let spam = std.text.with_capacity(512u64)
+        let r: u64 = 0u64
+        while r < 30u64 {
+            spam.push("studio ")
+            if (r % 5u64) == 4u64 {
+                spam.push("\n")
+            }
+            r += 1u64
+        }
+        spam.push("\n\nMolto lontano compare bitcoin una sola volta.\n")
+        let _ = st_seed_note(vault, "n_spam", "Nota A", "Docs", [], false, spam)?
+        let _ = st_seed_note(vault, "n_para", "Nota B", "Docs", [], false, "Riga con studio\n\nbitcoin in nuovo paragrafo.\n")?
+        let _ = st_seed_note(vault, "n_bold", "Nota C", "Docs", [], false, "Appunto con **studio** bitcoin oggi.\n")?
+        let _ = st_seed_note(vault, "n_code", "Nota D", "Docs", [], false, "Appunto con `studio` bitcoin oggi.\n")?
+        let _ = st_seed_note(vault, "n_wrap", "Nota E", "Docs", [], false, "Appunto con studio\nbitcoin oggi.\n")?
+        let _ = st_seed_note(vault, "n_ws", "Nota F", "Docs", [], false, "Appunto con studio   \t bitcoin oggi.\n")?
+        let _ = st_seed_note(vault, "n_raw", "Nota G", "Docs", [], false, "Appunto con studio bitcoin oggi.\n")?
+        let _ = st_seed_note(vault, "n_snake", "Nota H", "Docs", [], false, "Variabile citta target senza underscore.\n")?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        let hits = search_global_indexed("studio bitcoin", now_ms, opts, tok)?
+        assert hits.len() == 7u64
+        // Exact raw phrase must rank #1, strictly above normalized phrases
+        assert hits[0u64].note_id == "n_raw"
+        let raw_score = hits[0u64].score
+        let bold_score: i64 = 0i64
+        let code_score: i64 = 0i64
+        let wrap_score: i64 = 0i64
+        let ws_score: i64 = 0i64
+        let para_score: i64 = 0i64
+        let spam_score: i64 = 0i64
+        let i: u64 = 0u64
+        while i < hits.len() {
+            let h = hits[i]
+            if h.note_id == "n_bold" { bold_score = h.score }
+            else if h.note_id == "n_code" { code_score = h.score }
+            else if h.note_id == "n_wrap" { wrap_score = h.score }
+            else if h.note_id == "n_ws" { ws_score = h.score }
+            else if h.note_id == "n_para" { para_score = h.score }
+            else if h.note_id == "n_spam" { spam_score = h.score }
+            i += 1u64
+        }
+        // Raw phrase (+3500) strictly beats Markdown/soft-wrap normalized (+2800)
+        assert raw_score - bold_score >= 600i64
+        assert raw_score - code_score >= 600i64
+        assert raw_score - wrap_score >= 600i64
+        assert raw_score - ws_score >= 600i64
+        // Every normalized phrase beats both paragraph-break AND 30x repeated single-word spam
+        assert bold_score - spam_score > 2500i64
+        assert code_score - spam_score > 2500i64
+        assert wrap_score - spam_score > 2500i64
+        assert ws_score - spam_score > 2500i64
+        assert bold_score - para_score > 2500i64
+
+        // Quoted phrase MUST also find Markdown-formatted & soft-wrap phrases
+        let qhits = search_global_indexed("\"studio bitcoin\"", now_ms, GlobalSearchOptions { limit: 25u64, max_snippets_per_note: 2u64, context_lines: 0u64 }, tok)?
+        assert qhits.len() >= 5u64
+        assert qhits[0u64].note_id == "n_raw"
+        let saw_bold = false
+        let saw_code = false
+        let saw_wrap = false
+        let qi: u64 = 0u64
+        while qi < qhits.len() {
+            let h = qhits[qi]
+            if h.note_id == "n_bold" {
+                saw_bold = true
+                assert h.snippets.len() >= 1u64 && h.snippets[0u64].highlights.len() >= 2u64
+            } else if h.note_id == "n_code" {
+                saw_code = true
+            } else if h.note_id == "n_wrap" {
+                saw_wrap = true
+                assert h.snippets.len() >= 1u64
+                assert h.snippets[0u64].text.contains("studio")
+                assert h.snippets[0u64].text.contains("bitcoin")
+            }
+            qi += 1u64
+        }
+        assert saw_bold && saw_code && saw_wrap
+
+        // Snake_case query must NOT falsely match space-separated words via underscore stripping
+        let snake_doc = search_note_document(
+            parse_query("\"citta_target\"", now_ms),
+            st_make_meta("n_snake", "Nota H", "Docs", [], false, now_ms, ""),
+            "Variabile citta target senza underscore.\n",
+            opts,
+        )?
+        assert snake_doc is .None
+    }
+}
+
+test "global search: single-word typo fallback handles transpositions, deletions, and substitutions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let _ = st_seed_note(vault, "n_btc", "Bitcoin Guide", "Finance", ["crypto"], false, "Cold storage and keys.\n")?
+        let _ = st_seed_note(vault, "n_alg", "Appunti Lezione", "Math", [], false, "Spiegazione passo passo di un algoritmo ricorsivo.\n")?
+        let _ = st_seed_note(vault, "n_algeb", "Geometria", "Math", [], false, "Concetto algebrico di base.\n")?
+        let _ = st_seed_note(vault, "n_kang", "Fauna", "Notes", [], false, "A wild kangaroo jumped across the plain.\n")?
+        let _ = st_seed_note(vault, "n_dist", "Sistemi", "Eng", [], false, "Architettura distribuita fault tolerant.\n")?
+
+        let now_ms = bloodnote.effects.wall_ms()
+        let opts = GlobalSearchOptions.default()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        // Title transposition ("bticoin" -> "Bitcoin")
+        let h_btc = search_global_indexed("bticoin", now_ms, opts, tok)?
+        assert h_btc.len() >= 1u64
+        assert h_btc[0u64].note_id == "n_btc"
+
+        // Body-only transposition ("algortimo" -> "algoritmo") with valid highlight
+        let h_alg = search_global_indexed("algortimo", now_ms, opts, tok)?
+        assert h_alg.len() >= 1u64
+        assert h_alg[0u64].note_id == "n_alg"
+        assert h_alg[0u64].snippets.len() >= 1u64
+        let asnip = h_alg[0u64].snippets[0u64]
+        assert asnip.highlights.len() >= 1u64
+        assert asnip.text[asnip.highlights[0u64].start..asnip.highlights[0u64].end] == "algoritmo"
+
+        // Body-only deletion ("algebrco" -> "algebrico")
+        let h_algeb = search_global_indexed("algebrco", now_ms, opts, tok)?
+        assert h_algeb.len() >= 1u64
+        assert h_algeb[0u64].note_id == "n_algeb"
+
+        // Body-only substitution ("kangarro" -> "kangaroo")
+        let h_kang = search_global_indexed("kangarro", now_ms, opts, tok)?
+        assert h_kang.len() >= 1u64
+        assert h_kang[0u64].note_id == "n_kang"
+
+        // Body-only suffix substitution ("distribuito" -> "distribuita")
+        let h_dist = search_global_indexed("distribuito", now_ms, opts, tok)?
+        assert h_dist.len() >= 1u64
+        assert h_dist[0u64].note_id == "n_dist"
+
+        // Char-0 typo via bounded fallback ("xbitcoin" -> "Bitcoin")
+        let h_xbtc = search_global_indexed("xbitcoin", now_ms, opts, tok)?
+        assert h_xbtc.len() >= 1u64
+        assert h_xbtc[0u64].note_id == "n_btc"
+
+        // Filters still apply during typo fallback
+        let h_filtered = search_global_indexed("folder:NonExistent bticoin", now_ms, opts, tok)?
+        assert h_filtered.len() == 0u64
+
+        // Unrelated query and < 4 char query must stay empty
+        assert search_global_indexed("zzzzqqq", now_ms, opts, tok)?.len() == 0u64
+        assert search_global_indexed("xyz", now_ms, opts, tok)?.len() == 0u64
+    }
+}
+
+test "global search: whole-word > word-prefix > mid-word precision and prefix recall" {
+    let opts = GlobalSearchOptions.default()
+    let now_ms: i64 = 1_700_000_000_000i64
+    let parsed = parse_query("art", now_ms)
+
+    // Title precision: "Art gallery" > "Article" > "Starting point"
+    let t_ww = search_note_document(parsed, st_make_meta("1", "Art gallery", "Docs", [], false, now_ms, ""), "Paintings.\n", opts)?
+    let t_pre = search_note_document(parsed, st_make_meta("2", "Article", "Docs", [], false, now_ms, ""), "Design.\n", opts)?
+    let t_mid = search_note_document(parsed, st_make_meta("3", "Starting point", "Docs", [], false, now_ms, ""), "Begin.\n", opts)?
+    let st_ww = match t_ww { .Some(h) => h.score, .None => 0i64 }
+    let st_pre = match t_pre { .Some(h) => h.score, .None => 0i64 }
+    let st_mid = match t_mid { .Some(h) => h.score, .None => 0i64 }
+    assert st_ww > st_pre
+    assert st_pre > st_mid
+
+    // Body precision: whole-word > repeated word-prefix > heavily repeated mid-word
+    let b_ww = search_note_document(parsed, st_make_meta("4", "Doc", "Docs", [], false, now_ms, ""), "Modern art movements.\n", opts)?
+    let b_pre = search_note_document(parsed, st_make_meta("5", "Doc", "Docs", [], false, now_ms, ""), "article article article article article.\n", opts)?
+    let b_mid = search_note_document(parsed, st_make_meta("6", "Doc", "Docs", [], false, now_ms, ""), "start start start start start start start part part part.\n", opts)?
+    let sb_ww = match b_ww { .Some(h) => h.score, .None => 0i64 }
+    let sb_pre = match b_pre { .Some(h) => h.score, .None => 0i64 }
+    let sb_mid = match b_mid { .Some(h) => h.score, .None => 0i64 }
+    assert sb_ww > sb_pre
+    assert sb_pre > sb_mid
+
+    // Indexed search: "art" recalls both "Art gallery" and "Article", ranking whole-word first;
+    // "algebr" recalls "algebrico" via prefix expansion.
+    provide { std.sys.MemFs, std.sys.Clock.Test, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let vault = "/vault"
+        bloodnote.storage.ensure_vault_layout(vault)?
+        bloodnote.storage.init_index_schema()?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let _ = st_seed_note(vault, "g1", "Art gallery", "Culture", [], false, "Fine art exhibit.\n")?
+        let _ = st_seed_note(vault, "g2", "Article", "Culture", [], false, "Long article on typography.\n")?
+        let _ = st_seed_note(vault, "g3", "Math Note", "Study", [], false, "Calcolo algebrico lineare.\n")?
+        let wnow = bloodnote.effects.wall_ms()
+        let src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok = src.token()
+
+        let hits_art = search_global_indexed("art", wnow, opts, tok)?
+        assert hits_art.len() == 2u64
+        assert hits_art[0u64].note_id == "g1"
+        assert hits_art[1u64].note_id == "g2"
+
+        let hits_alg = search_global_indexed("algebr", wnow, opts, tok)?
+        assert hits_alg.len() == 1u64
+        assert hits_alg[0u64].note_id == "g3"
+    }
+}
+
+test "global search: heading hierarchy (H1 > H2 > H3 > body) and implicit tag/folder boost" {
+    let opts = GlobalSearchOptions.default()
+    let now_ms: i64 = 1_700_000_000_000i64
+    let parsed = parse_query("quantum", now_ms)
+
+    let h1 = search_note_document(parsed, st_make_meta("h1", "Note", "Docs", [], false, now_ms, ""), "# Quantum Overview\n\nDetails.\n", opts)?
+    let h2 = search_note_document(parsed, st_make_meta("h2", "Note", "Docs", [], false, now_ms, ""), "## Quantum Overview\n\nquantum quantum quantum quantum quantum.\n", opts)?
+    let h3 = search_note_document(parsed, st_make_meta("h3", "Note", "Docs", [], false, now_ms, ""), "### Quantum Overview\n\nquantum quantum quantum quantum quantum.\n", opts)?
+    let h4 = search_note_document(parsed, st_make_meta("h4", "Note", "Docs", [], false, now_ms, ""), "#### Quantum Overview\n\nquantum quantum quantum quantum quantum.\n", opts)?
+    let hb = search_note_document(parsed, st_make_meta("hb", "Note", "Docs", [], false, now_ms, ""), "quantum quantum quantum quantum quantum.\n", opts)?
+
+    let s1 = match h1 { .Some(h) => h.score, .None => 0i64 }
+    let s2 = match h2 { .Some(h) => h.score, .None => 0i64 }
+    let s3 = match h3 { .Some(h) => h.score, .None => 0i64 }
+    let s4 = match h4 { .Some(h) => h.score, .None => 0i64 }
+    let sb = match hb { .Some(h) => h.score, .None => 0i64 }
+    assert s1 > s2
+    assert s2 > s3
+    assert s3 == s4
+    assert s3 > sb
+
+    // Implicit tag and folder boost (without `tag:` or `folder:`)
+    let plain = search_note_document(parsed, st_make_meta("m0", "Note", "Notes", [], false, now_ms, ""), "Intro to quantum.\n", opts)?
+    let by_folder = search_note_document(parsed, st_make_meta("m1", "Note", "Physics/Quantum", [], false, now_ms, ""), "Intro to quantum.\n", opts)?
+    let by_tag = search_note_document(parsed, st_make_meta("m2", "Note", "Notes", ["quantum"], false, now_ms, ""), "Intro to quantum.\n", opts)?
+
+    let sp = match plain { .Some(h) => h.score, .None => 0i64 }
+    let sf = match by_folder { .Some(h) => h.score, .None => 0i64 }
+    let st = match by_tag { .Some(h) => h.score, .None => 0i64 }
+    assert sf > sp
+    assert st > sp
+    assert st > sf
+
+    // Phrase heading hierarchy: # H1 > ## H2 > ### H3 > body
+    let pq = parse_query("studio bitcoin", now_ms)
+    let ph1 = search_note_document(pq, st_make_meta("p1", "Note", "Docs", [], false, now_ms, ""), "# Studio Bitcoin\n\nBody.\n", opts)?
+    let ph2 = search_note_document(pq, st_make_meta("p2", "Note", "Docs", [], false, now_ms, ""), "## Studio Bitcoin\n\nBody.\n", opts)?
+    let ph3 = search_note_document(pq, st_make_meta("p3", "Note", "Docs", [], false, now_ms, ""), "### Studio Bitcoin\n\nBody.\n", opts)?
+    let phb = search_note_document(pq, st_make_meta("p4", "Note", "Docs", [], false, now_ms, ""), "Studio bitcoin in body.\n", opts)?
+    let ps1 = match ph1 { .Some(h) => h.score, .None => 0i64 }
+    let ps2 = match ph2 { .Some(h) => h.score, .None => 0i64 }
+    let ps3 = match ph3 { .Some(h) => h.score, .None => 0i64 }
+    let psb = match phb { .Some(h) => h.score, .None => 0i64 }
+    assert ps1 > ps2
+    assert ps2 > ps3
+    assert ps3 > psb
+}

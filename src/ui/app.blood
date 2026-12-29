@@ -146,6 +146,7 @@ priv fn window_loop(
     let ime: Option<ui.Rect> = .None
     let focused = false
     let script: Vec<Msg> = if opts.screenshot is .Some { screenplay(opts.scene) } else { [] }
+    let retry_at: i64 = 0i64
     let quiet: u64 = 0u64
     let code: u8 = 0u8
 
@@ -154,7 +155,7 @@ priv fn window_loop(
         let got = take_events(mut app, mut sh, events)
         let now = bloodnote.effects.wall_ms()
         app.epoch_ms = now - (std.perf.now_ns() / 1_000_000u64).to_i64()
-        let before = (app.st.toast.len(), app.st.save_state.clone())
+        let before = (app.st.toast.len(), app.st.save_state)
         let due = reduce_msg(mut app.st, Msg.Tick, now)
         if due.len() > 0u64 || before.0 != app.st.toast.len() || before.1 != app.st.save_state { queue(mut app, move due) }
         blink(mut app, now)
@@ -173,6 +174,14 @@ priv fn window_loop(
         send_work(mut app, cmds, slot)
         if !threaded {
             own.take_waiting(cmds)
+            if own.queue.len() == 0u64 && (own.reconcile || (own.unsaved.len() > 0u64 && now >= retry_at)) {
+                let idle_events = own.idle()
+                while idle_events.len() > 0u64 {
+                    let ev = try { idle_events.remove(0u64)? } catch { _ => break }
+                    let _ = events.send(move ev)
+                }
+                retry_at = now + 2_000i64
+            }
             while own.queue.len() > 0u64 {
                 let results = own.serve(slot)
                 while results.len() > 0u64 {
@@ -341,7 +350,7 @@ priv fn paste(mut app: App, sh: ui.Window) needs { ui.WindowHost, ui.desktop.Hos
     }
     if app.st.is_open && app.st.focus is .Editor {
         let png: Option<Vec<u8>> = try { ui.desktop.Host.clipboard_read_png()? } catch { _ => .None }
-        if move png is .Some(bytes) { app.outbox.push(WorkerCmd.ImportPng { bytes }) }
+        if move png is .Some(bytes) && bytes.len() > 0u64 { app.outbox.push(WorkerCmd.ImportPng { bytes }) }
     }
 }
 

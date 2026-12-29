@@ -592,3 +592,187 @@ test "atomic write and vault crash recovery on MemFs" {
         .Err(_) => assert false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Formal Model Checking: Content-Addressed Atomic Asset Write (pkg/verify)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show, Copy)
+pub enum AssetPhase {
+    Idle,
+    WritingTmp,
+    SyncedTmp,
+    Committed,
+    Crashed,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct AssetWriteState {
+    pub phase: AssetPhase,
+    pub live_file: FileContent,
+    pub tmp_file: FileContent,
+    pub tmp_synced: bool,
+    pub crashes_left: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum AssetWriteAct {
+    BeginWrite,
+    WriteTmpPartial,
+    FinishTmp,
+    SyncTmp,
+    RenameLive,
+    Crash,
+    Recover,
+}
+
+@derive(Eq, Copy)
+pub enum AssetFault {
+    None,
+    /// Writes directly to the final content-addressed path instead of staging `.tmp`.
+    DirectWrite,
+}
+
+@derive(Copy)
+pub struct AtomicAssetSpec {
+    pub max_crashes: u8,
+    pub fault: AssetFault,
+}
+
+impl verify.Model<AssetWriteState, AssetWriteAct> for AtomicAssetSpec {
+    fn init(m: Self, mut out: Vec<AssetWriteState>) {
+        out.push(AssetWriteState {
+            phase: AssetPhase.Idle,
+            live_file: FileContent.Missing,
+            tmp_file: FileContent.Missing,
+            tmp_synced: false,
+            crashes_left: m.max_crashes,
+        })
+    }
+
+    fn actions(_m: Self, s: AssetWriteState, mut out: Vec<AssetWriteAct>) {
+        match s.phase {
+            AssetPhase.Idle => out.push(AssetWriteAct.BeginWrite),
+            AssetPhase.WritingTmp => {
+                match s.tmp_file {
+                    FileContent.Missing => out.push(AssetWriteAct.WriteTmpPartial),
+                    FileContent.Partial => out.push(AssetWriteAct.FinishTmp),
+                    FileContent.Ver { .. } => out.push(AssetWriteAct.SyncTmp),
+                }
+                if s.crashes_left > 0u8 { out.push(AssetWriteAct.Crash) }
+            },
+            AssetPhase.SyncedTmp => {
+                out.push(AssetWriteAct.RenameLive)
+                if s.crashes_left > 0u8 { out.push(AssetWriteAct.Crash) }
+            },
+            AssetPhase.Committed => {},
+            AssetPhase.Crashed => out.push(AssetWriteAct.Recover),
+        }
+    }
+
+    fn step(m: Self, s: AssetWriteState, a: AssetWriteAct) -> Option<AssetWriteState> {
+        match a {
+            AssetWriteAct.BeginWrite => {
+                if !(s.phase is AssetPhase.Idle) { return .None }
+                .Some(AssetWriteState { phase: AssetPhase.WritingTmp, ..s })
+            },
+            AssetWriteAct.WriteTmpPartial => {
+                if !(s.phase is AssetPhase.WritingTmp) || !(s.tmp_file is FileContent.Missing) { return .None }
+                if m.fault is AssetFault.DirectWrite {
+                    .Some(AssetWriteState {
+                        live_file: FileContent.Partial,
+                        tmp_file: FileContent.Partial,
+                        tmp_synced: false,
+                        ..s
+                    })
+                } else {
+                    .Some(AssetWriteState {
+                        tmp_file: FileContent.Partial,
+                        tmp_synced: false,
+                        ..s
+                    })
+                }
+            },
+            AssetWriteAct.FinishTmp => {
+                if !(s.phase is AssetPhase.WritingTmp) || !(s.tmp_file is FileContent.Partial) { return .None }
+                .Some(AssetWriteState {
+                    tmp_file: FileContent.Ver { v: 1u8 },
+                    tmp_synced: false,
+                    ..s
+                })
+            },
+            AssetWriteAct.SyncTmp => {
+                if !(s.phase is AssetPhase.WritingTmp) || !(s.tmp_file is FileContent.Ver { .. }) { return .None }
+                .Some(AssetWriteState {
+                    phase: AssetPhase.SyncedTmp,
+                    tmp_synced: true,
+                    ..s
+                })
+            },
+            AssetWriteAct.RenameLive => {
+                if !(s.phase is AssetPhase.SyncedTmp) { return .None }
+                .Some(AssetWriteState {
+                    phase: AssetPhase.Committed,
+                    live_file: s.tmp_file,
+                    tmp_file: FileContent.Missing,
+                    tmp_synced: false,
+                    ..s
+                })
+            },
+            AssetWriteAct.Crash => {
+                if s.phase is AssetPhase.Idle | AssetPhase.Committed | AssetPhase.Crashed || s.crashes_left == 0u8 {
+                    return .None
+                }
+                let next_tmp = if s.tmp_synced { s.tmp_file } else { FileContent.Missing }
+                .Some(AssetWriteState {
+                    phase: AssetPhase.Crashed,
+                    tmp_file: next_tmp,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            },
+            AssetWriteAct.Recover => {
+                if !(s.phase is AssetPhase.Crashed) { return .None }
+                let next_phase = if s.live_file is FileContent.Ver { .. } { AssetPhase.Committed } else { AssetPhase.Idle }
+                .Some(AssetWriteState {
+                    phase: next_phase,
+                    tmp_file: FileContent.Missing,
+                    tmp_synced: false,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: AssetWriteState, mut broken: Vec<verify.FailureId>) {
+        // Content-addressed live asset must never contain partial bytes.
+        if s.live_file is FileContent.Partial {
+            broken.push(verify.FailureId.invariant("asset", verify.FailureKind.Custom("no_partial_live_asset")))
+        }
+        // Committed state must hold the intact version with no leftover .tmp.
+        if s.phase is AssetPhase.Committed {
+            if !(s.live_file == FileContent.Ver { v: 1u8 }) || !(s.tmp_file is FileContent.Missing) {
+                broken.push(verify.FailureId.invariant("asset", verify.FailureKind.Custom("committed_clean")))
+            }
+        }
+    }
+}
+
+test "atomic asset write: exhaustive safety and DirectWrite mutation gate" {
+    let model = AtomicAssetSpec { max_crashes: 2u8, fault: AssetFault.None }
+    let sp = verify.spec<AtomicAssetSpec, AssetWriteState, AssetWriteAct>(model)
+    let found = sp.try_explore(.{ name: "bloodnote_atomic_asset", deadlock: false })
+    assert found.verdict is verify.Proof.Proved { .. }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "direct_asset_write",
+            verify.spec<AtomicAssetSpec, AssetWriteState, AssetWriteAct>(AtomicAssetSpec { max_crashes: 1u8, fault: AssetFault.DirectWrite })
+                .try_explore(.{ name: "bloodnote_atomic_asset", deadlock: false })
+                .verdict,
+            op: Option.Some("asset"),
+            kind: Option.Some(verify.FailureKind.Custom("no_partial_live_asset")),
+        ),
+    ]
+    assert verify.all_break(checks) == Result.Ok(1u64)
+}

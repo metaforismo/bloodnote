@@ -355,7 +355,7 @@ pub fn save_note(
     let out_meta = bloodnote.types.NoteMeta {
         id: meta.id.clone(),
         title: out_title,
-        folder: meta.folder.clone(),
+        folder: sanitize_folder_name(meta.folder),
         tags: meta.tags.clone(),
         created_at: created,
         updated_at: now,
@@ -409,7 +409,7 @@ pub fn save_note_rope(
     let out_meta = bloodnote.types.NoteMeta {
         id: meta.id.clone(),
         title: out_title,
-        folder: meta.folder.clone(),
+        folder: sanitize_folder_name(meta.folder),
         tags: meta.tags.clone(),
         created_at: created,
         updated_at: now,
@@ -443,9 +443,44 @@ pub fn delete_note_file(vault_dir: str, note_id: str) needs { std.sys.Fs } fails
     vlt_remove_best_effort("$path.bak")?
 }
 
+priv fn vlt_read_with_backup_recovery(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                let act: RecoveryAction = recover_from_backup_if_needed(path)?
+                if act is RecoveryAction.RestoredFromBackup {
+                    try {
+                        std.sys.Fs.read(path)?
+                    } catch {
+                        e2 => fail bloodnote.effects.io_err(e2),
+                    }
+                } else {
+                    fail bloodnote.effects.io_err(e)
+                }
+            } else {
+                fail bloodnote.effects.io_err(e)
+            }
+        },
+    }
+    if bytes.len() == 0u64 {
+        let act: RecoveryAction = recover_from_backup_if_needed(path)?
+        if act is RecoveryAction.RestoredFromBackup {
+            return try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e2 => fail bloodnote.effects.io_err(e2),
+            }
+        }
+    }
+    bytes
+}
+
 /// Reads a note from disk, validates UTF-8, and parses its frontmatter and body.
+/// Automatically recovers from a non-empty sibling `.bak` if `path` is missing or 0 bytes.
 pub fn load_note_raw(path: str) -> (bloodnote.types.NoteMeta, str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    let bytes = vlt_read_with_backup_recovery(path)?
     let raw = match (try std.text.from_utf8_slice(bytes.view_of())) {
         .Ok(s) => s,
         .Err(_) => fail bloodnote.types.NoteError.InvalidUtf8 { offset: 0u64 },
@@ -471,8 +506,9 @@ pub fn load_note_raw(path: str) -> (bloodnote.types.NoteMeta, str) needs { std.s
 }
 
 /// Reads a note from disk directly into a `Rope` with zero redundant full-body copies.
+/// Automatically recovers from a non-empty sibling `.bak` if `path` is missing or 0 bytes.
 pub fn load_note_rope(path: str) -> (bloodnote.types.NoteMeta, bloodnote.rope.Rope) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail bloodnote.effects.io_err(e) }
+    let bytes = vlt_read_with_backup_recovery(path)?
     let view = bytes.view_of()
     let (meta, body_start) = parse_frontmatter_bytes(view, path)
     let rope = bloodnote.rope.Rope.from_bytes(view[body_start..view.len])?

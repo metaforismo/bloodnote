@@ -1273,3 +1273,219 @@ test "edit history extreme timestamps and failed undo preserves stack" {
     assert h2.redo(mut r2)? is .Some(_)
     assert r2.is_empty()
 }
+
+test "rope adversarial boundaries: empty, 1-byte, trailing-nl vs no-trailing-nl, and >64KB single line" {
+    // 1. 1-byte ASCII rope ("a")
+    let r1 = Rope.from_str("a")
+    assert r1.byte_len() == 1u64
+    assert r1.char_count() == 1u64
+    assert r1.line_count() == 1u64
+    assert r1.newline_count() == 0u64
+    assert r1.line_to_byte(0u64)? == 0u64
+    assert r1.byte_to_line(0u64)? == 0u64
+    assert r1.byte_to_line(1u64)? == 0u64
+    assert r1.line_text(0u64)? == "a"
+    assert r1.line_text_with_newline(0u64)? == "a"
+    assert r1.slice(0u64, 1u64)? == "a"
+    assert expect_invalid_range_line_to_byte(r1, 1u64)
+    assert expect_invalid_range_byte_to_line(r1, 2u64)
+
+    // 2. 1-byte newline rope ("\n")
+    let rnl = Rope.from_str("\n")
+    assert rnl.byte_len() == 1u64
+    assert rnl.line_count() == 2u64
+    assert rnl.newline_count() == 1u64
+    assert rnl.line_to_byte(0u64)? == 0u64
+    assert rnl.line_to_byte(1u64)? == 1u64
+    assert rnl.byte_to_line(0u64)? == 0u64
+    assert rnl.byte_to_line(1u64)? == 1u64
+    assert rnl.line_text(0u64)? == ""
+    assert rnl.line_text_with_newline(0u64)? == "\n"
+    assert rnl.line_text(1u64)? == ""
+    assert rnl.line_text_with_newline(1u64)? == ""
+    assert expect_invalid_range_line_to_byte(rnl, 2u64)
+
+    // 3. Giant single-line rope (> 64 KB with zero '\n') across many leaves
+    let giant: str = std.text.with_capacity(80_000u64)
+    while giant.len() < 70_000u64 {
+        giant.push("abcdefghij0123456789è❤️\u{2028}")
+    }
+    let rg = Rope.from_str(giant)
+    assert rg.check_invariants()
+    assert rg.byte_len() == giant.len()
+    assert rg.newline_count() == 0u64
+    assert rg.line_count() == 1u64
+    assert rg.leaf_count() > 16u64
+    assert rg.height() >= 1u64
+    assert rg.line_to_byte(0u64)? == 0u64
+    assert expect_invalid_range_line_to_byte(rg, 1u64)
+    assert rg.byte_to_line(0u64)? == 0u64
+    assert rg.byte_to_line(35_000u64)? == 0u64
+    assert rg.byte_to_line(rg.byte_len())? == 0u64
+    assert rg.line_text(0u64)? == giant
+    assert rg.line_text_with_newline(0u64)? == giant
+    assert rg.slice(0u64, rg.byte_len())? == giant
+
+    // Ensure every char boundary agrees with std.text across chunk seams
+    let pos: u64 = 3830u64
+    while pos < 3860u64 && pos <= giant.len() {
+        assert rg.is_char_boundary(pos) == std.text.is_char_boundary(giant, pos)
+        pos += 1u64
+    }
+}
+
+test "edit history multi-byte utf8/emoji/U+2028 coalescing across chunk boundaries and redo clearing" {
+    let prefix = build_large_chunk(0u64, 3835u64)
+    let r = Rope.from_str(prefix)
+    let oracle = prefix.clone()
+    let h = EditHistory.with_coalesce_ms(1000i64)
+    let caret = oracle.len()
+    let ts: i64 = 1000i64
+
+    // Type Italian accent 'è', heart emoji '❤️' (U+2764 + U+FE0F), and U+2028 across the 3840B/4096B leaf seam
+    let typed: [str; 5] = ["x", "è", "❤️", "\u{2028}", "z"]
+    for i: u64 in 0u64..5u64 {
+        let tok = typed[i]
+        let before = bloodnote.types.Selection.caret_only(caret)
+        let after = bloodnote.types.Selection.caret_only(caret + tok.len())
+        Rope.insert(mut r, caret, tok)?
+        h.record_insert(caret, tok, before, after, ts + (i.to_i64() * 50i64))
+        oracle = oracle_insert(oracle, caret, tok)
+        caret += tok.len()
+        assert r.check_invariants()
+    }
+    // All non-whitespace UTF-8 inserts coalesce into a single undo entry
+    assert h.undo_len() == 1u64
+    assert r.to_string() == oracle
+    let after_type = oracle.clone()
+
+    // Backspace back through 'z', U+2028, VS16 (U+FE0F), U+2764, and 'è'
+    h.break_coalescing()
+    let bs_tokens: [str; 5] = ["z", "\u{2028}", "\u{FE0F}", "\u{2764}", "è"]
+    let bs_ts: i64 = 2000i64
+    for i: u64 in 0u64..5u64 {
+        let want = bs_tokens[i]
+        let start = caret - want.len()
+        let del = Rope.delete(mut r, start, caret)?
+        assert del == want
+        h.record_delete(
+            start,
+            del,
+            bloodnote.types.Selection.caret_only(caret),
+            bloodnote.types.Selection.caret_only(start),
+            bs_ts + (i.to_i64() * 50i64),
+        )
+        caret = start
+        oracle = oracle_delete(oracle, start, start + want.len()).0
+        assert r.check_invariants()
+    }
+    assert h.undo_len() == 2u64
+    assert r.to_string() == oracle
+
+    // Undo backspace run -> restores typed UTF-8 run
+    assert h.undo(mut r)? is .Some(_)
+    assert r.to_string() == after_type
+    assert h.redo_len() == 1u64
+
+    // Undo typing run -> restores original prefix
+    assert h.undo(mut r)? is .Some(_)
+    assert r.to_string() == prefix
+    assert h.redo_len() == 2u64
+
+    // Redo typing run -> restores typed UTF-8 run
+    assert h.redo(mut r)? is .Some(_)
+    assert r.to_string() == after_type
+    assert h.redo_len() == 1u64
+
+    // Edit again clears redo stack
+    Rope.insert(mut r, after_type.len(), "!")?
+    h.record_insert(
+        after_type.len(),
+        "!",
+        bloodnote.types.Selection.caret_only(after_type.len()),
+        bloodnote.types.Selection.caret_only(after_type.len() + 1u64),
+        5000i64,
+    )
+    assert !h.can_redo()
+    assert h.redo_len() == 0u64
+    assert r.check_invariants()
+}
+
+test "edit history bounded max_ops and max_bytes pruning keeps most recent undo intact" {
+    let r = Rope.new()
+
+    // 1. Max-op cap = 3
+    let h_ops = EditHistory.with_limits(500i64, 3u64, 1024u64)
+    for i: u64 in 0u64..8u64 {
+        let ch = if (i % 2u64) == 0u64 { "a" } else { "b" }
+        h_ops.break_coalescing()
+        Rope.insert(mut r, r.byte_len(), ch)?
+        h_ops.record_insert(
+            r.byte_len() - 1u64,
+            ch,
+            bloodnote.types.Selection.caret_only(r.byte_len() - 1u64),
+            bloodnote.types.Selection.caret_only(r.byte_len()),
+            (i.to_i64() + 1i64) * 1000i64,
+        )
+    }
+    assert h_ops.undo_len() == 3u64
+    assert h_ops.undo_bytes() == 3u64
+    assert h_ops.undo(mut r)? is .Some(_)
+    assert h_ops.undo(mut r)? is .Some(_)
+    assert h_ops.undo(mut r)? is .Some(_)
+    assert !h_ops.can_undo()
+    assert h_ops.undo_bytes() == 0u64
+    assert r.to_string() == "ababa"
+
+    // 2. Max-bytes cap = 10 bytes, preserving most recent oversized single op (> 10 bytes)
+    let r2 = Rope.new()
+    let h_bytes = EditHistory.with_limits(500i64, 100u64, 10u64)
+    Rope.insert(mut r2, 0u64, "123456")?
+    h_bytes.record_insert(0u64, "123456", bloodnote.types.Selection.caret_only(0u64), bloodnote.types.Selection.caret_only(6u64), 1000i64)
+    h_bytes.break_coalescing()
+    Rope.insert(mut r2, 6u64, "abcdef")?
+    h_bytes.record_insert(6u64, "abcdef", bloodnote.types.Selection.caret_only(6u64), bloodnote.types.Selection.caret_only(12u64), 2000i64)
+    // Combined 12 > 10 -> oldest "123456" pruned, "abcdef" (6 bytes) retained
+    assert h_bytes.undo_len() == 1u64
+    assert h_bytes.undo_bytes() == 6u64
+
+    // Single oversized op (20 bytes > 10 budget) still retained so most recent undo stays intact
+    h_bytes.break_coalescing()
+    let big = "01234567890123456789"
+    Rope.insert(mut r2, 12u64, big)?
+    h_bytes.record_insert(12u64, big, bloodnote.types.Selection.caret_only(12u64), bloodnote.types.Selection.caret_only(32u64), 3000i64)
+    assert h_bytes.undo_len() == 1u64
+    assert h_bytes.undo_bytes() == 20u64
+    assert h_bytes.undo(mut r2)? is .Some(_)
+    assert r2.to_string() == "123456abcdef"
+    assert h_bytes.undo_bytes() == 0u64
+}
+
+test "rope adversarial 3-level btree seam deletions preserve all invariants" {
+    let text = build_large_chunk(1u64, 280_000u64)
+    let r = Rope.from_str(text)
+    let oracle = text.clone()
+    assert r.check_invariants()
+    assert r.height() >= 2u64
+
+    // Repeatedly delete small & medium spans right across internal/leaf seams
+    let seams: [u64; 10] = [60_000u64, 58_000u64, 48_000u64, 42_000u64, 30_000u64, 24_000u64, 15_000u64, 8_000u64, 3_840u64, 0u64]
+    let spans: [u64; 10] = [4_000u64, 12_000u64, 3_500u64, 9_000u64, 16_000u64, 5_000u64, 10_000u64, 4_500u64, 2_000u64, 1_500u64]
+    for i: u64 in 0u64..10u64 {
+        let len = oracle.len()
+        let raw_s = if seams[i] < len { seams[i] } else { len / 2u64 }
+        let start = std.text.floor_char_boundary(oracle, raw_s)
+        let raw_e = if start + spans[i] <= len { start + spans[i] } else { len }
+        let end = std.text.floor_char_boundary(oracle, raw_e)
+        if end > start {
+            let (next_o, want_del) = oracle_delete(oracle, start, end)
+            let got_del = Rope.delete(mut r, start, end)?
+            assert got_del == want_del
+            oracle = next_o
+            assert r.check_invariants()
+            assert r.byte_len() == oracle.len()
+            assert r.line_count() == oracle_line_count(oracle)
+        }
+    }
+    assert verify_matches_oracle(r, oracle)
+}

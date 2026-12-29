@@ -314,3 +314,101 @@ test "in-note search: malformed, empty-matching, and huge regex patterns never t
         .Err(_) => assert false,
     }
 }
+
+test "in-note search: Å/å/Ý/ý/ÿ Latin-1 folding parity with global search" {
+    let doc = "Ångström ångström Ýesper ýesper ÿellow\n"
+    let rope = bloodnote.rope.Rope.from_str(doc)
+
+    let r_a = search_in_note(rope, "angstrom", InNoteOptions.default())?
+    assert r_a.matches.len() == 2u64
+    verify_all_matches_valid(rope, r_a.matches.view_of())
+    assert rope.slice(r_a.matches[0u64].byte_start, r_a.matches[0u64].byte_end)? == "Ångström"
+    assert rope.slice(r_a.matches[1u64].byte_start, r_a.matches[1u64].byte_end)? == "ångström"
+
+    let r_y = search_in_note(rope, "yesper", InNoteOptions.default())?
+    assert r_y.matches.len() == 2u64
+    verify_all_matches_valid(rope, r_y.matches.view_of())
+    assert rope.slice(r_y.matches[0u64].byte_start, r_y.matches[0u64].byte_end)? == "Ýesper"
+    assert rope.slice(r_y.matches[1u64].byte_start, r_y.matches[1u64].byte_end)? == "ýesper"
+
+    let r_yd = search_in_note(rope, "yellow", InNoteOptions.default())?
+    assert r_yd.matches.len() == 1u64
+    assert rope.slice(r_yd.matches[0u64].byte_start, r_yd.matches[0u64].byte_end)? == "ÿellow"
+}
+
+test "in-note search: mixed accents, spaces, and curly punctuation across 4 KB leaf seam" {
+    let target = "Perché l’intero caffè — “qualità” è più bello!"
+    let query = "perche l'intero caffe - \"qualita\" e piu bello!"
+    // Sweep padding around 3840 B so every byte position of `target` crosses the leaf seam
+    let pad_len: u64 = 3810u64
+    while pad_len <= 3850u64 {
+        let doc: str = std.text.with_capacity(8200u64)
+        while doc.len() < pad_len {
+            doc.push("z")
+        }
+        let start = doc.len()
+        doc.push(target)
+        doc.push("\n")
+        while doc.len() < 8100u64 {
+            doc.push("w")
+        }
+        let rope = bloodnote.rope.Rope.from_str(doc)
+        assert rope.leaf_count() >= 2u64
+        let res = search_in_note(rope, query, InNoteOptions.default())?
+        assert res.matches.len() == 1u64
+        verify_all_matches_valid(rope, res.matches.view_of())
+        assert res.matches[0u64].byte_start == start
+        assert rope.slice(res.matches[0u64].byte_start, res.matches[0u64].byte_end)? == target
+        pad_len += 4u64
+    }
+}
+
+test "in-note search: regex with CRLF, U+2028 line separator, and > 40 KB single line" {
+    // Build U+2028 (0xE2 0x80 0xA8) explicitly via bytes
+    let sep_buf = std.bytes.Bytes.with_capacity(3u64)
+    sep_buf.push_byte(0xE2u8)
+    sep_buf.push_byte(0x80u8)
+    sep_buf.push_byte(0xA8u8)
+    let u2028 = sep_buf.into_str_lossy()
+
+    let doc: str = std.text.with_capacity(48_000u64)
+    doc.push("alpha\r\nbeta")
+    doc.push(u2028)
+    doc.push("gamma\r\n")
+    // Append a > 40 KB single line with a target near the far end
+    let long_start = doc.len()
+    while doc.len() - long_start < 42_000u64 {
+        doc.push("filler_seg_")
+    }
+    let deep_offset = doc.len()
+    doc.push("DEEP_RX_TARGET_42")
+    doc.push("_end\r\nfinal_line\r\n")
+
+    let rope = bloodnote.rope.Rope.from_str(doc)
+    assert rope.leaf_count() >= 10u64
+
+    let rx_opts = InNoteOptions { case_sensitive: true, use_regex: true, max_matches: 100u64 }
+    let r_beta = search_in_note(rope, "^beta", rx_opts)?
+    assert r_beta.matches.len() == 1u64
+    assert r_beta.matches[0u64].line == 1u64
+    assert r_beta.matches[0u64].col == 0u64
+    verify_all_matches_valid(rope, r_beta.matches.view_of())
+
+    let r_gamma = search_in_note(rope, "gamma", rx_opts)?
+    assert r_gamma.matches.len() == 1u64
+    assert r_gamma.matches[0u64].line == 1u64 // U+2028 stays on line 1 (matching Rope line index)
+    verify_all_matches_valid(rope, r_gamma.matches.view_of())
+
+    let r_deep = search_in_note(rope, "DEEP_RX_TARGET_[0-9]+", rx_opts)?
+    assert r_deep.matches.len() == 1u64
+    assert r_deep.matches[0u64].byte_start == deep_offset
+    assert r_deep.matches[0u64].line == 2u64
+    assert rope.slice(r_deep.matches[0u64].byte_start, r_deep.matches[0u64].byte_end)? == "DEEP_RX_TARGET_42"
+    verify_all_matches_valid(rope, r_deep.matches.view_of())
+
+    let r_final = search_in_note(rope, "^final_line", rx_opts)?
+    assert r_final.matches.len() == 1u64
+    assert r_final.matches[0u64].line == 3u64
+    assert r_final.matches[0u64].col == 0u64
+    verify_all_matches_valid(rope, r_final.matches.view_of())
+}

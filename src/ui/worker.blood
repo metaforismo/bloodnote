@@ -7,7 +7,6 @@ namespace bloodnote.ui
 
 /// Pixels wider than this are scaled down: twice the prose measure, for Retina.
 priv const IMAGE_MAX_W: u32 = 1400u32
-priv const IMAGE_CACHE_BYTES: u64 = 96_000_000u64
 priv const MAX_FIND_MATCHES: u64 = 50_000u64
 priv const RETRY_NS: u64 = 2_000_000_000u64
 priv const IDLE_NS: u64 = 60_000_000u64
@@ -17,7 +16,6 @@ pub struct Worker {
     queue: Vec<WorkerCmd>,
     /// Saves that failed and are waiting for another try.
     unsaved: Vec<WorkerCmd>,
-    images: bloodnote.storage.ImageCache,
     /// Reconcile the index with the files once there is nothing else to do.
     reconcile: bool,
     done: bool,
@@ -26,7 +24,7 @@ pub struct Worker {
 pub fn Worker.new(dir: str) -> Worker {
     Worker {
         dir: dir.clone(), queue: Vec.new(), unsaved: Vec.new(),
-        images: bloodnote.storage.ImageCache.new(IMAGE_CACHE_BYTES, 64u64), reconcile: false, done: false,
+        reconcile: false, done: false,
     }
 }
 
@@ -110,11 +108,18 @@ priv fn deliver(host: u64, out: std.sync.Channel<WorkerEvent>, move results: Vec
 }
 
 /// Work for when no command is waiting: retry saves, then reconcile the index.
-pub fn Worker.idle(mut w: Worker) -> Vec<WorkerEvent> needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+pub fn Worker.idle(mut w: Worker) -> Vec<WorkerEvent> needs { sql.Db, std.sys.Fs } {
     let out: Vec<WorkerEvent> = Vec.new()
     if w.unsaved.len() > 0u64 {
-        w.queue = move w.unsaved
-        w.unsaved = Vec.new()
+        if w.queue.len() == 0u64 {
+            w.queue = move w.unsaved
+            w.unsaved = Vec.new()
+        } else {
+            while w.unsaved.len() > 0u64 {
+                let c = try { w.unsaved.pop()? } catch { std.NotFound { .. } => break }
+                w.queue.push(move c)
+            }
+        }
         return out
     }
     if w.reconcile {
@@ -144,7 +149,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
                 out.push(WorkerEvent.FindDone { gen, matches: r.matches, truncated: r.truncated })
             } catch { e => out.push(WorkerEvent.FindFailed { gen, detail: explain(e) }) }
         },
-        .DecodeImage { hash, rel_path } => decode(mut w, hash, rel_path, mut out),
+        .DecodeImage { hash, rel_path } => decode(w, hash, rel_path, mut out),
         .ImportFiles { paths } => {
             for i in 0u64..paths.len() {
                 try {
@@ -166,7 +171,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
             let last = move w.unsaved
             w.unsaved = Vec.new()
             while last.len() > 0u64 {
-                let c = try { last.remove(0u64)? } catch { _ => break }
+                let c = try { last.pop()? } catch { std.NotFound { .. } => break }
                 if move c is .SaveNote { meta, rope, .. } {
                     try { let _ = bloodnote.storage.save_note_rope(w.dir, meta, rope)? }
                     catch { e => std.sys.Stdio.eprintln("bloodnote: could not save \"${meta.title}\": ${explain(e)}") }
@@ -180,7 +185,7 @@ pub fn Worker.serve(mut w: Worker, slot: std.sync.Shared<std.sync.Mutex<Option<s
 
 /// Recovers interrupted writes, shows what the index already knows, and leaves a full
 /// reconciliation with the files for the first quiet moment.
-priv fn start(mut w: Worker, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+priv fn start(mut w: Worker, mut out: Vec<WorkerEvent>) needs { sql.Db, std.sys.Fs } {
     try {
         bloodnote.storage.ensure_vault_layout(w.dir)?
         let events = bloodnote.storage.recover_vault_dir(w.dir)?
@@ -300,7 +305,7 @@ priv fn update_meta(mut w: Worker, path: str, edit: MetaEdit, mut out: Vec<Worke
 priv fn drop_unsaved(mut w: Worker, id: str) {
     let keep: Vec<WorkerCmd> = Vec.new()
     while w.unsaved.len() > 0u64 {
-        let c = try { w.unsaved.remove(0u64)? } catch { _ => break }
+        let c = try { w.unsaved.pop()? } catch { std.NotFound { .. } => break }
         let same = match c { .SaveNote { meta, .. } => meta.id == id, _ => false }
         if !same { keep.push(move c) }
     }
@@ -345,10 +350,19 @@ pub fn cancel_search(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.Cance
     slot.with_mutex(|mut s| { if s is .Some(c) { c.cancel() } })
 }
 
-priv fn decode(mut w: Worker, hash: str, rel_path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
+/// Decodes an asset straight into an owned buffer and moves it to the window without caching
+/// duplicate RGBA copies on the worker thread (the window holds the 64-slot GPU texture cache).
+priv fn decode(w: Worker, hash: str, rel_path: str, mut out: Vec<WorkerEvent>) needs { std.sys.Fs } {
     try {
-        let img: view bloodnote.storage.DecodedImage = bloodnote.storage.load_or_decode_asset(mut w.images, w.dir, rel_path, hash, IMAGE_MAX_W)?
-        out.push(WorkerEvent.ImageDecoded { hash: hash.clone(), width: img.width, height: img.height, rgba: img.rgba.clone() })
+        let bytes = bloodnote.storage.read_asset_bytes(w.dir, rel_path)?
+        let img = bloodnote.storage.decode_asset_image(bytes.view_of(), hash, IMAGE_MAX_W)?
+        let bloodnote.storage.DecodedImage { hash: decoded_hash, width, height, rgba } = move img
+        let whole = width > 0u32 && height > 0u32 && rgba.len() == width.to_u64() * height.to_u64() * 4u64
+        if !whole {
+            out.push(WorkerEvent.ImageFailed { hash: hash.clone() })
+            return
+        }
+        out.push(WorkerEvent.ImageDecoded { hash: move decoded_hash, width, height, rgba: move rgba })
     } catch { _ => out.push(WorkerEvent.ImageFailed { hash: hash.clone() }) }
 }
 

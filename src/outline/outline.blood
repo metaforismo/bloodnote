@@ -708,6 +708,7 @@ pub fn OutlineIndex.update_after_edit(
     // Guard against malformed or out-of-range edit bounds.
     if old_end_line < edit_start_line
         || new_end_line < edit_start_line
+        || old_end_line >= o.total_lines
         || edit_start_line >= new_total_lines
         || new_total_lines == 0u64
     {
@@ -758,6 +759,8 @@ pub fn OutlineIndex.update_after_edit(
     let max_i64_u64: u64 = 9_223_372_036_854_775_807u64
     if clamped_new_end > max_i64_u64
         || old_end_line > max_i64_u64
+        || new_total_lines > max_i64_u64
+        || o.total_lines > max_i64_u64
         || new_total_bytes > max_i64_u64
         || o.total_bytes > max_i64_u64
     {
@@ -766,6 +769,11 @@ pub fn OutlineIndex.update_after_edit(
     }
 
     let delta_lines: i64 = clamped_new_end.to_i64() - old_end_line.to_i64()
+    let actual_delta_lines: i64 = new_total_lines.to_i64() - o.total_lines.to_i64()
+    if delta_lines != actual_delta_lines {
+        o = OutlineIndex.from_rope(rope)
+        return
+    }
     let delta_bytes: i64 = new_total_bytes.to_i64() - o.total_bytes.to_i64()
 
     // Splice headings: keep [0..first_affected), insert res.headings, keep shifted [after_old..len).

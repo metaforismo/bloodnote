@@ -3219,3 +3219,414 @@ test "a session of hundreds of images keeps few textures, and loads the rest aga
         for i in 0u64..rest.len() { assert live.contains(rest[i].raw) }
     }
 }
+
+// --- Stability, worker safety & chaos fuzzing ----------------------------------------------------
+
+test "worker image decode drops missing and zero-byte assets cleanly without crashing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = Worker.new("/v")
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        w.push(WorkerCmd.Start)
+        let _ = w.serve(slot)
+        // Missing asset.
+        w.push(WorkerCmd.DecodeImage { hash: "missing", rel_path: "assets/missing.png" })
+        let r1 = w.serve(slot)
+        assert r1.len() == 1u64 && r1[0u64] is .ImageFailed { hash } && hash == "missing"
+        // Zero-byte asset file.
+        let wrote = try {
+            let empty: Vec<u8> = Vec.new()
+            std.sys.Fs.write("/v/assets/empty.png", empty)?
+            true
+        } catch { _ => false }
+        assert wrote
+        w.push(WorkerCmd.DecodeImage { hash: "empty", rel_path: "assets/empty.png" })
+        let r2 = w.serve(slot)
+        assert r2.len() == 1u64 && r2[0u64] is .ImageFailed { hash } && hash == "empty"
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+test "worker idle appends unsaved retries without dropping already queued commands" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slot = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+        let w = Worker.new("/v")
+        w.push(WorkerCmd.Start)
+        let _ = w.serve(slot)
+        w.queue.push(WorkerCmd.SaveNote { meta: blank_meta("queued", 1i64), rope: bloodnote.rope.Rope.from_str("first"), revision: 1u64, refresh: false })
+        w.unsaved.push(WorkerCmd.SaveNote { meta: blank_meta("retry", 2i64), rope: bloodnote.rope.Rope.from_str("second"), revision: 2u64, refresh: false })
+        let _ = w.idle()
+        assert w.queue.len() == 2u64 && w.unsaved.len() == 0u64
+        while w.queue.len() > 0u64 { let _ = w.serve(slot) }
+        assert read_back("queued").1 == "first" && read_back("retry").1 == "second"
+        std.sync.Shared.release_mutex_with(move slot, |move s| { if move s is .Some(c) { std.tasks.CancelSource.close(move c) } })
+    }
+}
+
+test "editing, enter, delete, paste, undo and redo around folded headings keep caret visible" {
+    provide { GridMeasure } {
+        let doc = "# Top\n\n## Sec A\nalpha\nbeta\n\n## Sec B\ngamma\ndelta"
+        let st = note_with(doc)
+        let _ = prepare_frame(mut st)
+        // Fold "## Sec A" (line 2, hides lines 3..5).
+        let _ = send(mut st, Msg.ToggleFold { line: 2u64 }, 2_000i64)
+        assert st.folds.hidden_lines_under(2u64) > 0u64
+        let _ = prepare_frame(mut st)
+        // Move to end of "## Sec A" and press Down: must land on "## Sec B", never hidden.
+        let sec_a_end = line_range(st, 2u64).end
+        caret(mut st, sec_a_end)
+        let _ = send(mut st, Msg.Move { motion: .Down, extend: false }, 2_000i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        // Return to end of "## Sec A" and press Enter: unfolds so new line is visible.
+        caret(mut st, sec_a_end)
+        let _ = send(mut st, Msg.Newline, 2_010i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        // Undo and redo both keep caret visible.
+        let _ = send(mut st, Msg.Undo, 2_020i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        let _ = send(mut st, Msg.Redo, 2_030i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        // Re-fold, then Backspace/Delete/Paste on the folded heading line.
+        let _ = send(mut st, Msg.Undo, 2_040i64)
+        let _ = send(mut st, Msg.ToggleFold { line: 2u64 }, 2_050i64)
+        caret(mut st, line_range(st, 2u64).end)
+        let _ = send(mut st, Msg.Delete { what: .Forward }, 2_060i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        let _ = send(mut st, Msg.PasteText { text: "\ninserted\nline" }, 2_070i64)
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+        let _ = prepare_frame(mut st)
+        assert st.heights.row_count() == st.folds.visible_line_count(st.rope.line_count())
+        // Checkbox guard: Cmd+Enter on non-list brackets does not corrupt text.
+        let cb = note_with("foo[!]bar\n- [ ] task")
+        let _ = send(mut cb, Msg.ToggleCheckbox { line: 0u64 }, 2_080i64)
+        assert cb.text_in(0u64, 9u64) == "foo[!]bar"
+        let _ = send(mut cb, Msg.ToggleCheckbox { line: 1u64 }, 2_090i64)
+        assert cb.rope.to_string() == "foo[!]bar\n- [x] task"
+    }
+}
+
+test "deleting the only note closes overlays cleanly and new note works in every scope" {
+    provide { GridMeasure } {
+        let st = note_with("# Solo\nhello")
+        let _ = send(mut st, Msg.Open { overlay: .InNoteFind }, 2_000i64)
+        let _ = send(mut st, Msg.Type { text: "hello" }, 2_000i64)
+        let _ = send(mut st, Msg.Run { command: .DeleteNote }, 2_010i64)
+        assert !st.is_open && st.notes.len() == 0u64 && st.shown.len() == 0u64
+        assert !(st.overlay is .InNoteFind) && st.matches.len() == 0u64
+        assert st.rope.byte_len() == 0u64 && st.selection.caret == 0u64
+
+        // Creating a new note while viewing Pinned, Tag, and Folder scopes lands and selects cleanly.
+        for scope in [Scope.Pinned, Scope.Tag { name: "ideas" }, Scope.Folder { name: "Work" }] {
+            let _ = send(mut st, Msg.ShowScope { scope: scope.clone() }, 2_100i64)
+            let _ = send(mut st, Msg.Run { command: .NewNote }, 2_110i64)
+            assert st.is_open && st.list_cursor() is .Some && st.shown.len() >= 1u64
+            let _ = prepare_frame(mut st)
+            assert st.heights.row_count() == st.folds.visible_line_count(st.rope.line_count())
+        }
+    }
+}
+
+test "card drag cancels cleanly on Escape, Quit and WindowFocus blur" {
+    let st = full_library(10u64)
+    let id = st.notes[0u64].id.clone()
+    let _ = send(mut st, Msg.CardDown { id: id.clone(), x: 250.0, y: 120.0 }, 2_000i64)
+    let _ = send(mut st, Msg.CardMove { x: 100.0, y: 120.0 }, 2_010i64)
+    assert st.card_drag is .Some(d) && d.active
+    let _ = send(mut st, Msg.Escape, 2_020i64)
+    assert st.card_drag is .None && st.drop_target is .None
+
+    let _ = send(mut st, Msg.CardDown { id: id.clone(), x: 250.0, y: 120.0 }, 2_030i64)
+    let _ = send(mut st, Msg.CardMove { x: 100.0, y: 120.0 }, 2_040i64)
+    let _ = send(mut st, Msg.WindowFocus { on: false }, 2_050i64)
+    assert st.card_drag is .None && st.drop_target is .None && !st.window_active
+
+    let _ = send(mut st, Msg.CardDown { id, x: 250.0, y: 120.0 }, 2_060i64)
+    let _ = send(mut st, Msg.CardMove { x: 100.0, y: 120.0 }, 2_070i64)
+    let _ = send(mut st, Msg.Quit, 2_080i64)
+    assert st.card_drag is .None && st.quitting
+}
+
+test "card menu survives tiny resize and scrolling closes it cleanly" {
+    provide { GridMeasure } {
+        let app = App { st: full_library(12u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let id = app.st.notes[app.st.shown[0u64]].id.clone()
+        let _ = send(mut app.st, Msg.OpenCardMenu { id, x: 260.0, y: 120.0 }, 2_000i64)
+        let _ = send(mut app.st, Msg.Resize { w: 320.0, h: 240.0 }, 2_010i64)
+        let _ = prepare_frame(mut app.st)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        assert app.st.context_menu is .Some
+        // Tiny resize below 48px with palette open never builds negative widths.
+        let _ = send(mut app.st, Msg.ScrollList { dy: 60.0 }, 2_020i64)
+        assert app.st.context_menu is .None
+        let _ = send(mut app.st, Msg.Open { overlay: .CommandPalette }, 2_030i64)
+        let _ = send(mut app.st, Msg.Resize { w: 20.0, h: 20.0 }, 2_040i64)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        scene.close()
+    }
+}
+
+test "prepare_frame and draw_app handle pathological notes and double/triple clicks safely" {
+    provide { GridMeasure } {
+        let stars = std.text.with_capacity(50_000u64)
+        for _i in 0u64..5_000u64 { stars.push("*a* b ") }
+        while stars.len() < 50_000u64 { stars.push("*") }
+
+        let heading = "# "
+        for _i in 0u64..1_263u64 { heading.push("H") }
+
+        let emojis = ""
+        for _i in 0u64..80u64 { emojis.push("\u{2764}\u{FE0F}\u{1F680}") }
+
+        let giant = ""
+        for _i in 0u64..16_384u64 { giant.push("x") }
+
+        let bidi = "\u{2068}uno\u{2028}due\u{2069}\n\n\u{1F680}\u{2764}\u{FE0F}"
+        let broken_img = "![broken](assets/nope.png)\n\n![empty](assets/empty.png)\n"
+
+        for doc in ["", "\n", stars, heading, emojis, giant, bidi, broken_img] {
+            let app = App { st: note_with(doc), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+            let shell = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+            scene.prefer(.Instant)
+            let _ = prepare_frame(mut app.st)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+            // Double-click and triple-click across the rendered page.
+            let _ = send(mut app.st, Msg.PointerDown { x: app.st.frame.column_x + 12.0, y: 36.0, clicks: 2u32, extend: false }, 2_000i64)
+            assert app.st.rope.is_char_boundary(app.st.selection.caret) && app.st.rope.is_char_boundary(app.st.selection.anchor)
+            let _ = send(mut app.st, Msg.PointerDown { x: app.st.frame.column_x + 12.0, y: 36.0, clicks: 3u32, extend: false }, 2_010i64)
+            assert app.st.rope.is_char_boundary(app.st.selection.caret) && app.st.rope.is_char_boundary(app.st.selection.anchor)
+            let _ = prepare_frame(mut app.st)
+            assert app.st.heights.row_count() == app.st.folds.visible_line_count(app.st.rope.line_count())
+            scene.close()
+        }
+    }
+}
+
+priv struct ChaosRng { state: u64 }
+
+priv fn ChaosRng.next(mut r: ChaosRng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    x
+}
+
+priv fn ChaosRng.pick(mut r: ChaosRng, n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { r.next() % n }
+}
+
+priv fn check_invariants(st: AppState, check_frame: bool) {
+    let blen = st.rope.byte_len()
+    assert st.selection.caret <= blen
+    assert st.selection.anchor <= blen
+    assert st.rope.is_char_boundary(st.selection.caret)
+    assert st.rope.is_char_boundary(st.selection.anchor)
+    assert st.scroll_y >= 0.0 && st.scroll_y == st.scroll_y
+    assert st.list_scroll >= 0.0 && st.list_scroll == st.list_scroll
+    assert st.rail_scroll >= 0.0 && st.rail_scroll == st.rail_scroll
+    assert st.outline_scroll >= 0.0 && st.outline_scroll == st.outline_scroll
+    assert st.overlay_scroll >= 0.0 && st.overlay_scroll == st.overlay_scroll
+    assert st.win_w >= 1.0 && st.win_h >= 1.0
+    assert st.input.caret <= st.input.text.len() && st.input.anchor <= st.input.text.len()
+    assert st.find.caret <= st.find.text.len() && st.find.anchor <= st.find.text.len()
+    if st.match_index is .Some(mi) { assert mi < st.matches.len() }
+    for i in 0u64..st.shown.len() { assert st.shown[i] < st.notes.len() }
+    if st.card_drag is .Some(d) { assert note_index(st, d.note_id) is .Some }
+    if st.context_menu is .Some(m) { assert note_index(st, m.note_id) is .Some }
+    if !st.is_open {
+        assert !(st.overlay is .InNoteFind)
+        assert st.matches.len() == 0u64
+    } else {
+        assert st.meta.id.len() > 0u64
+        assert st.folds.logical_to_visible(st.line_of(st.selection.caret)) is .Some
+    }
+    if check_frame && st.is_open {
+        let total = st.rope.line_count()
+        assert st.heights.row_count() == st.folds.visible_line_count(total)
+        assert st.scroll_y <= st.max_scroll() + 1.0
+        for i in 0u64..st.frame.rows.len() {
+            let r: view PlacedRow = st.frame.rows[i]
+            assert r.line < total
+            assert r.byte_start <= r.byte_end && r.byte_end <= blen
+            assert r.xs.len() == r.text.len() + 1u64
+            assert r.height > 0.0
+        }
+    }
+}
+
+test "chaos fuzz: 1000+ randomized UI actions maintain all state and frame invariants" {
+    provide { GridMeasure } {
+        let rng = ChaosRng { state: 0xB100_D407_CAFE_BABEu64 }
+        let app = App { st: full_library(8u64), outbox: Vec.new(), dirty: true, blink_at: 0i64, epoch_ms: 0i64 }
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(64u64, app.st.win_w, app.st.win_h)
+        scene.prefer(.Instant)
+        let texts: [str; 14] = [
+            "a", "perché ", "città\n", "\u{2019}\u{201C}ok\u{201D}", "\u{2764}\u{FE0F}", "\u{1F680}",
+            "x\u{2028}y", "## Heading\n", "```\ncode\n```\n", "- [ ] task\n", "[", "**bold**",
+            "\u{2068}bidi\u{2069}\u{85}\u{7F}\r\n", "\n\n",
+        ]
+        let motions: [Motion; 12] = [
+            .Left, .Right, .Up, .Down, .WordLeft, .WordRight, .LineStart, .LineEnd, .PageUp, .PageDown, .DocStart, .DocEnd,
+        ]
+        let erases: [Erase; 5] = [.Back, .Forward, .WordBack, .WordForward, .LineBack]
+        let overlays: [OverlayKind; 4] = [.CommandPalette, .QuickSwitcher, .GlobalSearch, .InNoteFind]
+        let sorts: [NoteSort; 4] = [.Newest, .TitleAsc, .Longest, .Created]
+        let now: i64 = 10_000i64
+
+        for step in 0u64..2_000u64 {
+            now += 25i64
+            let op = rng.pick(54u64)
+            if op <= 3u64 {
+                let _ = send(mut app.st, Msg.Type { text: texts[rng.pick(14u64)].clone() }, now)
+            } else if op == 4u64 {
+                let _ = send(mut app.st, Msg.Newline, now)
+            } else if op == 5u64 {
+                let _ = send(mut app.st, Msg.Indent, now)
+            } else if op == 6u64 {
+                let _ = send(mut app.st, Msg.Outdent, now)
+            } else if op <= 8u64 {
+                let _ = send(mut app.st, Msg.Delete { what: erases[rng.pick(5u64)] }, now)
+            } else if op == 9u64 {
+                let _ = send(mut app.st, Msg.SelectAll, now)
+            } else if op == 10u64 {
+                let _ = send(mut app.st, Msg.Undo, now)
+            } else if op == 11u64 {
+                let _ = send(mut app.st, Msg.Redo, now)
+            } else if op <= 15u64 {
+                let _ = send(mut app.st, Msg.Move { motion: motions[rng.pick(12u64)], extend: rng.pick(2u64) == 1u64 }, now)
+            } else if op == 16u64 {
+                let _ = send(mut app.st, Msg.Copy, now)
+            } else if op == 17u64 {
+                let _ = send(mut app.st, Msg.Cut, now)
+            } else if op == 18u64 {
+                let _ = send(mut app.st, Msg.PasteText { text: texts[rng.pick(14u64)].clone() }, now)
+            } else if op == 19u64 {
+                let line = if app.st.is_open { rng.pick(app.st.rope.line_count()) } else { 0u64 }
+                let _ = send(mut app.st, Msg.ToggleFold { line }, now)
+            } else if op == 20u64 {
+                let _ = send(mut app.st, Msg.Run { command: if rng.pick(2u64) == 0u64 { .FoldAll } else { .UnfoldAll } }, now)
+            } else if op == 21u64 {
+                let _ = send(mut app.st, Msg.Run { command: if rng.pick(2u64) == 0u64 { .JumpToTop } else { .JumpToBottom } }, now)
+            } else if op == 22u64 {
+                let dy = (rng.pick(800u64).to_f32() - 400.0)
+                let _ = send(mut app.st, Msg.Scroll { dy }, now)
+            } else if op == 23u64 {
+                let bar = if rng.pick(2u64) == 0u64 { ScrollBar.Page } else { ScrollBar.List }
+                let _ = send(mut app.st, Msg.ScrollThumbDown { y: rng.pick(600u64).to_f32(), bar }, now)
+                let _ = send(mut app.st, Msg.ScrollThumbDrag { y: rng.pick(600u64).to_f32(), bar }, now)
+                let _ = send(mut app.st, Msg.ScrollThumbUp, now)
+            } else if op == 24u64 {
+                let pick = rng.pick(6u64)
+                let (w, h) = if pick == 0u64 { (100.0f32, 100.0f32) } else if pick == 1u64 { (0.0f32, 0.0f32) } else if pick == 2u64 { (2_560.0f32, 1_440.0f32) } else if pick == 3u64 { (20.0f32, 20.0f32) } else if pick == 4u64 { (320.0f32, 240.0f32) } else { (1_280.0f32, 820.0f32) }
+                let _ = send(mut app.st, Msg.Resize { w, h }, now)
+            } else if op == 25u64 {
+                let _ = send(mut app.st, Msg.WindowFocus { on: rng.pick(2u64) == 1u64 }, now)
+            } else if op == 26u64 {
+                let _ = send(mut app.st, Msg.Save, now)
+            } else if op == 27u64 {
+                let _ = send(mut app.st, Msg.Open { overlay: overlays[rng.pick(4u64)] }, now)
+            } else if op == 28u64 {
+                let _ = send(mut app.st, Msg.Pick { index: rng.pick(6u64) }, now)
+            } else if op == 29u64 {
+                let _ = send(mut app.st, Msg.FindStep { back: rng.pick(2u64) == 1u64 }, now)
+            } else if op == 30u64 {
+                let _ = send(mut app.st, Msg.FindRegex, now)
+            } else if op == 31u64 {
+                let _ = send(mut app.st, Msg.Escape, now)
+            } else if op == 32u64 {
+                if app.st.notes.len() > 0u64 {
+                    let id = app.st.notes[rng.pick(app.st.notes.len())].id.clone()
+                    let _ = send(mut app.st, Msg.CardDown { id, x: rng.pick(400u64).to_f32(), y: rng.pick(600u64).to_f32() }, now)
+                    let _ = send(mut app.st, Msg.CardMove { x: rng.pick(400u64).to_f32(), y: rng.pick(600u64).to_f32() }, now)
+                    if rng.pick(2u64) == 0u64 { let _ = send(mut app.st, Msg.CardUp { x: rng.pick(400u64).to_f32(), y: rng.pick(600u64).to_f32() }, now) }
+                }
+            } else if op == 33u64 {
+                if app.st.notes.len() > 0u64 {
+                    let id = app.st.notes[rng.pick(app.st.notes.len())].id.clone()
+                    let _ = send(mut app.st, Msg.OpenCardMenu { id, x: rng.pick(400u64).to_f32(), y: rng.pick(600u64).to_f32() }, now)
+                }
+            } else if op == 34u64 {
+                let rows = menu_rows(app.st)
+                if rows.len() > 0u64 { let _ = send(mut app.st, Msg.PickMenu { row: rows[rng.pick(rows.len())].clone() }, now) }
+            } else if op == 35u64 {
+                let _ = send(mut app.st, Msg.SortBy { sort: sorts[rng.pick(4u64)] }, now)
+            } else if op == 36u64 {
+                let sp = rng.pick(4u64)
+                let scope = if sp == 0u64 { Scope.All } else if sp == 1u64 { Scope.Pinned } else if sp == 2u64 { Scope.Folder { name: "Work" } } else { Scope.Tag { name: "ideas" } }
+                let _ = send(mut app.st, Msg.ShowScope { scope }, now)
+            } else if op == 37u64 {
+                if app.st.notes.len() > 0u64 {
+                    let id = app.st.notes[rng.pick(app.st.notes.len())].id.clone()
+                    let _ = send(mut app.st, Msg.SelectNote { id }, now)
+                }
+            } else if op == 38u64 {
+                let _ = send(mut app.st, Msg.Run { command: .NewNote }, now)
+            } else if op == 39u64 {
+                let _ = send(mut app.st, Msg.Tick, now + AUTOSAVE_MS)
+            } else if op == 40u64 {
+                let meta = app.st.meta.clone()
+                let _ = reduce_event(mut app.st, WorkerEvent.NoteSaved { meta, revision: app.st.revision, words: 1u64 }, now)
+            } else if op == 41u64 {
+                let id = app.st.meta.id.clone()
+                let _ = reduce_event(mut app.st, WorkerEvent.SaveFailed { id, detail: "Simulated disk error." }, now)
+            } else if op == 42u64 {
+                let notes = app.st.notes.clone()
+                let folders = app.st.folders.clone()
+                let tags = app.st.tags.clone()
+                let _ = reduce_event(mut app.st, WorkerEvent.Library { notes, folders, tags }, now)
+            } else if op == 43u64 {
+                let gen = if rng.pick(2u64) == 0u64 { app.st.search.active_gen } else { app.st.search.active_gen + 99u64 }
+                let _ = reduce_event(mut app.st, WorkerEvent.SearchDone { gen, query: app.st.search.latest_query.clone(), hits: [] }, now)
+            } else if op == 44u64 {
+                let gen = if rng.pick(2u64) == 0u64 { app.st.find_gen } else { app.st.find_gen + 99u64 }
+                let ms: Vec<bloodnote.types.InNoteMatch> = []
+                if app.st.is_open && app.st.rope.byte_len() > 0u64 {
+                    ms.push(bloodnote.types.InNoteMatch { byte_start: 0u64, byte_end: std.num.min<u64>(2u64, app.st.rope.byte_len()), line: 0u64, col: 0u64 })
+                }
+                let _ = reduce_event(mut app.st, WorkerEvent.FindDone { gen, matches: ms, truncated: false }, now)
+            } else if op == 45u64 {
+                let _ = send(mut app.st, Msg.PointerDown { x: rng.pick(600u64).to_f32(), y: rng.pick(500u64).to_f32(), clicks: 1u32 + rng.pick(3u64).to_u32(), extend: rng.pick(2u64) == 1u64 }, now)
+                if rng.pick(2u64) == 0u64 { let _ = send(mut app.st, Msg.PointerDrag { x: rng.pick(600u64).to_f32(), y: rng.pick(500u64).to_f32() }, now) }
+                let _ = send(mut app.st, Msg.PointerUp, now)
+            } else if op == 46u64 {
+                let line = if app.st.is_open { rng.pick(app.st.rope.line_count()) } else { 0u64 }
+                let _ = send(mut app.st, Msg.ToggleCheckbox { line }, now)
+            } else if op == 47u64 {
+                let mark: str = if rng.pick(3u64) == 0u64 { "**" } else if rng.pick(2u64) == 0u64 { "*" } else { "`" }
+                let _ = send(mut app.st, Msg.Emphasize { mark }, now)
+            } else if op == 48u64 {
+                let _ = send(mut app.st, Msg.JumpToMatch { index: rng.pick(8u64) }, now)
+            } else if op == 49u64 {
+                let _ = send(mut app.st, Msg.Run { command: .DeleteNote }, now)
+            } else if op == 50u64 {
+                let _ = send(mut app.st, Msg.ScrollMenu { dy: (rng.pick(200u64).to_f32() - 100.0) }, now)
+            } else if op == 51u64 {
+                let _ = send(mut app.st, Msg.FindCase, now)
+            } else if op == 52u64 {
+                let _ = send(mut app.st, Msg.SwitchFocus { back: rng.pick(2u64) == 1u64 }, now)
+            } else {
+                // NoteOpened for the pending opening note (or a stale id).
+                let target_id = if app.st.opening.len() > 0u64 && rng.pick(2u64) == 0u64 { app.st.opening.clone() } else { "stale-id" }
+                let meta = blank_meta(target_id, now)
+                let rope = bloodnote.rope.Rope.from_str(texts[rng.pick(14u64)])
+                let outline = bloodnote.outline.OutlineIndex.from_rope(rope)
+                let _ = reduce_event(mut app.st, WorkerEvent.NoteOpened { meta, rope, outline, words: 1u64, unsaved: rng.pick(2u64) == 1u64 }, now)
+            }
+
+            let do_frame = step % 5u64 == 0u64
+            if do_frame { let _ = prepare_frame(mut app.st) }
+            if step % 50u64 == 0u64 { let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app) }
+            check_invariants(app.st, do_frame)
+        }
+        // Final frame + draw check.
+        let _ = prepare_frame(mut app.st)
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        check_invariants(app.st, true)
+        scene.close()
+    }
+}

@@ -60,6 +60,26 @@ priv fn fm_file_stem(path: str) -> str {
     fm_owned_slice(path, start, end)
 }
 
+priv fn fm_is_ascii_control(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+priv fn fm_hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn fm_parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
 priv fn fm_needs_quoting(s: str) -> bool {
     let n: u64 = s.len()
     if n == 0u64 {
@@ -75,7 +95,7 @@ priv fn fm_needs_quoting(s: str) -> bool {
     }
     for i: u64 in 0u64..n {
         let b: u8 = s.byte(i)
-        if b == 58u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 34u8 || b == 92u8 {
+        if b == 58u8 || b == 34u8 || b == 92u8 || fm_is_ascii_control(b) {
             return true
         }
     }
@@ -88,7 +108,7 @@ priv fn fm_push_escaped_double_quoted(mut out: str, s: str) {
     let seg_start: u64 = 0u64
     for i: u64 in 0u64..n {
         let b: u8 = s.byte(i)
-        if b == 92u8 || b == 34u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+        if b == 92u8 || b == 34u8 || fm_is_ascii_control(b) {
             if i > seg_start {
                 out.push(s[seg_start..i])
             }
@@ -100,8 +120,12 @@ priv fn fm_push_escaped_double_quoted(mut out: str, s: str) {
                 out.push("\\n")
             } else if b == 13u8 {
                 out.push("\\r")
-            } else {
+            } else if b == 9u8 {
                 out.push("\\t")
+            } else {
+                out.push("\\x")
+                std.text.push_byte(mut out, fm_hex_digit_lower(b >> 4u8))
+                std.text.push_byte(mut out, fm_hex_digit_lower(b & 0x0Fu8))
             }
             seg_start = i + 1u64
         }
@@ -150,6 +174,23 @@ priv fn fm_unescape_quoted_double(s: str, start: u64, end: u64) -> str {
                 out.push("\"")
             } else if next == 92u8 {
                 out.push("\\")
+            } else if next == 120u8 && i + 3u64 < end {
+                match (fm_parse_hex_nibble(s.byte(i + 2u64)), fm_parse_hex_nibble(s.byte(i + 3u64))) {
+                    (.Some(hi_n), .Some(lo_n)) => {
+                        let byte_val: u8 = (hi_n << 4u8) | lo_n
+                        if byte_val < 128u8 {
+                            std.text.push_byte(mut out, byte_val)
+                            i = i + 4u64
+                            continue
+                        }
+                    },
+                    _ => {},
+                }
+                let next_i: u64 = fm_next_char_boundary(s, i + 1u64)
+                let stop: u64 = if next_i <= end { next_i } else { end }
+                out.push(s[(i + 1u64)..stop])
+                i = stop
+                continue
             } else {
                 let next_i: u64 = fm_next_char_boundary(s, i + 1u64)
                 let stop: u64 = if next_i <= end { next_i } else { end }
@@ -186,17 +227,53 @@ priv fn fm_unescape_quoted_single(s: str, start: u64, end: u64) -> str {
     out
 }
 
+priv fn fm_is_single_double_quoted(s: str, lo: u64, hi: u64) -> bool {
+    if hi - lo < 2u64 || s.byte(lo) != 34u8 || s.byte(hi - 1u64) != 34u8 {
+        return false
+    }
+    let i: u64 = lo + 1u64
+    while i < hi {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= hi {
+                return false
+            }
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 {
+            return i == hi - 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn fm_is_single_single_quoted(s: str, lo: u64, hi: u64) -> bool {
+    if hi - lo < 2u64 || s.byte(lo) != 39u8 || s.byte(hi - 1u64) != 39u8 {
+        return false
+    }
+    let i: u64 = lo + 1u64
+    while i < hi {
+        if s.byte(i) == 39u8 {
+            if i + 1u64 < hi && s.byte(i + 1u64) == 39u8 {
+                i = i + 2u64
+                continue
+            }
+            return i == hi - 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 priv fn fm_unescape_value(s: str) -> str {
     let (lo, hi) = fm_trim_ascii_range(s, 0u64, s.len())
-    if hi - lo >= 2u64 {
-        let first: u8 = s.byte(lo)
-        let last: u8 = s.byte(hi - 1u64)
-        if first == 34u8 && last == 34u8 {
-            return fm_unescape_quoted_double(s, lo + 1u64, hi - 1u64)
-        }
-        if first == 39u8 && last == 39u8 {
-            return fm_unescape_quoted_single(s, lo + 1u64, hi - 1u64)
-        }
+    if fm_is_single_double_quoted(s, lo, hi) {
+        return fm_unescape_quoted_double(s, lo + 1u64, hi - 1u64)
+    }
+    if fm_is_single_single_quoted(s, lo, hi) {
+        return fm_unescape_quoted_single(s, lo + 1u64, hi - 1u64)
     }
     fm_owned_slice(s, lo, hi)
 }
@@ -207,7 +284,7 @@ priv fn fm_escape_tag(s: str) -> str {
     if !quote {
         for i: u64 in 0u64..n {
             let b: u8 = s.byte(i)
-            if b == 44u8 || b == 93u8 {
+            if b == 44u8 || b == 93u8 || b == 39u8 {
                 quote = true
                 break
             }
@@ -236,6 +313,7 @@ priv fn fm_parse_tags(raw_val: str) -> Vec<str> {
     let seg_start: u64 = lo
     let in_double: bool = false
     let in_single: bool = false
+    let at_token_start: bool = true
     let i: u64 = lo
     while i < hi {
         let b: u8 = raw_val.byte(i)
@@ -249,18 +327,27 @@ priv fn fm_parse_tags(raw_val: str) -> Vec<str> {
             }
         } else if in_single {
             if b == 39u8 {
+                if i + 1u64 < hi && raw_val.byte(i + 1u64) == 39u8 {
+                    i = i + 2u64
+                    continue
+                }
                 in_single = false
             }
-        } else if b == 34u8 {
+        } else if at_token_start && b == 34u8 {
             in_double = true
-        } else if b == 39u8 {
+            at_token_start = false
+        } else if at_token_start && b == 39u8 {
             in_single = true
+            at_token_start = false
         } else if b == 44u8 {
             let item: str = fm_unescape_value(fm_owned_slice(raw_val, seg_start, i))
             if item.len() > 0u64 {
                 tags.push(item)
             }
             seg_start = i + 1u64
+            at_token_start = true
+        } else if !fm_is_ascii_ws(b) {
+            at_token_start = false
         }
         i = i + 1u64
     }
@@ -508,6 +595,57 @@ priv fn fm_line_is_triple_dash_bytes(bytes: [u8], start: u64, end: u64) -> bool 
         && bytes[start + 2u64] == 45u8
 }
 
+/// Normalizes and sanitizes a note folder name before persistence:
+/// - strips NUL, `\r`, `\n`, and other ASCII control characters,
+/// - splits on `/` and `\`, dropping empty, `.`, and `..` segments (including leading/trailing slashes),
+/// - preserves valid Unicode folder names, nested paths like `Work/2026`, and non-traversal spacing,
+/// - returns `"Notes"` if nothing safe remains.
+pub fn sanitize_folder_name(folder: str) -> str {
+    let n: u64 = folder.len()
+    if n == 0u64 {
+        return "Notes"
+    }
+    let cleaned: str = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = folder.byte(i)
+        if fm_is_ascii_control(b) {
+            i = i + 1u64
+            continue
+        }
+        if b < 128u8 {
+            std.text.push_byte(mut cleaned, if b == 92u8 { 47u8 } else { b })
+            i = i + 1u64
+        } else {
+            let next_i: u64 = fm_next_char_boundary(folder, i)
+            cleaned.push(folder[i..next_i])
+            i = next_i
+        }
+    }
+    let out: str = std.text.with_capacity(cleaned.len())
+    let clen: u64 = cleaned.len()
+    let pos: u64 = 0u64
+    while pos < clen {
+        let seg_end: u64 = pos
+        while seg_end < clen && cleaned.byte(seg_end) != 47u8 {
+            seg_end = seg_end + 1u64
+        }
+        if seg_end > pos {
+            let (tlo, thi) = fm_trim_ascii_range(cleaned, pos, seg_end)
+            let is_dot: bool = (thi - tlo == 1u64) && cleaned.byte(tlo) == 46u8
+            let is_dotdot: bool = (thi - tlo == 2u64) && cleaned.byte(tlo) == 46u8 && cleaned.byte(tlo + 1u64) == 46u8
+            if thi > tlo && !is_dot && !is_dotdot {
+                if out.len() > 0u64 {
+                    out.push("/")
+                }
+                out.push(cleaned[pos..seg_end])
+            }
+        }
+        pos = if seg_end < clen { seg_end + 1u64 } else { clen }
+    }
+    if out.len() == 0u64 { "Notes" } else { out }
+}
+
 priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
     let n: u64 = bytes.len
     let bom_off: u64 = if fm_has_utf8_bom_bytes(bytes) { 3u64 } else { 0u64 }
@@ -520,11 +658,12 @@ priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
     {
         if bytes[bom_off + 3u64] == 10u8 {
             fm_start = bom_off + 4u64
-        } else if n - bom_off >= 5u64
-            && bytes[bom_off + 3u64] == 13u8
-            && bytes[bom_off + 4u64] == 10u8
-        {
-            fm_start = bom_off + 5u64
+        } else if bytes[bom_off + 3u64] == 13u8 {
+            if n - bom_off >= 5u64 && bytes[bom_off + 4u64] == 10u8 {
+                fm_start = bom_off + 5u64
+            } else {
+                fm_start = bom_off + 4u64
+            }
         }
     }
 
@@ -532,22 +671,29 @@ priv fn fm_find_bounds_bytes(bytes: [u8]) -> (bool, u64, u64, u64) {
         let pos: u64 = fm_start
         while pos <= n {
             let line_end: u64 = pos
-            while line_end < n && bytes[line_end] != 10u8 {
+            while line_end < n && bytes[line_end] != 10u8 && bytes[line_end] != 13u8 {
                 line_end = line_end + 1u64
             }
-            let content_end: u64 = if line_end > pos && bytes[line_end - 1u64] == 13u8 {
-                line_end - 1u64
-            } else {
-                line_end
-            }
-            if fm_line_is_triple_dash_bytes(bytes, pos, content_end) {
-                let body_start: u64 = if line_end < n { line_end + 1u64 } else { n }
+            if fm_line_is_triple_dash_bytes(bytes, pos, line_end) {
+                let body_start: u64 = if line_end < n {
+                    if bytes[line_end] == 13u8 && line_end + 1u64 < n && bytes[line_end + 1u64] == 10u8 {
+                        line_end + 2u64
+                    } else {
+                        line_end + 1u64
+                    }
+                } else {
+                    n
+                }
                 return (true, fm_start, pos, body_start)
             }
             if line_end >= n {
                 break
             }
-            pos = line_end + 1u64
+            pos = if bytes[line_end] == 13u8 && line_end + 1u64 < n && bytes[line_end + 1u64] == 10u8 {
+                line_end + 2u64
+            } else {
+                line_end + 1u64
+            }
         }
     }
 
@@ -566,25 +712,20 @@ priv fn fm_parse_fields(raw: str, fm_start: u64, fm_end: u64) -> FmFields {
     let pos: u64 = fm_start
     while pos < fm_end {
         let line_end: u64 = pos
-        while line_end < fm_end && raw.byte(line_end) != 10u8 {
+        while line_end < fm_end && raw.byte(line_end) != 10u8 && raw.byte(line_end) != 13u8 {
             line_end = line_end + 1u64
         }
-        let content_end: u64 = if line_end > pos && raw.byte(line_end - 1u64) == 13u8 {
-            line_end - 1u64
-        } else {
-            line_end
-        }
-        let colon: u64 = content_end
-        for i: u64 in pos..content_end {
+        let colon: u64 = line_end
+        for i: u64 in pos..line_end {
             if raw.byte(i) == 58u8 {
                 colon = i
                 break
             }
         }
-        if colon < content_end {
+        if colon < line_end {
             let (klo, khi) = fm_trim_ascii_range(raw, pos, colon)
             let key: str = fm_owned_slice(raw, klo, khi)
-            let raw_val: str = fm_owned_slice(raw, colon + 1u64, content_end)
+            let raw_val: str = fm_owned_slice(raw, colon + 1u64, line_end)
             if key == "id" {
                 id = fm_unescape_value(raw_val)
             } else if key == "title" {
@@ -594,14 +735,22 @@ priv fn fm_parse_fields(raw: str, fm_start: u64, fm_end: u64) -> FmFields {
             } else if key == "tags" {
                 tags = fm_parse_tags(raw_val)
             } else if key == "created_at" {
-                created_at = fm_parse_i64_field(raw_val)
+                created_at = fm_parse_i64_field(fm_unescape_value(raw_val))
             } else if key == "updated_at" {
-                updated_at = fm_parse_i64_field(raw_val)
+                updated_at = fm_parse_i64_field(fm_unescape_value(raw_val))
             } else if key == "pinned" {
-                pinned = fm_parse_bool_field(raw_val)
+                pinned = fm_parse_bool_field(fm_unescape_value(raw_val))
             }
         }
-        pos = if line_end < fm_end { line_end + 1u64 } else { fm_end }
+        pos = if line_end < fm_end {
+            if raw.byte(line_end) == 13u8 && line_end + 1u64 < fm_end && raw.byte(line_end + 1u64) == 10u8 {
+                line_end + 2u64
+            } else {
+                line_end + 1u64
+            }
+        } else {
+            fm_end
+        }
     }
 
     FmFields { id, title, folder, tags, created_at, updated_at, pinned }

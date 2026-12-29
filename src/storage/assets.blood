@@ -202,11 +202,19 @@ pub fn store_asset(vault_dir: str, bytes: [u8], hint_name: str) -> AssetRef
         .Ok(b) => b,
         .Err(e) => fail bloodnote.effects.io_err(e),
     }
-    if !exists {
-        match (try std.sys.Fs.write_durable(full_path, bytes, std.os.SyncMode.Stable)) {
-            .Ok(()) => {},
+    let need_write: bool = !exists
+    if exists {
+        let st = match (try std.sys.Fs.stat(full_path)) {
+            .Ok(s) => s,
             .Err(e) => fail bloodnote.effects.io_err(e),
         }
+        // Rewrite atomically if a prior crash left a truncated/corrupt file at the content-addressed path.
+        if st.len != bytes.len() {
+            need_write = true
+        }
+    }
+    if need_write {
+        write_file_atomic_no_backup(full_path, bytes)?
     }
 
     AssetRef {
@@ -259,6 +267,9 @@ pub fn decode_asset_image(bytes: [u8], hash: str, max_width: u32) -> DecodedImag
     let img = match (try image.decode(bytes, image.Caps.default())) {
         .Ok(i) => i,
         .Err(e) => fail image_err(e),
+    }
+    if img.w == 0u32 || img.h == 0u32 {
+        fail bloodnote.types.NoteError.ImageFailed { detail: "malformed" }
     }
     if max_width > 0u32 && img.w > max_width {
         let w_u64 = img.w.to_u64()

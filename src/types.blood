@@ -18,11 +18,15 @@ pub fn byte_range(start: u64, end: u64) -> ByteRange
 }
 
 pub fn ByteRange.len(r: ByteRange) -> u64 {
-    r.end - r.start
+    if r.end >= r.start {
+        r.end - r.start
+    } else {
+        0u64
+    }
 }
 
 pub fn ByteRange.is_empty(r: ByteRange) -> bool {
-    r.start == r.end
+    r.start >= r.end
 }
 
 /// Zero-based line and UTF-8 byte column inside a note.

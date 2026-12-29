@@ -749,3 +749,246 @@ test "storage: degenerate frontmatter, body starting with ---, path traversal re
         assert get_note_meta("tricky")? is .Some(_)
     }
 }
+
+priv fn st_make_oversized_png_header(w: u32, h: u32) -> Vec<u8> {
+    // Minimal 33-byte PNG signature + IHDR chunk claiming huge dimensions (no pixel payload).
+    let out: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        ((w >> 24u32) & 0xFFu32).to_u8(),
+        ((w >> 16u32) & 0xFFu32).to_u8(),
+        ((w >> 8u32) & 0xFFu32).to_u8(),
+        (w & 0xFFu32).to_u8(),
+        ((h >> 24u32) & 0xFFu32).to_u8(),
+        ((h >> 16u32) & 0xFFu32).to_u8(),
+        ((h >> 8u32) & 0xFFu32).to_u8(),
+        (h & 0xFFu32).to_u8(),
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    out
+}
+
+test "storage: standalone CR, duplicate keys, control chars, apostrophe tags, and idempotent round-trip" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. BOM + standalone CR line endings in frontmatter
+        let cr_doc = st_build_bytes_with_bom("---\rid: cr-1\rtitle: Mac CR Note\rtags: [l'idea, caffè]\rpinned: \"true\"\rcreated_at: \"42\"\r---\rBody after CR")
+        let cr_str = match (try std.text.from_utf8_slice(cr_doc.view_of())) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let (cr_m1, cr_b1) = parse_frontmatter(cr_str, "/vault/notes/cr-1.md")
+        assert cr_m1.id == "cr-1"
+        assert cr_m1.title == "Mac CR Note"
+        assert cr_m1.tags == ["l'idea", "caffè"]
+        assert cr_m1.pinned == true
+        assert cr_m1.created_at == 42i64
+        assert cr_b1 == "Body after CR"
+
+        let (cr_m2, cr_off) = parse_frontmatter_bytes(cr_doc.view_of(), "/vault/notes/cr-1.md")
+        assert cr_m2.id == "cr-1"
+        assert cr_m2.title == "Mac CR Note"
+        assert cr_m2.tags == ["l'idea", "caffè"]
+        assert cr_m2.pinned == true
+        assert cr_m2.created_at == 42i64
+        assert cr_off < cr_doc.len()
+
+        // 2. Duplicate keys resolve deterministically (last wins) without crashing
+        let dup_raw = "---\nid: dup-1\ntitle: First\ntitle: Second\ntags: [one]\ntags: [two, three]\npinned: true\npinned: false\n---\nBody\n"
+        let (dm, db) = parse_frontmatter(dup_raw, "/vault/notes/dup-1.md")
+        assert dm.title == "Second"
+        assert dm.tags == ["two", "three"]
+        assert dm.pinned == false
+        assert db == "Body\n"
+
+        // 3. Unclosed/escaped quote values are not mis-stripped
+        let esc_raw = "---\nid: esc-1\ntitle: \"foo\\\"\nfolder: \"a\" \"b\"\n---\nBody"
+        let (em, _eb) = parse_frontmatter(esc_raw, "/vault/notes/esc-1.md")
+        assert em.title == "\"foo\\\""
+        assert em.folder == "\"a\" \"b\""
+
+        // 4. Control chars in title/folder/tags escape cleanly and serialize -> parse -> serialize is idempotent
+        let ctrl_title = "Title\u{0}\u{7}\u{1B}[31m\u{7F} — però è ❤️"
+        let ctrl_tags: Vec<str> = ["l'idea", "it's", "a\u{1}b", "c,d", "quote\"è", "日本語🚀"]
+        let ctrl_body = "---\nnot: frontmatter\n---\n\nLine with \r\n and ❤️\n"
+        let meta = st_make_meta("idem-1", ctrl_title, "Work/2026", ctrl_tags, true, 123i64, 456i64, "/vault/notes/idem-1.md")
+        let s1 = format_note_file(meta, ctrl_body)
+        // Serialized frontmatter header contains zero raw NUL/ESC/BEL/DEL bytes
+        let header_end = 0u64
+        let found_nl = 0u64
+        while header_end < s1.len() {
+            let b = s1.byte(header_end)
+            if b == 0u8 || b == 7u8 || b == 27u8 || b == 127u8 {
+                assert false
+            }
+            if b == 10u8 {
+                found_nl += 1u64
+                if found_nl >= 9u64 { break }
+            }
+            header_end += 1u64
+        }
+        let (pm1, pb1) = parse_frontmatter(s1, meta.path)
+        assert pm1.title == ctrl_title
+        assert pm1.folder == "Work/2026"
+        assert pm1.tags == ctrl_tags
+        assert pb1 == ctrl_body
+        let s2 = format_note_file(pm1, pb1)
+        assert s1 == s2
+
+        // 5. Folder sanitization on save_note and save_note_rope
+        assert sanitize_folder_name("") == "Notes"
+        assert sanitize_folder_name("/") == "Notes"
+        assert sanitize_folder_name("///") == "Notes"
+        assert sanitize_folder_name("..") == "Notes"
+        assert sanitize_folder_name("../..") == "Notes"
+        assert sanitize_folder_name(" .. / . ") == "Notes"
+        assert sanitize_folder_name("/Work/2026/") == "Work/2026"
+        assert sanitize_folder_name("Work/../2026") == "Work/2026"
+        assert sanitize_folder_name("Work\\..\\2026") == "Work/2026"
+        assert sanitize_folder_name("Idee\u{0}/Caffè\r\n2026/") == "Idee/Caffè2026"
+        assert sanitize_folder_name("日本語/ノート 🚀") == "日本語/ノート 🚀"
+
+        let dirty_meta = st_make_meta("fld-1", "Safe Folder", "/../Work\u{0}/../2026\r\n/", [], false, 1i64, 2i64, "")
+        let saved_f1 = save_note(vault, dirty_meta, "hello")?
+        assert saved_f1.folder == "Work/2026"
+        let (loaded_f1, _) = load_note_raw(saved_f1.path)?
+        assert loaded_f1.folder == "Work/2026"
+
+        let dirty_meta2 = st_make_meta("fld-2", "Safe Rope Folder", "../../\r\n\u{0}", [], false, 1i64, 2i64, "")
+        let saved_f2 = save_note_rope(vault, dirty_meta2, bloodnote.rope.Rope.from_str("hello"))?
+        assert saved_f2.folder == "Notes"
+        let (loaded_f2, _) = load_note_rope(saved_f2.path)?
+        assert loaded_f2.folder == "Notes"
+    }
+}
+
+test "storage: backup recovery on load, zero-byte live save safety, recursive subdir & asset tmp recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. Missing live .md with intact .bak recovers cleanly in load_note_raw while keeping .bak
+        let p1 = note_path_for(vault, "miss-1")
+        let bak_body = format_note_file(
+            st_make_meta("miss-1", "Recovered Raw", "Notes", ["safe"], false, 10i64, 20i64, p1),
+            "# Recovered Raw\n\nIntact content.\n",
+        )
+        std.sys.Fs.write("$p1.bak", st_str_to_bytes(bak_body))?
+        let (lm1, lb1) = load_note_raw(p1)?
+        assert lm1.title == "Recovered Raw"
+        assert lb1 == "# Recovered Raw\n\nIntact content.\n"
+        assert std.sys.Fs.exists(p1)?
+        assert std.sys.Fs.exists("$p1.bak")?
+
+        // 2. Truncated 0-byte live .md with intact .bak recovers cleanly in load_note_rope while keeping .bak
+        let p2 = note_path_for(vault, "trunc-1")
+        let bak_body2 = format_note_file(
+            st_make_meta("trunc-1", "Recovered Rope", "Notes", [], true, 10i64, 20i64, p2),
+            "# Recovered Rope\n\nIntact rope.\n",
+        )
+        std.sys.Fs.write(p2, [])?
+        std.sys.Fs.write("$p2.bak", st_str_to_bytes(bak_body2))?
+        let (lm2, lr2) = load_note_rope(p2)?
+        assert lm2.title == "Recovered Rope"
+        assert lm2.pinned == true
+        assert lr2.to_string() == "# Recovered Rope\n\nIntact rope.\n"
+        assert std.sys.Fs.exists("$p2.bak")?
+
+        // 3. write_note_atomic preserves an existing non-empty .bak when live file is 0 bytes (never clobbers backup with empty)
+        let p3 = note_path_for(vault, "zero-live")
+        std.sys.Fs.write(p3, [])?
+        std.sys.Fs.write("$p3.bak", st_str_to_bytes("intact-v1"))?
+        write_note_text_atomic(p3, "new-v2")?
+        let read3 = std.sys.Fs.read_text(p3)?
+        assert read3 == "new-v2"
+        assert !std.sys.Fs.exists("$p3.tmp")?
+        assert !std.sys.Fs.exists("$p3.bak")?
+
+        // 4. recover_vault_dir cleans nested subdirs and assets/<hash>.<ext>.tmp,
+        //    while preserving legitimate user-attached assets/<hash>.bak and assets/<hash>.tmp
+        let nested_dir = "/vault/notes/Work/2026"
+        std.sys.Fs.make_dir_all(nested_dir)?
+        let nested_note = "$nested_dir/spec.md"
+        std.sys.Fs.write("$nested_note.bak", st_str_to_bytes("# Nested Spec\n"))?
+        std.sys.Fs.write("$nested_note.tmp", st_str_to_bytes("torn"))?
+
+        let asset_tmp_staging = "/vault/assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png.tmp"
+        let asset_legit_bak = "/vault/assets/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.bak"
+        let asset_legit_tmp = "/vault/assets/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.tmp"
+        std.sys.Fs.write(asset_tmp_staging, st_str_to_bytes("partial-png"))?
+        std.sys.Fs.write(asset_legit_bak, st_str_to_bytes("user-bak-attachment"))?
+        std.sys.Fs.write(asset_legit_tmp, st_str_to_bytes("user-tmp-attachment"))?
+
+        let events = recover_vault_dir(vault)?
+        assert events.len() >= 2u64
+        assert std.sys.Fs.exists(nested_note)?
+        assert !std.sys.Fs.exists("$nested_note.bak")?
+        assert !std.sys.Fs.exists("$nested_note.tmp")?
+        assert !std.sys.Fs.exists(asset_tmp_staging)?
+        assert std.sys.Fs.exists(asset_legit_bak)?
+        assert std.sys.Fs.exists(asset_legit_tmp)?
+    }
+}
+
+test "storage: atomic asset writes repair truncated dedup target and reject corrupt/disguised images cleanly" {
+    provide { std.sys.MemFs } {
+        let vault = "/vault"
+        ensure_vault_layout(vault)?
+
+        // 1. Corrupt/truncated file at content-addressed path is atomically repaired instead of poisoning dedup
+        let good_png = st_make_png_bytes(4u32, 4u32, 10u8, 20u8, 30u8)?
+        let hash = sha256_hex(good_png.view_of())
+        let asset_path = "/vault/assets/$hash.png"
+        std.sys.Fs.write(asset_path, [1u8, 2u8, 3u8])?
+
+        let ref_ok = store_asset(vault, good_png.view_of(), "repaired.png")?
+        assert ref_ok.is_image == true
+        assert ref_ok.width == 4u32
+        assert ref_ok.height == 4u32
+        assert !std.sys.Fs.exists("$asset_path.tmp")?
+        let stored_bytes = read_asset_bytes(vault, ref_ok.rel_path)?
+        assert stored_bytes.len() == good_png.len()
+        let decoded = decode_asset_image(stored_bytes.view_of(), hash, 0u32)?
+        assert decoded.width == 4u32 && decoded.height == 4u32
+
+        // 2. .ico renamed .png
+        let fake_ico: Vec<u8> = [0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x10u8, 0x10u8]
+        let ico_ref = store_asset(vault, fake_ico.view_of(), "icon.png")?
+        assert ico_ref.is_image == false
+        let ico_dec: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+            decode_asset_image(fake_ico.view_of(), ico_ref.hash, 128u32)?
+        }
+        assert ico_dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+
+        // 3. 3-byte garbage .png
+        let garbage: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8]
+        let g_ref = store_asset(vault, garbage.view_of(), "garbage.png")?
+        assert g_ref.is_image == false
+        let g_dec: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+            decode_asset_image(garbage.view_of(), g_ref.hash, 128u32)?
+        }
+        assert g_dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+
+        // 4. 0-byte file
+        let empty: Vec<u8> = []
+        let e_ref = store_asset(vault, empty.view_of(), "empty.png")?
+        assert e_ref.is_image == false
+        assert e_ref.byte_len == 0u64
+        let e_dec: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+            decode_asset_image(empty.view_of(), e_ref.hash, 128u32)?
+        }
+        assert e_dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+
+        // 5. Oversized dimensions PNG header (100_000 x 100_000) returns clean error with zero traps
+        let huge = st_make_oversized_png_header(100_000u32, 100_000u32)
+        let h_ref = store_asset(vault, huge.view_of(), "huge.png")?
+        assert h_ref.is_image == false
+        let h_dec: std.Result<DecodedImage, bloodnote.types.NoteError> = try {
+            decode_asset_image(huge.view_of(), h_ref.hash, 128u32)?
+        }
+        assert h_dec is .Err(bloodnote.types.NoteError.ImageFailed { .. })
+    }
+}

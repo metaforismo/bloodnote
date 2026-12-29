@@ -198,9 +198,15 @@ priv fn apply_sparse_delta(
         let next: Vec<SparseEntry> = Vec.with_capacity(m)
         for i in 0u64..m {
             let e = sparse[i]
-            let new_row = if e.row >= edit_row { e.row + add } else { e.row }
-            if new_row != edit_row && new_row < new_n {
-                next.push(SparseEntry { row: new_row, delta: e.delta })
+            if e.row >= edit_row {
+                if add <= u64_max - e.row {
+                    let new_row = e.row + add
+                    if new_row != edit_row && new_row < new_n {
+                        next.push(SparseEntry { row: new_row, delta: e.delta })
+                    }
+                }
+            } else if e.row != edit_row && e.row < new_n {
+                next.push(SparseEntry { row: e.row, delta: e.delta })
             }
         }
         return (new_n, next)
@@ -875,10 +881,10 @@ priv fn is_horizontal_rule(bytes: [u8], start: u64) -> bool {
     }
 }
 
-priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
-    let n = bytes.len
+priv fn find_byte_bounded(bytes: [u8], start: u64, end: u64, needle: u8) -> Option<u64> {
+    let limit = if end < bytes.len { end } else { bytes.len }
     loop (i: u64 = start) {
-        if i >= n {
+        if i >= limit {
             break .None
         }
         if bytes[i] == needle {
@@ -888,31 +894,93 @@ priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
     }
 }
 
-priv fn find_repeated_byte(bytes: [u8], start: u64, needle: u8, count: u64) -> Option<u64> {
-    let n = bytes.len
-    if count == 0u64 || start > n || count > n - start {
+priv fn find_repeated_byte_bounded(bytes: [u8], start: u64, end: u64, needle: u8, count: u64) -> Option<u64> {
+    let limit = if end < bytes.len { end } else { bytes.len }
+    if count == 0u64 || start >= limit || count > limit - start {
         return .None
     }
-    let limit = n - count + 1u64
-    loop (i: u64 = start) {
-        if i >= limit {
-            break .None
-        }
+    let i: u64 = start
+    let run: u64 = 0u64
+    while i < limit {
         if bytes[i] == needle {
-            let matched = loop (k: u64 = 1u64) {
-                if k >= count {
-                    break true
-                }
-                if bytes[i + k] != needle {
-                    break false
-                }
-                continue(k + 1u64)
+            run = run + 1u64
+            if run == count {
+                return .Some(i + 1u64 - count)
             }
-            if matched {
-                break .Some(i)
-            }
+        } else {
+            run = 0u64
         }
-        continue(i + 1u64)
+        i = i + 1u64
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct NextScanCache {
+    priv valid: bool,
+    priv searched_from: u64,
+    priv found: bool,
+    priv pos: u64,
+}
+
+priv fn new_scan_cache() -> NextScanCache {
+    NextScanCache { valid: false, searched_from: 0u64, found: false, pos: 0u64 }
+}
+
+priv fn find_byte_cached(
+    mut cache: NextScanCache,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    needle: u8,
+) -> Option<u64> {
+    if cache.valid && start >= cache.searched_from {
+        if !cache.found {
+            return .None
+        }
+        if cache.pos >= start {
+            return .Some(cache.pos)
+        }
+    }
+    let res = find_byte_bounded(bytes, start, end, needle)
+    match res {
+        .Some(p) => {
+            cache = NextScanCache { valid: true, searched_from: start, found: true, pos: p }
+            .Some(p)
+        },
+        .None => {
+            cache = NextScanCache { valid: true, searched_from: start, found: false, pos: 0u64 }
+            .None
+        },
+    }
+}
+
+priv fn find_repeated_byte_cached(
+    mut cache: NextScanCache,
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    needle: u8,
+    count: u64,
+) -> Option<u64> {
+    if cache.valid && start >= cache.searched_from {
+        if !cache.found {
+            return .None
+        }
+        if cache.pos >= start {
+            return .Some(cache.pos)
+        }
+    }
+    let res = find_repeated_byte_bounded(bytes, start, end, needle, count)
+    match res {
+        .Some(p) => {
+            cache = NextScanCache { valid: true, searched_from: start, found: true, pos: p }
+            .Some(p)
+        },
+        .None => {
+            cache = NextScanCache { valid: true, searched_from: start, found: false, pos: 0u64 }
+            .None
+        },
     }
 }
 
@@ -928,6 +996,8 @@ priv fn skip_leading_spaces(bytes: [u8], start: u64, max_spaces: u64) -> u64 {
 }
 
 /// Parses inline Markdown spans inside `line_text[start..end]` with `base_style`.
+/// Uses monotonic per-delimiter scan caches so every byte is inspected at most once
+/// per delimiter class — strictly `O(n)` even on pathological unmatched delimiters.
 priv fn style_inline_spans(
     line_text: str,
     bytes: [u8],
@@ -937,14 +1007,14 @@ priv fn style_inline_spans(
     mut runs: Vec<StyledRun>,
 ) -> Option<InlineImageRef> {
     let first_img: Option<InlineImageRef> = .None
-    let no_close_tick: bool = false
-    let no_close_star: bool = false
-    let no_close_double_star: bool = false
-    let no_close_triple_star: bool = false
-    let no_close_under: bool = false
-    let no_close_double_under: bool = false
-    let no_close_bracket: bool = false
-    let no_close_paren: bool = false
+    let cache_tick = new_scan_cache()
+    let cache_star = new_scan_cache()
+    let cache_double_star = new_scan_cache()
+    let cache_triple_star = new_scan_cache()
+    let cache_under = new_scan_cache()
+    let cache_double_under = new_scan_cache()
+    let cache_rbracket = new_scan_cache()
+    let cache_rparen = new_scan_cache()
 
     loop (i: u64 = start, plain_start: u64 = start) {
         if i >= end {
@@ -959,10 +1029,10 @@ priv fn style_inline_spans(
         }
 
         // Inline code: `...`
-        if b == 96u8 && !no_close_tick {
-            match find_byte(bytes, i + 1u64, 96u8) {
+        if b == 96u8 {
+            match find_byte_cached(mut cache_tick, bytes, i + 1u64, end, 96u8) {
                 .Some(close) => {
-                    if close < end && close > i + 1u64 {
+                    if close > i + 1u64 {
                         push_run(mut runs, plain_start, i, base_style)
                         push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
                         push_run(mut runs, i + 1u64, close, RunStyle.InlineCode)
@@ -972,81 +1042,68 @@ priv fn style_inline_spans(
                     continue(i + 1u64, plain_start)
                 },
                 .None => {
-                    no_close_tick = true
                     continue(i + 1u64, plain_start)
                 },
             }
         }
 
         // Image tag: ![alt](path)
-        if b == 33u8 && i + 1u64 < end && bytes[i + 1u64] == 91u8 && !no_close_bracket && !no_close_paren {
+        if b == 33u8 && i + 1u64 < end && bytes[i + 1u64] == 91u8 {
             let alt_start = i + 2u64
-            match find_byte(bytes, alt_start, 93u8) {
+            match find_byte_cached(mut cache_rbracket, bytes, alt_start, end, 93u8) {
                 .Some(alt_end) => {
                     if alt_end + 1u64 < end && bytes[alt_end + 1u64] == 40u8 {
                         let path_start = alt_end + 2u64
-                        match find_byte(bytes, path_start, 41u8) {
+                        match find_byte_cached(mut cache_rparen, bytes, path_start, end, 41u8) {
                             .Some(path_end) => {
-                                if path_end < end {
-                                    push_run(mut runs, plain_start, i, base_style)
-                                    push_run(mut runs, i, path_end + 1u64, RunStyle.ImageTag)
-                                    if first_img.is_none() {
-                                        let alt_s = line_text[alt_start..alt_end].clone()
-                                        let path_s = line_text[path_start..path_end].clone()
-                                        first_img = .Some(InlineImageRef { alt: alt_s, rel_path: path_s })
-                                    }
-                                    continue(path_end + 1u64, path_end + 1u64)
+                                push_run(mut runs, plain_start, i, base_style)
+                                push_run(mut runs, i, path_end + 1u64, RunStyle.ImageTag)
+                                if first_img.is_none() {
+                                    let alt_s = line_text[alt_start..alt_end].clone()
+                                    let path_s = line_text[path_start..path_end].clone()
+                                    first_img = .Some(InlineImageRef { alt: alt_s, rel_path: path_s })
                                 }
+                                continue(path_end + 1u64, path_end + 1u64)
                             },
-                            .None => {
-                                no_close_paren = true
-                            },
+                            .None => (),
                         }
                     }
                 },
-                .None => {
-                    no_close_bracket = true
-                },
+                .None => (),
             }
             continue(i + 1u64, plain_start)
         }
 
         // Link: [label](url)
-        if b == 91u8 && !no_close_bracket && !no_close_paren {
+        if b == 91u8 {
             let label_start = i + 1u64
-            match find_byte(bytes, label_start, 93u8) {
+            match find_byte_cached(mut cache_rbracket, bytes, label_start, end, 93u8) {
                 .Some(label_end) => {
                     if label_end + 1u64 < end && bytes[label_end + 1u64] == 40u8 {
                         let url_start = label_end + 2u64
-                        match find_byte(bytes, url_start, 41u8) {
+                        match find_byte_cached(mut cache_rparen, bytes, url_start, end, 41u8) {
                             .Some(url_end) => {
-                                if url_end < end {
-                                    push_run(mut runs, plain_start, i, base_style)
-                                    push_run(mut runs, i, label_start, RunStyle.SyntaxDim)
-                                    push_run(mut runs, label_start, label_end, RunStyle.Link)
-                                    push_run(mut runs, label_end, url_end + 1u64, RunStyle.SyntaxDim)
-                                    continue(url_end + 1u64, url_end + 1u64)
-                                }
+                                push_run(mut runs, plain_start, i, base_style)
+                                push_run(mut runs, i, label_start, RunStyle.SyntaxDim)
+                                push_run(mut runs, label_start, label_end, RunStyle.Link)
+                                push_run(mut runs, label_end, url_end + 1u64, RunStyle.SyntaxDim)
+                                continue(url_end + 1u64, url_end + 1u64)
                             },
-                            .None => {
-                                no_close_paren = true
-                            },
+                            .None => (),
                         }
                     }
                 },
-                .None => {
-                    no_close_bracket = true
-                },
+                .None => (),
             }
             continue(i + 1u64, plain_start)
         }
 
         // Asterisk emphasis: ***bold-italic***, **bold**, *italic*
-        if b == 42u8 && !no_close_star {
-            if i + 2u64 < end && bytes[i + 1u64] == 42u8 && bytes[i + 2u64] == 42u8 && !no_close_triple_star {
-                match find_repeated_byte(bytes, i + 3u64, 42u8, 3u64) {
+        if b == 42u8 {
+            if i + 2u64 < end && bytes[i + 1u64] == 42u8 && bytes[i + 2u64] == 42u8 {
+                match find_repeated_byte_cached(mut cache_triple_star, bytes, i + 3u64, end, 42u8, 3u64) {
                     .Some(close) => {
-                        if close < end && close > i + 3u64 {
+                        if close > i + 3u64 {
                             push_run(mut runs, plain_start, i, base_style)
                             push_run(mut runs, i, i + 3u64, RunStyle.SyntaxDim)
                             push_run(mut runs, i + 3u64, close, RunStyle.BoldItalic)
@@ -1054,33 +1111,27 @@ priv fn style_inline_spans(
                             continue(close + 3u64, close + 3u64)
                         }
                     },
-                    .None => {
-                        no_close_triple_star = true
-                    },
+                    .None => (),
                 }
             }
             if i + 1u64 < end && bytes[i + 1u64] == 42u8 {
-                if !no_close_double_star {
-                    match find_repeated_byte(bytes, i + 2u64, 42u8, 2u64) {
-                        .Some(close) => {
-                            if close < end && close > i + 2u64 {
-                                push_run(mut runs, plain_start, i, base_style)
-                                push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
-                                push_run(mut runs, i + 2u64, close, RunStyle.Bold)
-                                push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
-                                continue(close + 2u64, close + 2u64)
-                            }
-                        },
-                        .None => {
-                            no_close_double_star = true
-                        },
-                    }
+                match find_repeated_byte_cached(mut cache_double_star, bytes, i + 2u64, end, 42u8, 2u64) {
+                    .Some(close) => {
+                        if close > i + 2u64 {
+                            push_run(mut runs, plain_start, i, base_style)
+                            push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
+                            push_run(mut runs, i + 2u64, close, RunStyle.Bold)
+                            push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
+                            continue(close + 2u64, close + 2u64)
+                        }
+                    },
+                    .None => (),
                 }
                 continue(i + 2u64, plain_start)
             }
-            match find_byte(bytes, i + 1u64, 42u8) {
+            match find_byte_cached(mut cache_star, bytes, i + 1u64, end, 42u8) {
                 .Some(close) => {
-                    if close < end && close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) {
+                    if close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) {
                         push_run(mut runs, plain_start, i, base_style)
                         push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
                         push_run(mut runs, i + 1u64, close, RunStyle.Italic)
@@ -1090,39 +1141,34 @@ priv fn style_inline_spans(
                     continue(i + 1u64, plain_start)
                 },
                 .None => {
-                    no_close_star = true
                     continue(i + 1u64, plain_start)
                 },
             }
         }
 
         // Underscore emphasis: __bold__, _italic_ (avoid intraword snake_case)
-        if b == 95u8 && !no_close_under {
+        if b == 95u8 {
             let prev_is_word = if i > start { is_word_byte(bytes[i - 1u64]) } else { false }
             if !prev_is_word {
                 if i + 1u64 < end && bytes[i + 1u64] == 95u8 {
-                    if !no_close_double_under {
-                        match find_repeated_byte(bytes, i + 2u64, 95u8, 2u64) {
-                            .Some(close) => {
-                                if close < end && close > i + 2u64 {
-                                    push_run(mut runs, plain_start, i, base_style)
-                                    push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
-                                    push_run(mut runs, i + 2u64, close, RunStyle.Bold)
-                                    push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
-                                    continue(close + 2u64, close + 2u64)
-                                }
-                            },
-                            .None => {
-                                no_close_double_under = true
-                            },
-                        }
+                    match find_repeated_byte_cached(mut cache_double_under, bytes, i + 2u64, end, 95u8, 2u64) {
+                        .Some(close) => {
+                            if close > i + 2u64 {
+                                push_run(mut runs, plain_start, i, base_style)
+                                push_run(mut runs, i, i + 2u64, RunStyle.SyntaxDim)
+                                push_run(mut runs, i + 2u64, close, RunStyle.Bold)
+                                push_run(mut runs, close, close + 2u64, RunStyle.SyntaxDim)
+                                continue(close + 2u64, close + 2u64)
+                            }
+                        },
+                        .None => (),
                     }
                     continue(i + 2u64, plain_start)
                 }
-                match find_byte(bytes, i + 1u64, 95u8) {
+                match find_byte_cached(mut cache_under, bytes, i + 1u64, end, 95u8) {
                     .Some(close) => {
                         let after_is_word = if close + 1u64 < end { is_word_byte(bytes[close + 1u64]) } else { false }
-                        if close < end && close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) && !after_is_word {
+                        if close > i + 1u64 && !is_ascii_space(bytes[i + 1u64]) && !after_is_word {
                             push_run(mut runs, plain_start, i, base_style)
                             push_run(mut runs, i, i + 1u64, RunStyle.SyntaxDim)
                             push_run(mut runs, i + 1u64, close, RunStyle.Italic)
@@ -1132,7 +1178,6 @@ priv fn style_inline_spans(
                         continue(i + 1u64, plain_start)
                     },
                     .None => {
-                        no_close_under = true
                         continue(i + 1u64, plain_start)
                     },
                 }
@@ -1564,17 +1609,22 @@ pub fn overlay_search_matches(
     apply_local_matches(runs, local.view_of(), line_len)
 }
 
-/// Clips `runs` to the byte range `[seg_start, seg_end)`.
-priv fn slice_runs_for_segment(runs: [StyledRun], seg_start: u64, seg_end: u64) -> Vec<StyledRun> {
+/// Clips `runs` to the byte range `[seg_start, seg_end)`, advancing `run_idx`
+/// monotonically across sorted wrapped segments in `O(seg_count + runs.len)`.
+priv fn slice_runs_for_segment_from(
+    runs: [StyledRun],
+    mut run_idx: u64,
+    seg_start: u64,
+    seg_end: u64,
+) -> Vec<StyledRun> {
     let out: Vec<StyledRun> = Vec.with_capacity(4u64)
-    for i in 0u64..runs.len {
-        let r = runs[i]
-        if r.byte_end <= seg_start {
-            continue
-        }
-        if r.byte_start >= seg_end {
-            break ()
-        }
+    let len = runs.len
+    while run_idx < len && runs[run_idx].byte_end <= seg_start {
+        run_idx = run_idx + 1u64
+    }
+    let scan = run_idx
+    while scan < len && runs[scan].byte_start < seg_end {
+        let r = runs[scan]
         let s = if r.byte_start > seg_start { r.byte_start } else { seg_start }
         let e = if r.byte_end < seg_end { r.byte_end } else { seg_end }
         if e > s {
@@ -1586,6 +1636,10 @@ priv fn slice_runs_for_segment(runs: [StyledRun], seg_start: u64, seg_end: u64) 
                 is_active_match: r.is_active_match,
             })
         }
+        if r.byte_end <= seg_end {
+            run_idx = scan + 1u64
+        }
+        scan = scan + 1u64
     }
     out
 }
@@ -1666,7 +1720,7 @@ pub fn layout_viewport_rows_anchored(
         }
         let is_giant_line = line_len > MAX_STYLED_LINE_BYTES
         let fetch_end = if is_giant_line {
-            rope_floor_char_boundary(rope, line_range.start, line_range.start + MAX_STYLED_LINE_BYTES)
+            rope_floor_char_boundary(rope, line_range.start, saturating_add_u64(line_range.start, MAX_STYLED_LINE_BYTES))
         } else {
             line_range.end
         }
@@ -1706,9 +1760,10 @@ pub fn layout_viewport_rows_anchored(
         let wrap_ranges = wrap_line_utf8(text, cfg.max_cols)
         let seg_count = wrap_ranges.len()
         let segments: Vec<WrappedSegment> = Vec.with_capacity(seg_count)
+        let run_idx: u64 = 0u64
         for s_idx in 0u64..seg_count {
             let wr = wrap_ranges[s_idx]
-            let seg_runs = slice_runs_for_segment(styled_runs.view_of(), wr.start, wr.end)
+            let seg_runs = slice_runs_for_segment_from(styled_runs.view_of(), mut run_idx, wr.start, wr.end)
             segments.push(WrappedSegment {
                 byte_start: wr.start,
                 byte_end: wr.end,
@@ -1849,7 +1904,7 @@ pub fn style_single_viewport_row(
     }
     let is_giant_line = line_len > MAX_STYLED_LINE_BYTES
     let fetch_end = if is_giant_line {
-        rope_floor_char_boundary(rope, line_range.start, line_range.start + MAX_STYLED_LINE_BYTES)
+        rope_floor_char_boundary(rope, line_range.start, saturating_add_u64(line_range.start, MAX_STYLED_LINE_BYTES))
     } else {
         line_range.end
     }

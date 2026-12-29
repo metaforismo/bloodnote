@@ -95,6 +95,28 @@ priv fn atom_write_synced_file(path: str, content: [u8]) needs { std.sys.Fs } fa
     }
 }
 
+/// Durably and atomically writes `content` to `path` via a sibling `$path.tmp` file
+/// (write, stable sync, atomic rename, directory sync) without creating a `.bak` file.
+/// Ideal for content-addressed immutable assets.
+pub fn write_file_atomic_no_backup(path: str, content: [u8]) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let tmp_path: str = "${path}.tmp"
+    let dir: str = atom_parent_dir(path)
+
+    atom_write_synced_file(tmp_path, content)?
+
+    let rename_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp_path, path)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if rename_err is .Some(e) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail bloodnote.effects.io_err(e)
+    }
+    atom_sync_dir_durable(dir)?
+}
+
 /// Durably and atomically writes `content` to `path` using a sibling `$path.tmp` and `$path.bak`
 /// backup protocol so a crash at any step leaves either the old committed version or the new
 /// version intact on disk.
@@ -107,31 +129,67 @@ pub fn write_note_atomic(path: str, content: [u8]) needs { std.sys.Fs } fails { 
     atom_write_synced_file(tmp_path, content)?
 
     // 2. If a live note already exists, durably back it up to `$path.bak` before replacing.
-    let live_exists: bool = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        e => fail bloodnote.effects.io_err(e),
-    }
+    //    Never clobber an existing non-empty backup with a 0-byte live file.
     let created_bak: bool = false
-    if live_exists {
-        let old_bytes: Vec<u8> = try {
-            std.sys.Fs.read(path)?
+    let step2_err: Option<bloodnote.types.NoteError> = try {
+        let live_exists: bool = try {
+            std.sys.Fs.exists(path)?
         } catch {
             e => fail bloodnote.effects.io_err(e),
         }
-        try {
-            std.sys.Fs.write_durable(bak_path, old_bytes, std.os.SyncMode.Stable)?
-        } catch {
-            e => fail bloodnote.effects.io_err(e),
+        if live_exists {
+            let old_bytes: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e => fail bloodnote.effects.io_err(e),
+            }
+            let keep_existing_bak: bool = false
+            if old_bytes.len() == 0u64 {
+                let bak_exists: bool = try {
+                    std.sys.Fs.exists(bak_path)?
+                } catch {
+                    e => fail bloodnote.effects.io_err(e),
+                }
+                if bak_exists {
+                    let bak_st: std.sys.Stat = try {
+                        std.sys.Fs.stat(bak_path)?
+                    } catch {
+                        e => fail bloodnote.effects.io_err(e),
+                    }
+                    if bak_st.len > 0u64 {
+                        keep_existing_bak = true
+                    }
+                }
+            }
+            if !keep_existing_bak {
+                try {
+                    std.sys.Fs.write_durable(bak_path, old_bytes, std.os.SyncMode.Stable)?
+                } catch {
+                    e => fail bloodnote.effects.io_err(e),
+                }
+                atom_sync_dir_durable(dir)?
+            }
+            created_bak = true
         }
-        created_bak = true
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if step2_err is .Some(e) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail e
     }
 
     // 3. Atomically replace `path` with the synced temp file, then sync the parent directory.
-    try {
+    let rename_err: Option<std.sys.IoError> = try {
         std.sys.Fs.rename(tmp_path, path)?
+        .None
     } catch {
-        e => fail bloodnote.effects.io_err(e),
+        e => .Some(e),
+    }
+    if rename_err is .Some(e) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail bloodnote.effects.io_err(e)
     }
     atom_sync_dir_durable(dir)?
 
@@ -146,6 +204,55 @@ pub fn write_note_atomic(path: str, content: [u8]) needs { std.sys.Fs } fails { 
 pub fn write_note_text_atomic(path: str, content: str) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
     let bytes: [u8] = content
     write_note_atomic(path, bytes)?
+}
+
+/// Safely restores `$path.bak` into `path` when `path` is missing or truncated to 0 bytes
+/// and `$path.bak` exists with non-empty contents. Writes via a synced sibling temp file and
+/// atomic rename while preserving `$path.bak` intact on disk so a crash mid-recovery never loses
+/// the backup.
+pub fn recover_from_backup_if_needed(path: str) -> RecoveryAction needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let bak_path: str = "${path}.bak"
+    let bak_exists: bool = try {
+        std.sys.Fs.exists(bak_path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !bak_exists {
+        return RecoveryAction.Clean
+    }
+    let bak_st: std.sys.Stat = try {
+        std.sys.Fs.stat(bak_path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if bak_st.len == 0u64 {
+        return RecoveryAction.Clean
+    }
+    let live_exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if live_exists {
+        let live_st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail bloodnote.effects.io_err(e),
+        }
+        if live_st.len > 0u64 {
+            return RecoveryAction.Clean
+        }
+    }
+    let bak_bytes: Vec<u8> = try {
+        std.sys.Fs.read(bak_path)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if bak_bytes.len() == 0u64 {
+        return RecoveryAction.Clean
+    }
+    write_file_atomic_no_backup(path, bak_bytes.view_of())?
+    RecoveryAction.RestoredFromBackup
 }
 
 /// Recovers a single note path after a potential crash:
@@ -296,12 +403,118 @@ priv fn atom_recover_single_dir(dir: str, mut events: Vec<RecoveryEvent>) needs 
     }
 }
 
-/// Scans `vault_dir` (and `vault_dir/notes` if present) for orphan `.tmp` / `.bak` files and
-/// recovers each affected note path, returning all non-clean recovery events.
+priv fn atom_str_contains_dot(s: str) -> bool {
+    let n: u64 = s.len()
+    for i: u64 in 0u64..n {
+        if s.byte(i) == 46u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn atom_recover_assets_dir(dir: str, mut events: Vec<RecoveryEvent>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    let removed_any: bool = false
+    for i: u64 in 0u64..entries.len() {
+        let entry: std.sys.DirEntry = entries[i]
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let name: str = entry.name
+        if !atom_ends_with_ascii(name, ".tmp") {
+            continue
+        }
+        // Only remove staging files for `<hash>.<ext>.tmp`; never touch a user-attached `<hash>.tmp`
+        // or `<hash>.bak` stored inside `assets/`.
+        let base_len: u64 = name.len() - 4u64
+        if base_len == 0u64 {
+            continue
+        }
+        let base_name: str = std.text.with_capacity(base_len)
+        base_name.push(name[0u64..base_len])
+        if !atom_str_contains_dot(base_name) {
+            continue
+        }
+        let tmp_path: str = std.path.join(dir, name)
+        if atom_remove_if_exists(tmp_path)? {
+            removed_any = true
+            let base_path: str = std.path.join(dir, base_name)
+            events.push(RecoveryEvent { path: base_path, action: RecoveryAction.CleanedOrphanTmp })
+        }
+    }
+    if removed_any {
+        atom_sync_dir_durable(dir)?
+    }
+}
+
+priv fn atom_recover_dir_recursive(dir: str, depth: u64, mut events: Vec<RecoveryEvent>) needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
+    if depth > 32u64 {
+        return
+    }
+    atom_recover_single_dir(dir, mut events)?
+    let exists: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !exists {
+        return
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail bloodnote.effects.io_err(e),
+    }
+    for i: u64 in 0u64..entries.len() {
+        let entry: std.sys.DirEntry = entries[i]
+        if !(entry.kind is std.sys.FileKind.Dir) {
+            continue
+        }
+        let name: str = entry.name
+        if name == ".bloodnote" || name == ".git" || name == "assets" {
+            continue
+        }
+        let child_dir: str = std.path.join(dir, name)
+        atom_recover_dir_recursive(child_dir, depth + 1u64, mut events)?
+    }
+}
+
+/// Scans `vault_dir` recursively (skipping `.bloodnote` and `.git`) for orphan `.tmp` / `.bak`
+/// files and recovers each affected note path, plus cleans orphaned `<hash>.<ext>.tmp` staging
+/// files inside `assets/`. Returns all non-clean recovery events.
 pub fn recover_vault_dir(vault_dir: str) -> Vec<RecoveryEvent> needs { std.sys.Fs } fails { bloodnote.types.NoteError } {
     let events: Vec<RecoveryEvent> = []
-    atom_recover_single_dir(vault_dir, mut events)?
-    let notes_dir: str = std.path.join(vault_dir, "notes")
-    atom_recover_single_dir(notes_dir, mut events)?
+    atom_recover_dir_recursive(vault_dir, 0u64, mut events)?
+    let assets_dir: str = std.path.join(vault_dir, "assets")
+    atom_recover_assets_dir(assets_dir, mut events)?
     events
 }
